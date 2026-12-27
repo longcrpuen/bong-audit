@@ -32,6 +32,13 @@ pub fn actions_in_category(cat: HotkeyCategory) -> &'static [HotkeyAction] {
     match cat {
         HotkeyCategory::Navigation => &[
             HotkeyAction::JumpToVibe,
+            HotkeyAction::JumpToHome,
+            HotkeyAction::NextTab,
+            HotkeyAction::PrevTab,
+            HotkeyAction::JumpToTab1,
+            HotkeyAction::JumpToTab2,
+            HotkeyAction::JumpToTab3,
+            HotkeyAction::JumpToTab4,
             HotkeyAction::FocusSearch,
             HotkeyAction::ToggleFocusView,
             HotkeyAction::ToggleFullscreen,
@@ -58,6 +65,13 @@ pub fn actions_in_category(cat: HotkeyCategory) -> &'static [HotkeyAction] {
 pub fn action_label(lang: AppLanguage, action: HotkeyAction) -> &'static str {
     match action {
         HotkeyAction::JumpToVibe => tr(lang, "Về Vibe", "Jump to Vibe"),
+        HotkeyAction::JumpToHome => tr(lang, "Về Trang chủ", "Jump to Home"),
+        HotkeyAction::NextTab => tr(lang, "Tab kế tiếp", "Next Tab"),
+        HotkeyAction::PrevTab => tr(lang, "Tab trước đó", "Previous Tab"),
+        HotkeyAction::JumpToTab1 => tr(lang, "Mở tab 1 (Vibe)", "Switch to Tab 1 (Vibe)"),
+        HotkeyAction::JumpToTab2 => tr(lang, "Mở tab 2 (Trang chủ)", "Switch to Tab 2 (Home)"),
+        HotkeyAction::JumpToTab3 => tr(lang, "Mở tab 3 (Khám phá)", "Switch to Tab 3 (Discover)"),
+        HotkeyAction::JumpToTab4 => tr(lang, "Mở tab 4 (Thư viện)", "Switch to Tab 4 (Library)"),
         HotkeyAction::FocusSearch => tr(lang, "Tìm kiếm", "Focus Search"),
         HotkeyAction::ToggleFocusView => tr(lang, "Chế độ Focus", "Focus View"),
         HotkeyAction::ToggleFullscreen => tr(lang, "Toàn màn hình", "Fullscreen"),
@@ -452,9 +466,63 @@ mod tests {
         assert_eq!(format_action_hotkey(&cfg, HotkeyAction::ToggleM3eStudio), "E");
         assert_eq!(format_action_hotkey(&cfg, HotkeyAction::OpenFullSettings), "Ctrl+`");
         assert_eq!(format_action_hotkey(&cfg, HotkeyAction::JumpToVibe), "V");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::JumpToHome), "H");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::NextTab), "Ctrl+Tab");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::PrevTab), "Ctrl+Shift+Tab");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::JumpToTab1), "Ctrl+1");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::JumpToTab2), "Ctrl+2");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::JumpToTab3), "Ctrl+3");
+        assert_eq!(format_action_hotkey(&cfg, HotkeyAction::JumpToTab4), "Ctrl+4");
         assert_eq!(format_action_hotkey(&cfg, HotkeyAction::FocusSearch), "Ctrl+K");
         assert_eq!(format_action_hotkey(&cfg, HotkeyAction::PreviousTrack), "Ctrl+←");
         assert_eq!(format_action_hotkey(&cfg, HotkeyAction::ToggleFullscreen), "F11");
+
+        // All 23 default bindings must be unique.
+        for &a in &HotkeyAction::ALL {
+            assert_eq!(
+                detect_conflict(&cfg, a, &cfg.binding_for(a)),
+                None,
+                "default binding conflict on {a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_tab_beats_ctrl_tab_and_nav_jumps_dispatch() {
+        let ctx = Context::default();
+        let cfg = HotkeyConfig::default();
+        let _ = ctx.run(
+            RawInput {
+                events: vec![
+                    key_event(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT, false),
+                    key_event(Key::Num3, Modifiers::CTRL, false),
+                    key_event(Key::H, Modifiers::NONE, false),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let got = consume_hotkey_actions(ctx, &cfg, false, false);
+                assert_eq!(
+                    got,
+                    vec![
+                        (HotkeyAction::PrevTab, false),
+                        (HotkeyAction::JumpToTab3, false),
+                        (HotkeyAction::JumpToHome, false),
+                    ]
+                );
+            },
+        );
+        let ctx2 = Context::default();
+        let _ = ctx2.run(
+            RawInput {
+                events: vec![key_event(Key::Tab, Modifiers::CTRL, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                let got = consume_hotkey_actions(ctx, &cfg, false, false);
+                assert_eq!(got, vec![(HotkeyAction::NextTab, false)]);
+            },
+        );
     }
 
     #[test]

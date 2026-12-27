@@ -1620,6 +1620,10 @@ pub struct BentoState {
     queue_tab: QueueTab,
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
+    up_next_trace_progress: f32,
+    up_next_trace_alpha: f32,
+    up_next_trace_held: bool,
+    up_next_trace_active: bool,
     pub(super) up_next_focus_requested: bool,
     edit_drag: Option<EditDrag>,
     prev_queue_drawer_open: bool,
@@ -1658,6 +1662,10 @@ impl Default for BentoState {
             queue_tab: QueueTab::UpNext,
             queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, SpringSpec::new(180.0, 1.0)),
+            up_next_trace_progress: 0.0,
+            up_next_trace_alpha: 0.0,
+            up_next_trace_held: false,
+            up_next_trace_active: false,
             up_next_focus_requested: false,
             edit_drag: None,
             prev_queue_drawer_open: false,
@@ -1678,6 +1686,51 @@ impl BentoState {
         self.queue_tab = QueueTab::UpNext;
         self.up_next_flash.snap(1.0);
         self.up_next_flash.set_target(0.0);
+        if !self.up_next_trace_held {
+            self.up_next_trace_progress = 0.0;
+        }
+        self.up_next_trace_alpha = 1.0;
+        self.up_next_trace_active = true;
+    }
+
+    pub(super) fn set_up_next_queue_btn_held(&mut self, held: bool) {
+        if held && !self.up_next_trace_held {
+            self.queue_tab = QueueTab::UpNext;
+            self.up_next_trace_held = true;
+            if !self.up_next_trace_active || self.up_next_trace_alpha < 0.1 {
+                self.up_next_trace_progress = 0.0;
+            }
+            self.up_next_trace_alpha = 1.0;
+            self.up_next_trace_active = true;
+        } else if !held && self.up_next_trace_held {
+            self.up_next_trace_held = false;
+        }
+    }
+
+    pub(super) fn step_up_next_trace(&mut self, dt: f32) -> bool {
+        if !self.up_next_trace_active {
+            return false;
+        }
+        const TRACE_SECS: f32 = 0.50;
+        const FADE_SECS: f32 = 0.30;
+        let step_dt = dt.clamp(0.0, 0.05);
+        if self.up_next_trace_progress < 1.0 {
+            self.up_next_trace_progress = (self.up_next_trace_progress + step_dt / TRACE_SECS).min(1.0);
+            self.up_next_trace_alpha = 1.0;
+            return true;
+        }
+        if self.up_next_trace_held {
+            self.up_next_trace_alpha = 1.0;
+            return false;
+        }
+        self.up_next_trace_alpha = (self.up_next_trace_alpha - step_dt / FADE_SECS).max(0.0);
+        if self.up_next_trace_alpha <= 0.001 {
+            self.up_next_trace_alpha = 0.0;
+            self.up_next_trace_progress = 0.0;
+            self.up_next_trace_active = false;
+            return false;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -1855,6 +1908,10 @@ pub fn render_bento_canvas(
     let dt = ui.input(|i| i.stable_dt);
     if bento.up_next_flash.step(dt) {
         out.needs_repaint = true;
+    }
+    if bento.step_up_next_trace(dt) {
+        out.needs_repaint = true;
+        ui.ctx().request_repaint();
     }
     if bento.decor_curr_seed != Some(config.block_decor_seed) {
         if let Some(prev) = bento.decor_curr_seed {
@@ -2943,6 +3000,16 @@ fn render_player_card(
                     },
                 );
                 out.needs_repaint |= q_rep;
+                let was_locked_hold = up_next_visible
+                    && bento.up_next_trace_held
+                    && bento.up_next_trace_progress >= 0.999;
+                if up_next_visible {
+                    let is_held = q_resp.is_pointer_button_down_on();
+                    if is_held != bento.up_next_trace_held {
+                        bento.set_up_next_queue_btn_held(is_held);
+                        out.needs_repaint = true;
+                    }
+                }
                 if q_resp
                     .on_hover_text(m3e_text(
                         lang,
@@ -2956,7 +3023,9 @@ fn render_player_card(
                 {
                     *child_interacted = true;
                     if up_next_visible {
-                        bento.focus_up_next_card();
+                        if !was_locked_hold {
+                            bento.focus_up_next_card();
+                        }
                         out.needs_repaint = true;
                     } else {
                         out.player_actions.toggle_queue_drawer = true;
@@ -3745,7 +3814,7 @@ fn render_recent_recommended_card(
 
             if bento.step_recent_carousel_page(dt, max_scroll) {
                 out.needs_repaint = true;
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(1.0 / 85.0));
+                ui.ctx().request_repaint();
             }
             if bento.recent_scroll_vel.abs() > 4.0 {
                 let c_dt = dt.clamp(0.0, 0.05);
@@ -3983,13 +4052,104 @@ fn render_queue_card(
             }
         },
     );
-    if flash > 0.0 {
-        ui.painter().rect_stroke(
+    if bento.up_next_trace_active && bento.up_next_trace_alpha > 0.005 {
+        paint_rounded_rect_perimeter_trace(
+            ui.painter(),
             card_rect,
             card_r,
-            Stroke::new(3.0_f32, unorm_tint(palette.primary, flash)),
+            bento.up_next_trace_progress,
+            bento.up_next_trace_alpha,
+            palette,
+        );
+    }
+}
+
+/// Samples a rounded-rect perimeter clockwise starting at top-center and strokes `[0..progress]`
+/// with an M3E `primary` border plus a leading `tertiary` highlight tip.
+fn paint_rounded_rect_perimeter_trace(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: CornerRadius,
+    progress: f32,
+    alpha: f32,
+    palette: &M3ePalette,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    let a = alpha.clamp(0.0, 1.0);
+    if p <= 0.001 || a <= 0.001 || !rect.is_positive() {
+        return;
+    }
+    let inset_rect = rect.shrink(1.25);
+    if p >= 0.999 {
+        painter.rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(2.5_f32, unorm_tint(palette.primary, a)),
             StrokeKind::Inside,
         );
+        return;
+    }
+    let max_r = (inset_rect.width().min(inset_rect.height()) * 0.5).max(1.0);
+    let r = f32::from(rounding.nw).clamp(0.0, max_r);
+    let (l, t, ri, b) = (inset_rect.left(), inset_rect.top(), inset_rect.right(), inset_rect.bottom());
+    let mut pts = Vec::with_capacity(96);
+    let push_seg = |pts: &mut Vec<Pos2>, from: Pos2, to: Pos2, steps: usize| {
+        for i in 0..steps {
+            let u = i as f32 / steps as f32;
+            pts.push(pos2(egui::lerp(from.x..=to.x, u), egui::lerp(from.y..=to.y, u)));
+        }
+    };
+    let push_arc = |pts: &mut Vec<Pos2>, c: Pos2, a0: f32, a1: f32, steps: usize| {
+        for i in 0..steps {
+            let ang = egui::lerp(a0..=a1, i as f32 / steps as f32);
+            pts.push(pos2(c.x + r * ang.cos(), c.y + r * ang.sin()));
+        }
+    };
+    let cx = inset_rect.center().x;
+    push_seg(&mut pts, pos2(cx, t), pos2(ri - r, t), 12);
+    push_arc(&mut pts, pos2(ri - r, t + r), -std::f32::consts::FRAC_PI_2, 0.0, 10);
+    push_seg(&mut pts, pos2(ri, t + r), pos2(ri, b - r), 16);
+    push_arc(&mut pts, pos2(ri - r, b - r), 0.0, std::f32::consts::FRAC_PI_2, 10);
+    push_seg(&mut pts, pos2(ri - r, b), pos2(l + r, b), 20);
+    push_arc(&mut pts, pos2(l + r, b - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 10);
+    push_seg(&mut pts, pos2(l, b - r), pos2(l, t + r), 16);
+    push_arc(&mut pts, pos2(l + r, t + r), std::f32::consts::PI, std::f32::consts::PI * 1.5, 10);
+    push_seg(&mut pts, pos2(l + r, t), pos2(cx, t), 12);
+    pts.push(pos2(cx, t));
+
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0_f32);
+    for w in pts.windows(2) {
+        let len = (w[1] - w[0]).length();
+        cum.push(*cum.last().unwrap_or(&0.0) + len);
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total <= 1.0 {
+        return;
+    }
+    let target_len = total * p;
+    let tip_start = (target_len - total * 0.18).max(0.0);
+    let sample_at = |dist: f32| -> Pos2 {
+        let idx = cum.partition_point(|&d| d < dist).clamp(1, pts.len() - 1);
+        let d0 = cum[idx - 1];
+        let d1 = cum[idx];
+        let frac = if d1 > d0 { ((dist - d0) / (d1 - d0)).clamp(0.0, 1.0) } else { 0.0 };
+        pos2(egui::lerp(pts[idx - 1].x..=pts[idx].x, frac), egui::lerp(pts[idx - 1].y..=pts[idx].y, frac))
+    };
+    let mut main_pts: Vec<Pos2> = pts.iter().zip(&cum).filter(|(_, d)| **d <= target_len).map(|(pt, _)| *pt).collect();
+    main_pts.push(sample_at(target_len));
+    if main_pts.len() >= 2 {
+        painter.add(egui::Shape::line(main_pts, Stroke::new(2.5_f32, unorm_tint(palette.primary, a))));
+    }
+    let mut tip_pts: Vec<Pos2> = vec![sample_at(tip_start)];
+    for (pt, &d) in pts.iter().zip(&cum) {
+        if d > tip_start && d < target_len {
+            tip_pts.push(*pt);
+        }
+    }
+    tip_pts.push(sample_at(target_len));
+    if tip_pts.len() >= 2 {
+        painter.add(egui::Shape::line(tip_pts, Stroke::new(2.8_f32, unorm_tint(palette.tertiary, a))));
     }
 }
 
@@ -5193,7 +5353,7 @@ fn render_clock_widget(
     };
 
     if style == bong::config::ClockStyle::DualChamber && show_chrome {
-        clock::paint_dual_chamber(&painter, face_rect, face_rect, dt, None, palette, role);
+        clock::paint_dual_chamber(&painter, face_rect, card_rect, dt, None, palette, role);
     } else {
         clock::paint_face(
             &painter,
@@ -8779,6 +8939,43 @@ mod tests {
         assert!(!toggle_drawer_emitted, "Queue button must NOT open duplicate drawer when WIDGET_UP_NEXT is visible");
         assert_eq!(bento.queue_tab(), QueueTab::UpNext);
         assert!(bento.up_next_flash_value() > 0.2);
+    }
+
+    #[test]
+    fn up_next_perimeter_trace_click_fades_and_hold_locks_until_release() {
+        let mut bento = BentoState::default();
+        bento.focus_up_next_card();
+        assert!(bento.up_next_trace_active);
+        assert_eq!(bento.up_next_trace_progress, 0.0);
+        // Step through the 1-lap trace (~0.50s) and fade (~0.30s).
+        for _ in 0..15 {
+            assert!(bento.step_up_next_trace(0.04));
+        }
+        assert!((bento.up_next_trace_progress - 1.0).abs() < 1e-4);
+        assert!(bento.up_next_trace_alpha < 1.0);
+        for _ in 0..12 {
+            let _ = bento.step_up_next_trace(0.04);
+        }
+        assert!(!bento.up_next_trace_active);
+        assert_eq!(bento.up_next_trace_alpha, 0.0);
+
+        // Press-and-hold traces to 1.0 and locks until released.
+        bento.set_up_next_queue_btn_held(true);
+        for _ in 0..15 {
+            let _ = bento.step_up_next_trace(0.04);
+        }
+        assert!((bento.up_next_trace_progress - 1.0).abs() < 1e-4);
+        assert!((bento.up_next_trace_alpha - 1.0).abs() < 1e-4);
+        assert!(!bento.step_up_next_trace(0.04), "locked held border must not spin repaint");
+        assert!((bento.up_next_trace_alpha - 1.0).abs() < 1e-4);
+
+        bento.set_up_next_queue_btn_held(false);
+        assert!(bento.step_up_next_trace(0.05));
+        assert!(bento.up_next_trace_alpha < 1.0);
+        for _ in 0..10 {
+            let _ = bento.step_up_next_trace(0.05);
+        }
+        assert!(!bento.up_next_trace_active);
     }
 
     #[test]

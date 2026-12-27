@@ -1552,7 +1552,9 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
 
         if visible {
             let t_sel = state.select_springs[i].value.clamp(0.0, 1.0);
-            let inner_morphed = inner_r + (pill_r - inner_r) * t_sel;
+            let t_press = state.press_springs[i].value.clamp(0.0, 1.0);
+            let t_morph = t_sel.max(t_press * 0.72);
+            let inner_morphed = inner_r + (pill_r - inner_r) * t_morph;
             let left_r = corner_u8_val(if i == 0 { pill_r } else { inner_morphed });
             let right_r = corner_u8_val(if i + 1 == n { pill_r } else { inner_morphed });
             let rounding = CornerRadius {
@@ -1888,7 +1890,77 @@ pub fn upward_tooltip_rect(screen_rect: Rect, anchor_rect: Rect, pill_size: Vec2
     Rect::from_min_size(pos2(x, y), vec2(safe_w, safe_h))
 }
 
-/// Paints a crisp M3E tooltip bubble above `anchor_rect` on `M3eLayer::TooltipBubble`.
+/// Stationary pill tab bar (`Search` / `Library` sub-tabs) with smooth spring selection color
+/// and press corner-morph feedback without shifting neighbor label widths.
+#[allow(clippy::too_many_arguments)]
+pub fn m3e_stationary_pill_tabs<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: &str,
+    options: &[(T, &str)],
+    active: T,
+    height: f32,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut DynamicButtonGroupState,
+) -> (Option<T>, bool) {
+    let n = options.len();
+    if n == 0 {
+        return (None, false);
+    }
+    let h = height.clamp(26.0, 48.0);
+    let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
+    state.ensure_synced(&selected, motion);
+    let prev_pressed = state.last_pressed.clone();
+    let dt = ui.input(|i| i.stable_dt);
+    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
+
+    let font = font_medium(ui.ctx(), 12.5);
+    let pill_r = h * 0.5;
+    let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
+    let mut chosen = None;
+    let mut now_pressed = vec![false; n];
+    let _ = id_salt;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for (i, (val, label)) in options.iter().enumerate() {
+            let galley = ui
+                .painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER);
+            let w = (galley.size().x + 28.0).max(h + 12.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            now_pressed[i] = resp.is_pointer_button_down_on();
+            if resp.clicked() && *val != active {
+                chosen = Some(*val);
+            }
+            if ui.is_rect_visible(rect) {
+                let t_sel = state.select_springs[i].value.clamp(0.0, 1.0);
+                let t_press = state.press_springs[i].value.clamp(0.0, 1.0);
+                let radius = pill_r + (squircle_r - pill_r) * t_press * 0.85;
+                paint_button_group_item(
+                    ui.painter(),
+                    rect,
+                    corner_u8(radius),
+                    t_sel,
+                    &resp,
+                    label,
+                    Some(galley),
+                    &font,
+                    palette,
+                );
+            }
+        }
+    });
+
+    if now_pressed != state.last_pressed {
+        state.last_pressed = now_pressed;
+        needs_repaint = true;
+    }
+    (chosen, needs_repaint)
+}
+
+/// Paints a crisp M3E Rich-style dark tonal tooltip bubble above `anchor_rect` on `M3eLayer::TooltipBubble`.
 pub fn m3e_upward_tooltip_styled(
     ctx: &egui::Context,
     anchor_rect: Rect,
@@ -1902,8 +1974,8 @@ pub fn m3e_upward_tooltip_styled(
     } else {
         font_medium(ctx, 12.0)
     };
-    let fg = palette.inverse_on_surface;
-    let bg = palette.inverse_surface;
+    let fg = palette.on_surface;
+    let bg = palette.surface_container_highest;
     let galley = painter.layout_no_wrap(text.to_string(), font, fg);
     let pad_x = if mono { 10.0 } else { 12.0 };
     let pill_h = if mono { 24.0 } else { 28.0 };
@@ -1915,6 +1987,12 @@ pub fn m3e_upward_tooltip_styled(
         CornerRadius::same(8)
     };
     painter.rect_filled(rect, radius, bg);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, palette.outline_variant),
+        StrokeKind::Inside,
+    );
     painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
     rect
 }
@@ -2105,22 +2183,22 @@ pub fn m3e_corner_radius_chips(
             chosen = Some(val);
         }
         if visible {
+            let t_sel = ui
+                .ctx()
+                .animate_bool_with_time(outer_resp.id.with(("m3e_corner_radius_anim", i)), selected, 0.16);
             let rounding = corner_u8(preview_r);
-            let (bg, fg) = if selected {
-                (palette.primary_container, palette.on_primary_container)
-            } else {
-                (palette.surface_container_high, palette.on_surface)
-            };
+            let bg = mix_rgb(palette.surface_container_high, palette.primary_container, t_sel);
+            let fg = mix_rgb(palette.on_surface, palette.on_primary_container, t_sel);
             painter.rect_filled(
                 rect,
                 rounding,
                 mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
             );
-            if selected {
+            if t_sel > 0.02 {
                 painter.rect_stroke(
                     rect,
                     rounding,
-                    Stroke::new(2.0_f32, palette.primary),
+                    Stroke::new(2.0_f32, unorm_tint(palette.primary, t_sel)),
                     StrokeKind::Inside,
                 );
             }
@@ -2500,6 +2578,34 @@ mod tests {
             M3eContrast::Standard,
             true,
         )
+    }
+
+    #[test]
+    fn upward_tooltip_uses_dark_tonal_surface_with_outline() {
+        let ctx = egui::Context::default();
+        let pal = test_palette();
+        let anchor = Rect::from_min_size(pos2(120.0, 200.0), vec2(40.0, 32.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = m3e_upward_tooltip_styled(ctx, anchor, "Focus View (F)", &pal, false);
+            },
+        );
+        let has_tonal_bg = out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, Shape::Rect(r) if r.fill == pal.surface_container_highest)
+        });
+        let has_outline = out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, Shape::Rect(r) if r.stroke.color == pal.outline_variant && r.stroke.width >= 0.9)
+        });
+        let has_inverse_flash = out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, Shape::Rect(r) if r.fill == pal.inverse_surface)
+        });
+        assert!(has_tonal_bg, "tooltip must use surface_container_highest background");
+        assert!(has_outline, "tooltip must paint 1px outline_variant border");
+        assert!(!has_inverse_flash, "tooltip must not flash inverse_surface");
     }
 
     #[test]

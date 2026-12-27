@@ -48,7 +48,8 @@ use crate::ui::m3e::controls::{
     corner_u8, font_mono_bold, m3e_connected_button_group, m3e_morph_play_button,
     m3e_nav_pill_tab_label, m3e_nav_pill_tab_width, m3e_pill_action_button,
     m3e_pill_volume_slider_fit, m3e_seekbar_with_timestamps, m3e_squircle_icon_button,
-    m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
+    m3e_standard_button_group, m3e_state_layer_alpha, m3e_stationary_pill_tabs,
+    m3e_vertical_scroll,
 };
 use crate::ui::m3e::focus::{
     FocusViewState, focus_unified_y_offset, m3e_drag_theme, render_focus_sheet_overlay,
@@ -313,10 +314,12 @@ struct SharedPlayerBarState {
     vibe_btn: SquircleToggleState,
     play_btn: MorphPlayState,
     seekbar: SeekbarSpringState,
-    art_morph_spring: Spring1D,
     thumb_hover_spring: Spring1D,
     thumb_hovered: bool,
     wave_breath_phase: f32,
+    decor_prev_seed: Option<u64>,
+    decor_curr_seed: Option<u64>,
+    decor_morph_spring: Spring1D,
 }
 
 impl Default for SharedPlayerBarState {
@@ -330,12 +333,30 @@ impl Default for SharedPlayerBarState {
             vibe_btn: SquircleToggleState::default(),
             play_btn: MorphPlayState::default(),
             seekbar: SeekbarSpringState::default(),
-            art_morph_spring: Spring1D::new(0.0, FAST_SPATIAL),
             thumb_hover_spring: Spring1D::new(0.0, FAST_EFFECTS),
             thumb_hovered: false,
             wave_breath_phase: 0.0,
+            decor_prev_seed: None,
+            decor_curr_seed: None,
+            decor_morph_spring: Spring1D::new(1.0, SpringSpec::new(240.0, 0.90)),
         }
     }
+}
+
+/// Deterministically selects an expressive M3E hover silhouette per track ID for the Playbar thumb.
+pub(super) fn playbar_hover_shape_for_track(track_id: Option<u64>) -> shapes::M3eShapeKind {
+    const POOL: [shapes::M3eShapeKind; 6] = [
+        shapes::M3eShapeKind::Circle,
+        shapes::M3eShapeKind::Cookie7,
+        shapes::M3eShapeKind::Cookie9,
+        shapes::M3eShapeKind::Clover4,
+        shapes::M3eShapeKind::SoftBurst,
+        shapes::M3eShapeKind::Slanted,
+    ];
+    let mut z = track_id.unwrap_or(0).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    POOL[((z ^ (z >> 31)) as usize) % POOL.len()]
 }
 
 pub struct M3eShellState {
@@ -347,6 +368,8 @@ pub struct M3eShellState {
     home_shuffle_hover: Spring1D,
     explore_kind_group: DynamicButtonGroupState,
     explore_genre_group: DynamicButtonGroupState,
+    search_tab_group: DynamicButtonGroupState,
+    library_tab_group: DynamicButtonGroupState,
     listening_stats: bong::db::ListeningStatsSnapshot,
     bento_state: BentoState,
     settings_open: bool,
@@ -423,6 +446,8 @@ impl Default for M3eShellState {
             home_shuffle_hover: Spring1D::new(0.0, FAST_SPATIAL),
             explore_kind_group: DynamicButtonGroupState::default(),
             explore_genre_group: DynamicButtonGroupState::default(),
+            search_tab_group: DynamicButtonGroupState::default(),
+            library_tab_group: DynamicButtonGroupState::default(),
             listening_stats: bong::db::ListeningStatsSnapshot::default(),
             bento_state: BentoState::default(),
             settings_open: false,
@@ -540,12 +565,27 @@ impl M3eShellState {
         self.focus_state.up_next_open = false;
     }
 
-    #[inline]
-    pub fn jump_to_vibe(&mut self) {
+    /// Jumps cleanly to a top-level M3E destination, closing Studio drawer and Focus View.
+    pub fn jump_to_destination(&mut self, dest: M3eDestination) -> Option<NavDestination> {
         self.close_settings();
         self.close_focus();
-        self.destination = M3eDestination::Bento;
-        self.bento_state.exit_edit_mode();
+        self.destination = dest;
+        if dest != M3eDestination::Bento {
+            self.bento_state.exit_edit_mode();
+        }
+        dest.to_nav()
+    }
+
+    /// Cycles forward/backward through `M3eDestination::TOP_TABS` (`Vibe`, `Home`, `Discover`, `Library`).
+    pub fn cycle_top_tab(&mut self, delta: isize) -> Option<NavDestination> {
+        let tabs = M3eDestination::TOP_TABS;
+        let len = tabs.len() as isize;
+        let cur = tabs
+            .iter()
+            .position(|&d| d == self.destination)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.jump_to_destination(tabs[next])
     }
 
     #[inline]
@@ -963,13 +1003,14 @@ impl M3eShellState {
         if !focus_opaque {
             let bg_painter = M3eLayer::Backdrop.painter(ctx);
             let mut paint_static_backdrop = |p: &egui::Painter| {
-                backdrop_repaint |= self.backdrop_cache.paint(
+                backdrop_repaint |= self.backdrop_cache.paint_scaled(
                     ctx,
                     p,
                     screen_rect,
                     &palette,
                     classic.appearance.m3e.backdrop_preset,
                     classic.appearance.m3e.backdrop_seed,
+                    1.0 + 0.05 * focus_t,
                     dt,
                 );
             };
@@ -2354,13 +2395,20 @@ impl M3eShellState {
                                     let active = self.destination == dest && no_detail;
                                     let t_col = self.nav_tab_states[idx].active_spring.value;
                                     let (ic_inactive, ic_active) = dest.nav_icons();
-                                    let tip = (dest == M3eDestination::Bento).then(|| {
+                                    let tip_action = match dest {
+                                        M3eDestination::Bento => Some(bong::config::HotkeyAction::JumpToVibe),
+                                        M3eDestination::Home => Some(bong::config::HotkeyAction::JumpToHome),
+                                        M3eDestination::Explore => Some(bong::config::HotkeyAction::JumpToTab3),
+                                        M3eDestination::Library => Some(bong::config::HotkeyAction::JumpToTab4),
+                                        _ => None,
+                                    };
+                                    let tip = tip_action.map(|action| {
                                         format!(
                                             "{} ({})",
                                             dest.label(lang),
                                             crate::ui::hotkeys::format_action_hotkey(
                                                 &classic.appearance.m3e.hotkeys,
-                                                bong::config::HotkeyAction::JumpToVibe,
+                                                action,
                                             )
                                         )
                                     });
@@ -2920,17 +2968,20 @@ impl M3eShellState {
                 .snap(0.0);
         }
 
-        self.shared_player_bar
-            .art_morph_spring
-            .set_spec(SpringSpec::from_preset(motion));
-        self.shared_player_bar
-            .art_morph_spring
-            .set_target(if input.state.is_playing || self.shared_player_bar.thumb_hovered {
-                1.0
-            } else {
-                0.0
-            });
-        needs_repaint |= self.shared_player_bar.art_morph_spring.step(dt);
+        if self.shared_player_bar.decor_curr_seed != Some(classic.appearance.m3e.block_decor_seed) {
+            if let Some(prev) = self.shared_player_bar.decor_curr_seed {
+                self.shared_player_bar.decor_prev_seed = Some(prev);
+                self.shared_player_bar.decor_morph_spring.snap(0.0);
+                self.shared_player_bar.decor_morph_spring.set_target(1.0);
+                needs_repaint = true;
+            }
+            self.shared_player_bar.decor_curr_seed = Some(classic.appearance.m3e.block_decor_seed);
+        }
+        if self.shared_player_bar.decor_morph_spring.step(dt) {
+            needs_repaint = true;
+        } else if self.shared_player_bar.decor_morph_spring.value >= 0.999 {
+            self.shared_player_bar.decor_prev_seed = None;
+        }
         self.shared_player_bar
             .thumb_hover_spring
             .set_spec(FAST_EFFECTS);
@@ -3006,6 +3057,70 @@ impl M3eShellState {
         };
 
         let pad_x = pad_x.max(controls::optical_safe_pad_x(f32::from(bar_corner_r.nw)));
+        let decor_alpha = match classic.appearance.m3e.block_decor_level {
+            bong::config::M3eBlockDecorLevel::Off => 0.0,
+            bong::config::M3eBlockDecorLevel::Subtle => 0.055,
+            bong::config::M3eBlockDecorLevel::Expressive => 0.085,
+        };
+        if decor_alpha > 0.0 {
+            let decor_seed = classic.appearance.m3e.block_decor_seed;
+            let decor_prev = self.shared_player_bar.decor_prev_seed;
+            let decor_t = self.shared_player_bar.decor_morph_spring.value.clamp(0.0, 1.0);
+            if let (Some(ti), Some(tr)) = (track_island_opt, transport_island_opt) {
+                let curr = super::decor_system::resolve_playbar_decor(bar_rect, decor_seed);
+                let prev = decor_prev
+                    .filter(|&ps| ps != decor_seed && decor_t < 0.999)
+                    .map(|ps| super::decor_system::resolve_playbar_decor(bar_rect, ps));
+                let paint_one = |island: Rect, idx: usize| {
+                    let c_center = pos2(
+                        island.left() + island.width() * (0.28 + 0.44 * idx as f32),
+                        curr[idx].rect.center().y,
+                    );
+                    let mut c = curr[idx];
+                    c.rect = Rect::from_center_size(c_center, c.rect.size());
+                    if let Some(p_arr) = prev {
+                        let p_center = pos2(
+                            island.left() + island.width() * (0.28 + 0.44 * idx as f32),
+                            p_arr[idx].rect.center().y,
+                        );
+                        let mut p = p_arr[idx];
+                        p.rect = Rect::from_center_size(p_center, p.rect.size());
+                        super::decor_system::paint_morphed_block_decor(
+                            ui.painter(),
+                            island,
+                            bar_corner_r,
+                            p,
+                            c,
+                            decor_t,
+                            palette.primary,
+                            decor_alpha,
+                        );
+                    } else {
+                        super::decor_system::paint_resolved_block_decor(
+                            ui.painter(),
+                            island,
+                            bar_corner_r,
+                            c,
+                            palette.primary,
+                            decor_alpha,
+                        );
+                    }
+                };
+                paint_one(ti, 0);
+                paint_one(tr, 1);
+            } else {
+                super::decor_system::paint_playbar_decor_morphed(
+                    ui.painter(),
+                    bar_rect,
+                    bar_corner_r,
+                    decor_prev,
+                    decor_seed,
+                    decor_t,
+                    palette.primary,
+                    decor_alpha,
+                );
+            }
+        }
 
         ui.scope_builder(
             UiBuilder::new()
@@ -3115,7 +3230,7 @@ impl M3eShellState {
                         .id_salt("m3e_shared_bar_left")
                         .max_rect(left_rect),
                     |ui| {
-                        ui.set_clip_rect(left_rect.expand(4.0).intersect(bar_rect.intersect(ui.clip_rect())));
+                        ui.set_clip_rect(left_rect.expand(6.0).intersect(bar_rect.intersect(ui.clip_rect())));
                         let thumb_rect = Rect::from_min_size(
                             pos2(left_rect.left(), mid_y - 26.0),
                             vec2(52.0, 52.0),
@@ -3134,24 +3249,46 @@ impl M3eShellState {
                             .as_ref()
                             .and_then(|t| t.artwork_url.as_deref())
                             .and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                        let morph_t =
-                            self.shared_player_bar.art_morph_spring.value.clamp(0.0, 1.0);
                         let hover_t =
                             self.shared_player_bar.thumb_hover_spring.value.clamp(0.0, 1.0);
                         let scale = 1.0 + 0.06 * hover_t;
                         let draw_rect =
                             Rect::from_center_size(thumb_rect.center(), thumb_rect.size() * scale);
-                        let corner_r = CornerRadius::same(
-                            (14.0 + 12.0 * morph_t).round().clamp(14.0, 26.0) as u8,
-                        );
-                        shapes::paint_rounded_artwork(
-                            ui.painter(),
-                            draw_rect,
-                            corner_r,
-                            tex_id,
-                            palette.secondary_container,
-                            Color32::WHITE,
-                        );
+                        let target_shape = playbar_hover_shape_for_track(track.as_ref().map(|t| t.id));
+                        if hover_t <= 0.002 {
+                            shapes::paint_rounded_artwork(
+                                ui.painter(),
+                                draw_rect,
+                                CornerRadius::same(10),
+                                tex_id,
+                                palette.secondary_container,
+                                Color32::WHITE,
+                            );
+                        } else if target_shape == shapes::M3eShapeKind::Circle {
+                            let r = (10.0 + 16.0 * hover_t).round().clamp(10.0, 26.0) as u8;
+                            shapes::paint_rounded_artwork(
+                                ui.painter(),
+                                draw_rect,
+                                CornerRadius::same(r),
+                                tex_id,
+                                palette.secondary_container,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            let poly = shapes::morph_shapes(
+                                shapes::playbar_rest_rounded_rect_polygon(),
+                                target_shape.polygon(),
+                                hover_t,
+                            );
+                            shapes::paint_morphed_artwork(
+                                ui.painter(),
+                                draw_rect,
+                                &poly,
+                                tex_id,
+                                palette.secondary_container,
+                                Color32::WHITE,
+                            );
+                        }
                         if tex_id.is_none() {
                             vector::paint_icon(
                                 ui.painter(),
@@ -3775,7 +3912,7 @@ impl M3eShellState {
                 );
             }
             M3eDestination::Search => {
-                render_search_tab(
+                hover_repaint |= render_search_tab(
                     ui,
                     palette,
                     lang,
@@ -3784,13 +3921,14 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
+                    &mut self.search_tab_group,
                     input,
                     &mut actions,
                     open_external_url,
                 );
             }
             M3eDestination::Library => {
-                render_library_tab(
+                hover_repaint |= render_library_tab(
                     ui,
                     palette,
                     lang,
@@ -3799,6 +3937,7 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
+                    &mut self.library_tab_group,
                     input,
                     &mut actions,
                     open_external_url,
@@ -6595,11 +6734,13 @@ fn render_search_tab(
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    tab_group: &mut DynamicButtonGroupState,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
-) {
+) -> bool {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
+    let mut needs_repaint = false;
 
     m3e_page_scroll(
         ui,
@@ -6611,26 +6752,24 @@ fn render_search_tab(
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for tab in SearchTab::ALL {
-                    let active = input.search_state.active_tab == tab;
-                    if m3e_pill_action_button(
-                        ui,
-                        i18n::search_tab_label(lang, tab),
-                        active,
-                        palette.primary,
-                        palette.on_primary,
-                        palette.surface_container_high,
-                        palette.on_surface,
-                        32.0,
-                    )
-                    .clicked()
-                    {
-                        actions.select_search_tab = Some(tab);
-                    }
-                }
-            });
+            let tab_opts: Vec<(SearchTab, &str)> = SearchTab::ALL
+                .into_iter()
+                .map(|tab| (tab, i18n::search_tab_label(lang, tab)))
+                .collect();
+            let (picked_tab, tab_rep) = m3e_stationary_pill_tabs(
+                ui,
+                "m3e_search_tabs",
+                &tab_opts,
+                input.search_state.active_tab,
+                32.0,
+                palette,
+                classic.appearance.m3e.motion_preset,
+                tab_group,
+            );
+            needs_repaint |= tab_rep;
+            if let Some(tab) = picked_tab {
+                actions.select_search_tab = Some(tab);
+            }
 
             let top = input
                 .search_state
@@ -6839,6 +6978,7 @@ fn render_search_tab(
             });
         });
     });
+    needs_repaint
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6851,10 +6991,12 @@ fn render_library_tab(
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    tab_group: &mut DynamicButtonGroupState,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
-) {
+) -> bool {
+    let mut needs_repaint = false;
     m3e_page_scroll(
         ui,
         "m3e_library_scroll",
@@ -6880,29 +7022,23 @@ fn render_library_tab(
             ];
 
             // Top sub-tab pills remain 100% stationary when switching Library tabs.
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for (sub, lbl) in subtabs {
-                    let active = classic.library_subtab == sub;
-                    if m3e_pill_action_button(
-                        ui,
-                        lbl,
-                        active,
-                        palette.primary,
-                        palette.on_primary,
-                        palette.surface_container_high,
-                        palette.on_surface,
-                        34.0,
-                    )
-                    .clicked()
-                    {
-                        if classic.library_subtab != sub {
-                            classic.library_subtab = sub;
-                        }
-                        actions.switch_library_subtab = Some(sub);
-                    }
+            let (picked_sub, sub_rep) = m3e_stationary_pill_tabs(
+                ui,
+                "m3e_library_tabs",
+                &subtabs,
+                classic.library_subtab,
+                34.0,
+                palette,
+                classic.appearance.m3e.motion_preset,
+                tab_group,
+            );
+            needs_repaint |= sub_rep;
+            if let Some(sub) = picked_sub {
+                if classic.library_subtab != sub {
+                    classic.library_subtab = sub;
                 }
-            });
+                actions.switch_library_subtab = Some(sub);
+            }
 
             let has_items = match classic.library_subtab {
                 LibrarySubTab::Liked => !input.liked_tracks.is_empty(),
@@ -7072,6 +7208,7 @@ fn render_library_tab(
                     });
         });
     });
+    needs_repaint
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8017,6 +8154,24 @@ pub fn render_m3e_loading_skeleton(
 
 const TOP_SETTINGS_ICON_WIDTH: f32 = 20.0;
 
+/// Shared M3E Studio sliders icon used identically by both the Top Bar and Focus View.
+pub(super) fn paint_m3e_studio_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    fg: Color32,
+) {
+    let s = size / 14.0;
+    for (y, knob_x) in [(-4.0, -2.0), (0.0, 3.0), (4.0, -1.0)] {
+        let row = center + vec2(0.0, y * s);
+        painter.line_segment(
+            [row - vec2(6.0 * s, 0.0), row + vec2(6.0 * s, 0.0)],
+            Stroke::new((1.0_f32 * s).max(1.0), fg),
+        );
+        painter.circle_filled(row + vec2(knob_x * s, 0.0), 1.7 * s, fg);
+    }
+}
+
 fn top_settings_action(
     ui: &mut Ui,
     palette: &M3ePalette,
@@ -8046,11 +8201,7 @@ fn top_settings_action(
         painter.galley(pos2(rect.left() + 13.0 + TOP_SETTINGS_ICON_WIDTH, rect.center().y - text.size().y * 0.5), text, fg);
     }
     if studio {
-        for (y, knob_x) in [(-4.0, -2.0), (0.0, 3.0), (4.0, -1.0)] {
-            let center = icon_center + vec2(0.0, y);
-            painter.line_segment([center - vec2(6.0, 0.0), center + vec2(6.0, 0.0)], Stroke::new(1.0_f32, fg));
-            painter.circle_filled(center + vec2(knob_x, 0.0), 1.7, fg);
-        }
+        paint_m3e_studio_icon(painter, icon_center, 14.0, fg);
     } else {
         vector::paint_icon(painter, IconKey::Gear, icon_center, 14.0, fg);
     }
@@ -11630,10 +11781,23 @@ mod tests {
         assert_eq!(h.shell.bento_state.queue_tab(), super::super::bento::QueueTab::UpNext);
         assert!(!h.shell.is_queue_open());
         assert!(h.shell.last_queue_drawer_rect().is_none());
-        assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Rect(ring)
-            if ring.stroke.width == 3.0 && ring.stroke.color.a() > 200
-                && ring.stroke_kind == egui::StrokeKind::Inside && ring.rect.height() > 100.0
-        )), "Q must paint a strong inside ring around the Up Next card");
+        assert!(
+            frame.shapes.iter().any(|entry| match &entry.shape {
+                Shape::Path(path) => {
+                    matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c.a() > 200)
+                        && path.stroke.width >= 2.4
+                        && path.points.len() >= 2
+                }
+                Shape::Rect(ring) => {
+                    ring.stroke.width >= 2.4
+                        && ring.stroke.color.a() > 200
+                        && ring.stroke_kind == egui::StrokeKind::Inside
+                        && ring.rect.height() > 100.0
+                }
+                _ => false,
+            }),
+            "Q must paint an animated M3E perimeter trace border around the Up Next card"
+        );
 
         for i in 1..=50 {
             let _ = h.step(&ctx, screen, 0.096 + i as f64 * 0.016, Vec::new(), false);
@@ -13552,6 +13716,12 @@ mod tests {
             state.thumb_hover_spring.spec.damping_ratio >= 1.0,
             "thumb hover spring must be critically damped to prevent jitter"
         );
+        let a = playbar_hover_shape_for_track(Some(101));
+        assert_eq!(a, playbar_hover_shape_for_track(Some(101)));
+        let distinct: std::collections::HashSet<_> = (1..40_u64)
+            .map(|id| playbar_hover_shape_for_track(Some(id)))
+            .collect();
+        assert!(distinct.len() >= 5, "expected varied expressive hover shapes, got {distinct:?}");
     }
 
     #[test]

@@ -116,6 +116,10 @@ pub struct M3eSettingsDrawerState {
     motion_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
+    font_pairing_group: DynamicButtonGroupState,
+    seed_source_group: DynamicButtonGroupState,
+    player_bar_style_group: DynamicButtonGroupState,
+    eq_preset_group: DynamicButtonGroupState,
     crossfade_style_group: DynamicButtonGroupState,
     instant_pause_switch: ExpressiveSwitchState,
     auto_radio_switch: ExpressiveSwitchState,
@@ -165,6 +169,10 @@ impl Default for M3eSettingsDrawerState {
             motion_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
+            font_pairing_group: DynamicButtonGroupState::default(),
+            seed_source_group: DynamicButtonGroupState::default(),
+            player_bar_style_group: DynamicButtonGroupState::default(),
+            eq_preset_group: DynamicButtonGroupState::default(),
             crossfade_style_group: DynamicButtonGroupState::default(),
             instant_pause_switch: ExpressiveSwitchState::default(),
             auto_radio_switch: ExpressiveSwitchState::default(),
@@ -548,8 +556,8 @@ pub fn render_m3e_settings_drawer(
                             .inner_margin(Margin {
                                 left: side_pad,
                                 right: right_pad,
-                                top: 10,
-                                bottom: 24,
+                                top: 6,
+                                bottom: 14,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -585,7 +593,13 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
-                                render_group_font_pairing(ui, appearance, &input, &mut out);
+                                render_group_font_pairing(
+                                    ui,
+                                    appearance,
+                                    drawer_state,
+                                    &input,
+                                    &mut out,
+                                );
                                 render_group_clock_styles(ui, appearance, &input, &mut out);
                                 render_group_bento_color_strategy(
                                     ui,
@@ -635,7 +649,7 @@ pub fn render_m3e_settings_drawer(
                         ui.painter(),
                         scroll.inner_rect,
                         input.palette.surface_container_low,
-                        20.0,
+                        11.0,
                         can_up,
                         can_down,
                         CornerRadius {
@@ -852,7 +866,7 @@ pub fn render_m3e_full_settings_view(
                                         ui.set_width(col_w);
                                         ui.spacing_mut().item_spacing.y = 12.0;
                                         crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
-                                            render_group_player_and_typography(ui, appearance, &input, &mut out);
+                                            render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
                                         });
                                         crate::ui::arrive::item(ui, arrive_since, 2, crate::ui::arrive::RISE, |ui| {
                                             render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
@@ -881,7 +895,7 @@ pub fn render_m3e_full_settings_view(
                                 render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
                             });
                             crate::ui::arrive::item(ui, arrive_since, 3, crate::ui::arrive::RISE, |ui| {
-                                render_group_player_and_typography(ui, appearance, &input, &mut out);
+                                render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
                             });
                             crate::ui::arrive::item(ui, arrive_since, 4, crate::ui::arrive::RISE, |ui| {
                                 render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
@@ -1360,11 +1374,24 @@ fn render_group_backdrop_composition(
 fn render_group_font_pairing(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    let selected: Vec<bool> = M3eFontPairing::ALL
+        .iter()
+        .map(|&fp| fp == appearance.m3e.font_pairing)
+        .collect();
+    let prev_pressed = drawer_state.font_pairing_group.last_pressed.clone();
+    let dt = ui.input(|i| i.stable_dt);
+    out.needs_repaint |= drawer_state
+        .font_pairing_group
+        .step(&prev_pressed, &selected, motion, dt);
+    let mut now_pressed = vec![false; M3eFontPairing::ALL.len()];
+
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::FontPairing));
         let gap = 6.0;
@@ -1373,30 +1400,38 @@ fn render_group_font_pairing(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for col in 0..2 {
-                    if let Some(&pairing) = M3eFontPairing::ALL.get(row * 2 + col) {
+                    let idx = row * 2 + col;
+                    if let Some(&pairing) = M3eFontPairing::ALL.get(idx) {
                         let active = appearance.m3e.font_pairing == pairing;
-                        let (bg, fg) = if active {
-                            (p.primary, p.on_primary)
-                        } else {
-                            (p.surface_container_high, p.on_surface_variant)
-                        };
-                        if tonal_pill_button(
+                        let t_sel = drawer_state.font_pairing_group.select_springs[idx]
+                            .value
+                            .clamp(0.0, 1.0);
+                        let t_press = drawer_state.font_pairing_group.press_springs[idx]
+                            .value
+                            .clamp(0.0, 1.0);
+                        let (clicked, pressed) = animated_tonal_pill_button(
                             ui,
                             m3e_font_pairing_label(lang, pairing),
-                            true,
-                            bg,
-                            fg,
+                            p,
+                            t_sel,
+                            t_press,
                             vec2(chip_w, 32.0),
-                        ) && !active
-                        {
+                        );
+                        now_pressed[idx] = pressed;
+                        if clicked && !active {
                             appearance.m3e.font_pairing = pairing;
                             out.config_changed = true;
+                            out.needs_repaint = true;
                         }
                     }
                 }
             });
         }
     });
+    if now_pressed != drawer_state.font_pairing_group.last_pressed {
+        drawer_state.font_pairing_group.last_pressed = now_pressed;
+        out.needs_repaint = true;
+    }
 }
 
 fn render_group_canvas_widgets(
@@ -1641,33 +1676,51 @@ fn render_group_seed_and_wallpaper(
             M3eSeedSource::Wallpaper,
             M3eSeedSource::Custom,
         ];
+        let selected: Vec<bool> = opts
+            .iter()
+            .map(|&s| s == appearance.m3e.seed_source)
+            .collect();
+        let prev_pressed = drawer_state.seed_source_group.last_pressed.clone();
+        let dt = ui.input(|i| i.stable_dt);
+        out.needs_repaint |= drawer_state
+            .seed_source_group
+            .step(&prev_pressed, &selected, motion, dt);
+        let mut now_pressed = vec![false; opts.len()];
         let gap = 6.0;
         let chip_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
         for row in 0..2 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for col in 0..2 {
-                    let src = opts[row * 2 + col];
+                    let idx = row * 2 + col;
+                    let src = opts[idx];
                     let active = appearance.m3e.seed_source == src;
-                    let (bg, fg) = if active {
-                        (p.primary, p.on_primary)
-                    } else {
-                        (p.surface_container_high, p.on_surface_variant)
-                    };
-                    if tonal_pill_button(
+                    let t_sel = drawer_state.seed_source_group.select_springs[idx]
+                        .value
+                        .clamp(0.0, 1.0);
+                    let t_press = drawer_state.seed_source_group.press_springs[idx]
+                        .value
+                        .clamp(0.0, 1.0);
+                    let (clicked, pressed) = animated_tonal_pill_button(
                         ui,
                         m3e_seed_source_label(lang, src),
-                        true,
-                        bg,
-                        fg,
+                        p,
+                        t_sel,
+                        t_press,
                         vec2(chip_w, 34.0),
-                    ) && !active
-                    {
+                    );
+                    now_pressed[idx] = pressed;
+                    if clicked && !active {
                         appearance.m3e.seed_source = src;
                         out.config_changed = true;
+                        out.needs_repaint = true;
                     }
                 }
             });
+        }
+        if now_pressed != drawer_state.seed_source_group.last_pressed {
+            drawer_state.seed_source_group.last_pressed = now_pressed;
+            out.needs_repaint = true;
         }
 
         if appearance.m3e.seed_source == M3eSeedSource::Custom {
@@ -2275,68 +2328,65 @@ fn render_group_block_decor(
 fn render_group_player_and_typography(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
+    let motion = appearance.m3e.motion_preset;
+    let selected: Vec<bool> = M3ePlayerBarStyle::ALL
+        .iter()
+        .map(|&s| s == appearance.m3e.player_bar_style)
+        .collect();
+    let prev_pressed = drawer_state.player_bar_style_group.last_pressed.clone();
+    let dt = ui.input(|i| i.stable_dt);
+    out.needs_repaint |= drawer_state
+        .player_bar_style_group
+        .step(&prev_pressed, &selected, motion, dt);
+    let mut now_pressed = vec![false; M3ePlayerBarStyle::ALL.len()];
+
     inspector_group(ui, p, |ui| {
         group_title(ui, p, tr(lang, "Thanh phát nhạc & Kiểu chữ", "Player Bar & Typography"));
         let gap = 6.0_f32;
         let btn_w = ((ui.available_width() - gap) * 0.5).floor().max(80.0);
         let btn_h = 34.0_f32;
-        let pill_r = CornerRadius::same(17);
         for row in 0..2 {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for col in 0..2 {
-                    let style = M3ePlayerBarStyle::ALL[row * 2 + col];
+                    let idx = row * 2 + col;
+                    let style = M3ePlayerBarStyle::ALL[idx];
                     let active = appearance.m3e.player_bar_style == style;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(btn_w, btn_h), Sense::click());
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let (bg, fg) = if active {
-                        (p.primary, p.on_primary)
-                    } else {
-                        (p.surface_container_high, p.on_surface_variant)
-                    };
-                    if ui.is_rect_visible(rect) {
-                        ui.painter().rect_filled(
-                            rect,
-                            pill_r,
-                            mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
-                        );
-                        let mut job = egui::text::LayoutJob::simple(
-                            m3e_player_bar_style_label(lang, style).to_string(),
-                            font_medium(ui.ctx(), OPTION_LABEL_SIZE),
-                            fg,
-                            (btn_w - 16.0).max(24.0),
-                        );
-                        job.wrap = egui::text::TextWrapping {
-                            max_width: (btn_w - 16.0).max(24.0),
-                            max_rows: 1,
-                            break_anywhere: false,
-                            overflow_character: Some('…'),
-                        };
-                        let galley = ui.painter().layout_job(job);
-                        ui.painter().galley(
-                            pos2(
-                                rect.center().x - galley.size().x * 0.5,
-                                rect.center().y - galley.size().y * 0.5,
-                            ),
-                            galley,
-                            fg,
-                        );
-                    }
-                    if resp.clicked() && !active {
+                    let t_sel = drawer_state.player_bar_style_group.select_springs[idx]
+                        .value
+                        .clamp(0.0, 1.0);
+                    let t_press = drawer_state.player_bar_style_group.press_springs[idx]
+                        .value
+                        .clamp(0.0, 1.0);
+                    let (clicked, pressed) = animated_tonal_pill_button(
+                        ui,
+                        m3e_player_bar_style_label(lang, style),
+                        p,
+                        t_sel,
+                        t_press,
+                        vec2(btn_w, btn_h),
+                    );
+                    now_pressed[idx] = pressed;
+                    if clicked && !active {
                         appearance.m3e.player_bar_style = style;
                         out.config_changed = true;
+                        out.needs_repaint = true;
                     }
                 }
             });
         }
     });
-    render_group_font_pairing(ui, appearance, input, out);
+    if now_pressed != drawer_state.player_bar_style_group.last_pressed {
+        drawer_state.player_bar_style_group.last_pressed = now_pressed;
+        out.needs_repaint = true;
+    }
+    render_group_font_pairing(ui, appearance, drawer_state, input, out);
 }
 
 fn render_settings_shortcuts_tab(
@@ -2430,7 +2480,7 @@ fn render_settings_shortcuts_tab(
                             } else {
                                 (p.surface_container_high, p.on_surface)
                             };
-                            if tonal_pill_button(ui, &key_label, true, bg, fg, vec2(118.0, 30.0)) {
+                            if tonal_pill_button(ui, &key_label, true, bg, fg, vec2(132.0, 30.0)) {
                                 drawer_state.recording_hotkey =
                                     if is_rec { None } else { Some(action) };
                                 out.needs_repaint = true;
@@ -2833,32 +2883,41 @@ fn render_settings_equalizer_tab(
         }
 
         let active_preset = eq::preset_name(&appearance.audio_dsp.eq_gains);
+        let selected_eq: Vec<bool> = eq::PRESETS
+            .iter()
+            .map(|&(name, _)| active_preset == Some(name))
+            .collect();
+        let prev_pressed = drawer_state.eq_preset_group.last_pressed.clone();
+        let dt = ui.input(|i| i.stable_dt);
+        out.needs_repaint |= drawer_state
+            .eq_preset_group
+            .step(&prev_pressed, &selected_eq, motion, dt);
+        let mut now_pressed = vec![false; eq::PRESETS.len()];
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for &(name, preset_gains) in &eq::PRESETS {
-                let selected = active_preset == Some(name);
-                let fill = if selected {
-                    p.primary
-                } else {
-                    p.surface_container_high
-                };
-                let fg = if selected {
-                    p.on_primary
-                } else {
-                    p.on_surface
-                };
+            for (idx, &(name, preset_gains)) in eq::PRESETS.iter().enumerate() {
+                let t_sel = drawer_state.eq_preset_group.select_springs[idx]
+                    .value
+                    .clamp(0.0, 1.0);
+                let t_press = drawer_state.eq_preset_group.press_springs[idx]
+                    .value
+                    .clamp(0.0, 1.0);
                 let w = (ui
                     .painter()
-                    .layout_no_wrap(name.to_string(), font_medium(ui.ctx(), 11.5), fg)
+                    .layout_no_wrap(name.to_string(), font_medium(ui.ctx(), 11.5), p.on_surface)
                     .size()
                     .x
                     + 22.0)
                     .max(54.0);
-                if tonal_pill_button(ui, name, true, fill, fg, vec2(w, 30.0)) {
+                let (clicked, pressed) =
+                    animated_tonal_pill_button(ui, name, p, t_sel, t_press, vec2(w, 30.0));
+                now_pressed[idx] = pressed;
+                if clicked {
                     appearance.audio_dsp.eq_gains = preset_gains;
                     if preset_gains.iter().any(|&g| g != 0.0) {
                         appearance.audio_dsp.eq_enabled = true;
                     }
+                    out.needs_repaint = true;
                     mark_dsp_dirty();
                 }
             }
@@ -2875,6 +2934,10 @@ fn render_settings_equalizer_tab(
                 mark_dsp_dirty();
             }
         });
+        if now_pressed != drawer_state.eq_preset_group.last_pressed {
+            drawer_state.eq_preset_group.last_pressed = now_pressed;
+            out.needs_repaint = true;
+        }
 
         render_m3e_eq_response_curve(
             ui,
@@ -3697,6 +3760,51 @@ fn render_system_info_group(
             .color(p.on_surface_variant),
         );
     });
+}
+
+fn animated_tonal_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    palette: &M3ePalette,
+    t_sel: f32,
+    t_press: f32,
+    size: Vec2,
+) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let pill_r = size.y * 0.5;
+    let squircle_r = (size.y * 0.28).clamp(7.0, 12.0).min(pill_r);
+    let r = pill_r + (squircle_r - pill_r) * t_press.clamp(0.0, 1.0) * 0.85;
+    let rounding = CornerRadius::same(r.round().clamp(4.0, 24.0) as u8);
+    let bg = mix_rgb(palette.surface_container_high, palette.primary, t_sel);
+    let fg = mix_rgb(palette.on_surface_variant, palette.on_primary, t_sel);
+    let state_bg = mix_rgb(bg, fg, m3e_state_layer_alpha(&resp));
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, rounding, state_bg);
+        let max_w = (size.x - 14.0).max(16.0);
+        let mut job = egui::text::LayoutJob::simple(
+            label.to_string(),
+            font_medium(ui.ctx(), OPTION_LABEL_SIZE),
+            fg,
+            max_w,
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: max_w,
+            max_rows: 1,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    (resp.clicked(), resp.is_pointer_button_down_on())
 }
 
 fn tonal_pill_button(

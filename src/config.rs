@@ -516,6 +516,13 @@ pub enum ClockStyle {
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyAction {
     JumpToVibe,
+    JumpToHome,
+    NextTab,
+    PrevTab,
+    JumpToTab1,
+    JumpToTab2,
+    JumpToTab3,
+    JumpToTab4,
     FocusSearch,
     ToggleFocusView,
     ToggleFullscreen,
@@ -534,8 +541,15 @@ pub enum HotkeyAction {
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 23] = [
         Self::JumpToVibe,
+        Self::JumpToHome,
+        Self::NextTab,
+        Self::PrevTab,
+        Self::JumpToTab1,
+        Self::JumpToTab2,
+        Self::JumpToTab3,
+        Self::JumpToTab4,
         Self::FocusSearch,
         Self::ToggleFocusView,
         Self::ToggleFullscreen,
@@ -556,6 +570,13 @@ impl HotkeyAction {
     pub fn default_binding(self) -> HotkeyBinding {
         match self {
             Self::JumpToVibe => HotkeyBinding::plain("V"),
+            Self::JumpToHome => HotkeyBinding::plain("H"),
+            Self::NextTab => HotkeyBinding::ctrl("Tab"),
+            Self::PrevTab => HotkeyBinding::ctrl_shift("Tab"),
+            Self::JumpToTab1 => HotkeyBinding::ctrl("Num1"),
+            Self::JumpToTab2 => HotkeyBinding::ctrl("Num2"),
+            Self::JumpToTab3 => HotkeyBinding::ctrl("Num3"),
+            Self::JumpToTab4 => HotkeyBinding::ctrl("Num4"),
             Self::FocusSearch => HotkeyBinding::ctrl("K"),
             Self::ToggleFocusView => HotkeyBinding::plain("F"),
             Self::ToggleFullscreen => HotkeyBinding::plain("F11"),
@@ -601,6 +622,15 @@ impl HotkeyBinding {
         Self {
             ctrl: true,
             shift: false,
+            alt: false,
+            key: key.into(),
+        }
+    }
+
+    pub fn ctrl_shift(key: impl Into<String>) -> Self {
+        Self {
+            ctrl: true,
+            shift: true,
             alt: false,
             key: key.into(),
         }
@@ -1048,6 +1078,21 @@ mod tests {
         parsed.sanitize();
         assert_eq!(parsed.binding_for(HotkeyAction::ToggleM3eStudio), HotkeyBinding::ctrl("S"));
         assert_eq!(parsed.binding_for(HotkeyAction::JumpToVibe), HotkeyBinding::plain("V"));
+        assert_eq!(parsed.binding_for(HotkeyAction::JumpToHome), HotkeyBinding::plain("H"));
+        assert_eq!(parsed.binding_for(HotkeyAction::NextTab), HotkeyBinding::ctrl("Tab"));
+        assert_eq!(parsed.binding_for(HotkeyAction::PrevTab), HotkeyBinding::ctrl_shift("Tab"));
+        assert_eq!(parsed.binding_for(HotkeyAction::JumpToTab1), HotkeyBinding::ctrl("Num1"));
+        assert_eq!(parsed.binding_for(HotkeyAction::JumpToTab2), HotkeyBinding::ctrl("Num2"));
+        assert_eq!(parsed.binding_for(HotkeyAction::JumpToTab3), HotkeyBinding::ctrl("Num3"));
+        assert_eq!(parsed.binding_for(HotkeyAction::JumpToTab4), HotkeyBinding::ctrl("Num4"));
+
+        // Legacy partial hotkey JSON must load cleanly and backfill all new defaults.
+        let legacy_hk = r#"{"bindings":{"jump_to_vibe":{"key":"V"}}}"#;
+        let mut legacy_parsed: HotkeyConfig =
+            serde_json::from_str(legacy_hk).expect("legacy hotkeys must deserialize");
+        legacy_parsed.sanitize();
+        assert_eq!(legacy_parsed.bindings.len(), HotkeyAction::ALL.len());
+        assert_eq!(legacy_parsed.binding_for(HotkeyAction::NextTab), HotkeyBinding::ctrl("Tab"));
     }
 
     #[test]

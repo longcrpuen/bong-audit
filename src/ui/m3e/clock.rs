@@ -621,26 +621,40 @@ fn condensed_split(
         hours,
         ink,
         hour_font,
-        vec2(cluster_budget_w * 0.59, target_h),
+        vec2(cluster_budget_w * 0.58, target_h),
     );
     let hour_bounds = optical_bounds(&hours);
     let span = hour_bounds.height();
-    let minutes = fit_clock_galley(
+    let period_h = (span * 0.20).max(5.0);
+    let min_gap = if span >= 20.0 { 3.0 } else { 1.5 };
+    let minute_h = (span * 0.74).min((span - period_h - min_gap).max(span * 0.56));
+    let mut minutes = fit_clock_galley(
         painter,
         minutes,
         accent,
         minute_font,
-        vec2(cluster_budget_w * 0.36, span * 0.65),
+        vec2(cluster_budget_w * 0.38, minute_h),
     );
     let period = fit_clock_galley(
         painter,
         am_pm.into(),
         ink,
         font_semibold,
-        vec2(cluster_budget_w * 0.36, span * 0.24),
+        vec2(cluster_budget_w * 0.38, period_h),
     );
-    let minute_bounds = optical_bounds(&minutes);
+    let mut minute_bounds = optical_bounds(&minutes);
     let period_bounds = optical_bounds(&period);
+    let max_min_h = (span - period_bounds.height() - min_gap).max(4.0);
+    if minute_bounds.height() > max_min_h {
+        minutes = fit_clock_galley(
+            painter,
+            minutes.text().to_owned(),
+            accent,
+            minute_font,
+            vec2(cluster_budget_w * 0.38, max_min_h),
+        );
+        minute_bounds = optical_bounds(&minutes);
+    }
     let right_w = minute_bounds.width().max(period_bounds.width());
     let gap = (span * 0.09)
         .clamp(gap_min, gap_max)
@@ -980,19 +994,169 @@ fn chrono_eq(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DualChamberLayout {
+    hours: Rect,
+    minutes: Rect,
+    seconds: Rect,
+    date: Option<Rect>,
+}
+
+/// Evaluates the exact `DualChamber` cubic Bézier diagonal divider X coordinate at screen `y`.
+fn dual_chamber_wave_x(card: Rect, y: f32) -> f32 {
+    if card.height() <= 0.0 || card.width() <= 0.0 {
+        return card.center().x;
+    }
+    let target_y = ((y - card.top()) / card.height()).clamp(0.0, 1.0) * 188.0;
+    let cubic = |p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32| -> [f32; 2] {
+        let u = 1.0 - t;
+        let b0 = u * u * u;
+        let b1 = 3.0 * u * u * t;
+        let b2 = 3.0 * u * t * t;
+        let b3 = t * t * t;
+        [
+            b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+            b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+        ]
+    };
+    let seg = if target_y <= 102.0 {
+        ([136.0, 0.0], [114.0, 42.0], [132.0, 76.0], [94.0, 102.0])
+    } else {
+        ([94.0, 102.0], [58.0, 126.0], [72.0, 164.0], [46.0, 188.0])
+    };
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..14 {
+        let mid = (lo + hi) * 0.5;
+        let pt = cubic(seg.0, seg.1, seg.2, seg.3, mid);
+        if pt[1] < target_y {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let x_norm = cubic(seg.0, seg.1, seg.2, seg.3, (lo + hi) * 0.5)[0] / 200.0;
+    card.left() + x_norm * card.width()
+}
+
+fn wave_x_min_over_y(card: Rect, y0: f32, y1: f32) -> f32 {
+    let mut best = f32::INFINITY;
+    for i in 0..=16 {
+        let y = egui::lerp(y0..=y1, i as f32 / 16.0);
+        best = best.min(dual_chamber_wave_x(card, y));
+    }
+    best
+}
+
+fn wave_x_max_over_y(card: Rect, y0: f32, y1: f32) -> f32 {
+    let mut best = f32::NEG_INFINITY;
+    for i in 0..=16 {
+        let y = egui::lerp(y0..=y1, i as f32 / 16.0);
+        best = best.max(dual_chamber_wave_x(card, y));
+    }
+    best
+}
+
+fn dual_chamber_layout(bounds: Rect, card: Rect, has_date: bool) -> DualChamberLayout {
+    let clearance = (card.width() * 0.025).clamp(3.0, 10.0);
+    let edge_x = (bounds.width() * 0.035).clamp(3.0, 10.0);
+    let edge_y = (bounds.height() * 0.03).clamp(2.0, 8.0);
+    let left_lim = bounds.left() + edge_x;
+    let right_lim = bounds.right() - edge_x;
+    let top_lim = bounds.top() + edge_y;
+    let bot_lim = bounds.bottom() - edge_y;
+    let bh = (bot_lim - top_lim).max(8.0);
+    let wide = bounds.width() / bounds.height().max(1.0) >= 1.22;
+
+    let date_h = if has_date {
+        (bh * if wide { 0.17 } else { 0.13 }).clamp(12.0, 28.0)
+    } else {
+        0.0
+    };
+    let date_gap = if has_date { (bh * 0.03).max(3.0) } else { 0.0 };
+    let sec_h = (bh * if wide { 0.20 } else { 0.15 }).clamp(12.0, 30.0);
+    let sec_gap = (bh * 0.03).max(3.0);
+
+    let hours_top = top_lim;
+    let hours_bot_max = (bot_lim - sec_h - sec_gap).max(hours_top + 4.0);
+    let minutes_top_min = (top_lim + date_h + date_gap).min(bot_lim - 4.0);
+    let minutes_bot = bot_lim;
+
+    let mut best_area = -1.0_f32;
+    let mut best_h_rect = Rect::NOTHING;
+    let mut best_m_rect = Rect::NOTHING;
+    // Two-digit black-round aspect ratio (~1.35:1) guides maximization of rendered glyph height.
+    const DIGIT_ASPECT: f32 = 1.35;
+
+    let frac_candidates: &[f32] = if wide {
+        &[0.52, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.94, 1.0]
+    } else {
+        &[0.42, 0.48, 0.54, 0.60, 0.66, 0.72, 0.78]
+    };
+    for &hf in frac_candidates {
+        let h_bot = (hours_top + (hours_bot_max - hours_top) * hf).min(hours_bot_max);
+        let h_max_r = wave_x_min_over_y(card, hours_top, h_bot) - clearance;
+        let hw = (h_max_r - left_lim).max(0.0);
+        let hh = (h_bot - hours_top).max(0.0);
+        if hw < 8.0 || hh < 8.0 {
+            continue;
+        }
+        for &mf in frac_candidates {
+            let m_top = (minutes_bot - (minutes_bot - minutes_top_min) * mf).max(minutes_top_min);
+            let m_min_l = wave_x_max_over_y(card, m_top, minutes_bot) + clearance;
+            let mw = (right_lim - m_min_l).max(0.0);
+            let mh = (minutes_bot - m_top).max(0.0);
+            if mw < 8.0 || mh < 8.0 {
+                continue;
+            }
+            let eq_w = hw.min(mw);
+            let eq_h = hh.min(mh);
+            let font_scale = (eq_w / DIGIT_ASPECT).min(eq_h);
+            // Small preference for taller vertical fill when font scale ties.
+            let score = font_scale + eq_h * 0.01;
+            if score > best_area {
+                best_area = score;
+                best_h_rect = Rect::from_min_size(pos2(left_lim, hours_top), vec2(eq_w, eq_h));
+                best_m_rect =
+                    Rect::from_min_size(pos2(right_lim - eq_w, minutes_bot - eq_h), vec2(eq_w, eq_h));
+            }
+        }
+    }
+
+    // Center each box vertically within its safe lane when there is slack.
+    if best_h_rect.is_positive() && best_m_rect.is_positive() {
+        let h_slack = ((hours_bot_max - hours_top) - best_h_rect.height()).max(0.0);
+        let h_shift = (h_slack * 0.35).min(h_slack);
+        let h_y0 = hours_top + h_shift;
+        let h_y1 = h_y0 + best_h_rect.height();
+        if best_h_rect.right() <= wave_x_min_over_y(card, h_y0, h_y1) - clearance {
+            best_h_rect = Rect::from_min_size(pos2(best_h_rect.left(), h_y0), best_h_rect.size());
+        }
+    }
+
+    let sec_top = (bot_lim - sec_h).max(best_h_rect.bottom() + 2.0).min(bot_lim);
+    let sec_wave_lim = wave_x_min_over_y(card, sec_top, bot_lim) - clearance;
+    let sec_w = (sec_wave_lim - left_lim).clamp(0.0, bounds.width() * 0.34);
+    let seconds = Rect::from_min_max(pos2(left_lim, sec_top), pos2(left_lim + sec_w, bot_lim));
+
+    let date = has_date.then(|| {
+        let date_bot = (top_lim + date_h).min(best_m_rect.top() - 2.0).max(top_lim);
+        let date_wave_lim = wave_x_max_over_y(card, top_lim, date_bot) + clearance;
+        let date_w = (right_lim - date_wave_lim).clamp(0.0, bounds.width() * 0.42);
+        Rect::from_min_max(pos2(right_lim - date_w, top_lim), pos2(right_lim, date_bot))
+    });
+
+    DualChamberLayout {
+        hours: best_h_rect,
+        minutes: best_m_rect,
+        seconds,
+        date,
+    }
+}
+
+#[cfg(test)]
 fn dual_chamber_digit_bounds(bounds: Rect, card: Rect) -> [Rect; 2] {
-    let inset = bounds.width() * 0.055;
-    let left = bounds.left() + inset;
-    let right = bounds.right() - inset;
-    let divider_clearance = card.width() * 0.04;
-    let width = (card.center().x - divider_clearance - left)
-        .min(right - (card.center().x + divider_clearance))
-        .max(0.0);
-    let size = vec2(width, bounds.height() * 0.41);
-    [
-        Rect::from_min_size(pos2(left, bounds.top() + bounds.height() * 0.07), size),
-        Rect::from_min_size(pos2(right - width, bounds.top() + bounds.height() * 0.52), size),
-    ]
+    let layout = dual_chamber_layout(bounds, card, false);
+    [layout.hours, layout.minutes]
 }
 
 pub(super) fn paint_dual_chamber(
@@ -1005,7 +1169,8 @@ pub(super) fn paint_dual_chamber(
     role: BentoSurfaceRole,
 ) {
     let (light, dark) = dual_chamber_tones(palette, role);
-    let [hours, minutes] = dual_chamber_digit_bounds(bounds, card);
+    let layout = dual_chamber_layout(bounds, card, date.is_some());
+    let [hours, minutes] = [layout.hours, layout.minutes];
     if hours.is_positive() && minutes.is_positive() {
         let digits = [(hours, time.hour, dark), (minutes, time.minute, light)];
         let fitted = digits.map(|(rect, value, ink)| {
@@ -1027,15 +1192,14 @@ pub(super) fn paint_dual_chamber(
             painter.galley(rect.center() - ink_bounds.center().to_vec2(), galley, ink);
         }
     }
-    let at = |x, y| card.min + card.size() * vec2(x, y);
-    let box_at = |l, t, r, b| Rect::from_min_max(at(l, t), at(r, b)).intersect(bounds);
-    if let Some(date) = date {
-        paint_fitted_text(
+    if let (Some(date), Some(date_rect)) = (date, layout.date) {
+        paint_aligned_text(
             painter,
-            box_at(0.69, 0.075, 0.95, 0.2),
+            date_rect,
             date,
             light,
             font_semibold,
+            Align2::RIGHT_CENTER,
         );
     }
     let seconds_font = if card.width() > card.height() {
@@ -1043,12 +1207,13 @@ pub(super) fn paint_dual_chamber(
     } else {
         font_display_tall_thin
     };
-    paint_fitted_text(
+    paint_aligned_text(
         painter,
-        box_at(0.06, 0.72, 0.25, 0.85),
+        layout.seconds,
         format!(":{:02}", time.second),
         dark,
         seconds_font,
+        Align2::LEFT_CENTER,
     );
 }
 
@@ -1346,14 +1511,16 @@ mod tests {
                     let (_, seconds) = glyphs(&format!(":{:02}", now.date_time.second));
                     assert_eq!(hour_face, minute_face);
                     assert_eq!(hour_face, family("m3e_display_black_round"));
-                    assert!(hour.right() < bounds.center().x && hour.bottom() < bounds.center().y);
-                    assert!(minute.left() > bounds.center().x && minute.top() > bounds.center().y);
-                    assert!(seconds.center().x < hour.center().x);
-                    let boxes = dual_chamber_digit_bounds(bounds, bounds);
-                    for (digits, cell) in [hour, minute].into_iter().zip(boxes) {
+                    let layout = dual_chamber_layout(bounds, bounds, false);
+                    assert!(hour.right() < wave_x_min_over_y(bounds, hour.top(), hour.bottom()) + 0.5);
+                    assert!(minute.left() > wave_x_max_over_y(bounds, minute.top(), minute.bottom()) - 0.5);
+                    assert!(!hour.intersects(minute), "{aspect}: HH {hour:?} overlapped MM {minute:?}");
+                    assert!(!hour.intersects(seconds), "{aspect}: HH {hour:?} overlapped :SS {seconds:?}");
+                    assert!(!minute.intersects(seconds), "{aspect}: MM {minute:?} overlapped :SS {seconds:?}");
+                    for (digits, cell) in [hour, minute].into_iter().zip([layout.hours, layout.minutes]) {
                         assert!(cell.expand(0.5).contains_rect(digits), "{aspect}: {digits:?} outside {cell:?}");
                     }
-                    assert!([hour, minute].into_iter().zip(boxes).any(|(digits, cell)|
+                    assert!([hour, minute].into_iter().zip([layout.hours, layout.minutes]).any(|(digits, cell)|
                         digits.width() >= cell.width() * 0.85 || digits.height() >= cell.height() * 0.85
                     ));
                 }
@@ -1393,6 +1560,88 @@ mod tests {
                 assert!(bounds.expand(0.01).contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
             }
         }
+    }
+
+    #[test]
+    fn dual_chamber_zero_overlap_and_no_wave_collision_across_aspects() {
+        for aspect in [0.65_f32, 0.85, 1.0, 1.4, 1.8, 2.2, 2.6] {
+            let card = Rect::from_min_size(Pos2::ZERO, vec2(180.0 * aspect, 180.0));
+            for has_date in [false, true] {
+                let bounds = if has_date {
+                    card
+                } else {
+                    Rect::from_min_max(pos2(14.0, 42.0), card.max - vec2(14.0, 32.0))
+                };
+                let l = dual_chamber_layout(bounds, card, has_date);
+                assert!(bounds.expand(0.5).contains_rect(l.hours));
+                assert!(bounds.expand(0.5).contains_rect(l.minutes));
+                assert!(bounds.expand(0.5).contains_rect(l.seconds));
+                assert!(!l.hours.intersects(l.minutes));
+                assert!(!l.hours.intersects(l.seconds));
+                assert!(!l.minutes.intersects(l.seconds));
+                for i in 0..=16 {
+                    let hy = egui::lerp(l.hours.top()..=l.hours.bottom(), i as f32 / 16.0);
+                    assert!(
+                        l.hours.right() < dual_chamber_wave_x(card, hy),
+                        "aspect={aspect} has_date={has_date}: HH collided with wave at y={hy}"
+                    );
+                    let my = egui::lerp(l.minutes.top()..=l.minutes.bottom(), i as f32 / 16.0);
+                    assert!(
+                        l.minutes.left() > dual_chamber_wave_x(card, my),
+                        "aspect={aspect} has_date={has_date}: MM collided with wave at y={my}"
+                    );
+                }
+                if let Some(d) = l.date {
+                    assert!(bounds.expand(0.5).contains_rect(d));
+                    assert!(!d.intersects(l.minutes));
+                    assert!(!d.intersects(l.hours));
+                    assert!(d.left() > dual_chamber_wave_x(card, d.bottom()));
+                }
+                if aspect >= 1.8 {
+                    assert!(
+                        l.hours.height() >= bounds.height() * 0.50,
+                        "wide aspect={aspect} must give HH tall box, got {} / {}",
+                        l.hours.height(),
+                        bounds.height()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn condensed_split_minutes_fill_tall_height_with_clear_period_gap() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let palette = super::super::color::generate_palette(
+            [70, 130, 220], M3eColorScheme::Expressive, M3eContrast::Standard, true,
+        );
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 160.0));
+        let mut now = test_time();
+        now.date_time.hour = 10;
+        now.date_time.minute = 48;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            condensed_split(&p, bounds, layout_aspect(bounds), now.date_time, &palette, BentoSurfaceRole::SecondaryContainer);
+        });
+        let find = |s: &str| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                Shape::Text(t) if t.galley.job.text == s => Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                _ => None,
+            }).unwrap()
+        };
+        let (hh, mm, am) = (find("10"), find("48"), find("AM"));
+        assert!(
+            mm.height() >= hh.height() * 0.68,
+            "expected tall minutes (>= 0.68 * hour), got {} vs {}",
+            mm.height(),
+            hh.height()
+        );
+        assert!(
+            am.top() - mm.bottom() >= 2.9,
+            "expected >= 3px gap between minutes and AM, got {}",
+            am.top() - mm.bottom()
+        );
     }
 
     #[test]

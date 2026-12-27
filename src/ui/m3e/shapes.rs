@@ -18,7 +18,7 @@ use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
 use crate::ui::artwork::{oklch_to_color, rgb_to_oklch};
-use crate::ui::color::unorm_tint;
+use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::m3e::color::{M3ePalette, tone_to_oklch_l};
 use crate::ui::m3e::motion::{LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier};
 
@@ -1416,6 +1416,16 @@ impl BackdropHeroShape {
         Self::Sunny,
     ];
 
+    fn to_shape_kind(self) -> M3eShapeKind {
+        match self {
+            Self::Cookie12 => M3eShapeKind::Cookie12,
+            Self::Cookie9 => M3eShapeKind::Cookie9,
+            Self::SoftBurst => M3eShapeKind::SoftBurst,
+            Self::Flower => M3eShapeKind::Flower,
+            Self::Sunny => M3eShapeKind::VerySunny,
+        }
+    }
+
     fn build(self, center: Pos2, r_out: f32, r_in: f32, rot_deg: f32) -> Vec<Pos2> {
         let base = (r_out + r_in) * 0.5;
         let amp = (r_out - r_in) * 0.5;
@@ -1456,6 +1466,16 @@ impl BackdropSecondaryShape {
         Self::Cookie6Sided,
         Self::Arch,
     ];
+
+    fn to_shape_kind(self) -> M3eShapeKind {
+        match self {
+            Self::Clover4 => M3eShapeKind::Clover4,
+            Self::Clover8 => M3eShapeKind::Clover8,
+            Self::PuffyDiamond => M3eShapeKind::PuffyDiamond,
+            Self::Cookie6Sided => M3eShapeKind::Cookie6Sided,
+            Self::Arch => M3eShapeKind::Arch,
+        }
+    }
 
     fn build(self, center: Pos2, r_out: f32, rot_deg: f32) -> Vec<Pos2> {
         match self {
@@ -1766,6 +1786,198 @@ pub fn paint_opaque_hct_backdrop(
     }
 }
 
+/// Paints a live hybrid vector morph between two Bản 1 opaque HCT backdrop seeds,
+/// interpolating wave offsets, flip-x, colors, and blob polygons via `ShapePolygon::lerp`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_morphed_opaque_hct_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    clip_rect: Rect,
+    palette: &M3ePalette,
+    from_seed: u64,
+    to_seed: u64,
+    t: f32,
+    overlay_tint_a: u8,
+) {
+    use super::art_geometry::{
+        PathSegment::{Cubic, Line},
+        Polygon, rounded_rect, sample_path,
+    };
+
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
+    let (is_dark, _) = hash_backdrop_palette(palette);
+    let tint_mix = |col: Color32| -> Color32 {
+        let opaque = Color32::from_rgb(col.r(), col.g(), col.b());
+        if overlay_tint_a > 0 {
+            mix_rgb(opaque, palette.surface, f32::from(overlay_tint_a) / 255.0)
+        } else {
+            opaque
+        }
+    };
+    let base_col = tint_mix(opaque_backdrop_base(palette, is_dark));
+    clipped.rect_filled(clip_rect, CornerRadius::ZERO, base_col);
+
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let e = 1.0 - inv * inv * inv;
+    let p0 = resolve_opaque_backdrop_params(from_seed);
+    let p1 = resolve_opaque_backdrop_params(to_seed);
+
+    let role_colors = |perm_idx: usize| -> [Color32; 8] {
+        let roles = [
+            palette.primary_container,
+            palette.secondary_container,
+            palette.tertiary_container,
+        ];
+        const PERMS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [1, 0, 2],
+            [0, 2, 1],
+            [2, 0, 1],
+            [1, 2, 0],
+            [2, 1, 0],
+        ];
+        let [rp, rs, rt] = PERMS[perm_idx % PERMS.len()];
+        let (role_a, role_b, role_c) = (roles[rp], roles[rs], roles[rt]);
+        [
+            tint_mix(opaque_hct_step(role_b, 11.0, 91.0, 0.048, is_dark)),
+            tint_mix(opaque_hct_step(role_a, 10.0, 92.0, 0.052, is_dark)),
+            tint_mix(opaque_hct_step(role_a, 14.0, 88.0, 0.062, is_dark)),
+            tint_mix(opaque_hct_step(role_b, 18.0, 84.0, 0.068, is_dark)),
+            tint_mix(opaque_hct_step(role_c, 21.0, 81.0, 0.072, is_dark)),
+            tint_mix(opaque_hct_step(role_a, 16.0, 86.0, 0.066, is_dark)),
+            tint_mix(opaque_hct_step(role_c, 23.0, 79.0, 0.078, is_dark)),
+            tint_mix(opaque_hct_step(role_b, 15.0, 87.0, 0.058, is_dark)),
+        ]
+    };
+    let c0 = role_colors(p0.role_perm);
+    let c1 = role_colors(p1.role_perm);
+    let mix_c = |i: usize| -> Color32 { mix_rgb(c0[i], c1[i], e) };
+
+    let scale = (rect.width() / 1600.0).max(rect.height() / 900.0);
+    let ox = rect.left() + (rect.width() - 1600.0 * scale) * 0.5;
+    let oy = rect.top() + (rect.height() - 900.0 * scale) * 0.5;
+    let flip0 = if p0.flip_x { 1.0_f32 } else { 0.0 };
+    let flip1 = if p1.flip_x { 1.0_f32 } else { 0.0 };
+    let flip_t = egui::lerp(flip0..=flip1, e);
+    let map = |pt: Pos2| -> Pos2 {
+        let vx = egui::lerp(pt.x..=(1600.0 - pt.x), flip_t);
+        pos2(ox + vx * scale, oy + pt.y * scale)
+    };
+    let clip_poly = rounded_rect(clip_rect, [0.0; 4]);
+    let emit = |raw_pts: Vec<Pos2>, color: Color32| {
+        let pts: Vec<Pos2> = raw_pts.into_iter().map(map).collect();
+        let mesh = Polygon::new(pts).mesh(|pt| pt, &clip_poly, color);
+        if !mesh.indices.is_empty() {
+            clipped.add(Shape::mesh(mesh));
+        }
+    };
+    let emit_blob = |poly: &ShapePolygon, center: Pos2, radius: f32, rot_deg: f32, color: Color32| {
+        let rot = rot_deg.to_radians();
+        let (s, c) = rot.sin_cos();
+        let stride = SHAPE_POINTS / polygon_lod_points((radius * scale * 2.0).max(64.0));
+        let pts: Vec<Pos2> = poly
+            .points
+            .iter()
+            .step_by(stride)
+            .map(|&[x, y]| {
+                let rx = (x * c - y * s) * radius;
+                let ry = (x * s + y * c) * radius;
+                map(pos2(center.x + rx, center.y + ry))
+            })
+            .collect();
+        let mesh = Polygon::new(pts).mesh(|pt| pt, &clip_poly, color);
+        if !mesh.indices.is_empty() {
+            clipped.add(Shape::mesh(mesh));
+        }
+    };
+
+    // 1) topWave
+    emit(
+        sample_path(
+            [-80.0, -40.0],
+            &[
+                Line([860.0, -40.0]),
+                Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
+                Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
+            ],
+        ),
+        mix_c(0),
+    );
+    // 2) wave1
+    let d1 = egui::lerp(p0.dy1..=p1.dy1, e);
+    emit(
+        sample_path(
+            [-80.0, 650.0 + d1],
+            &[
+                Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
+                Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [1680.0, 85.0 + d1]),
+                Line([1680.0, 940.0]),
+                Line([-80.0, 940.0]),
+            ],
+        ),
+        mix_c(1),
+    );
+    // 3) wave2
+    let d2 = egui::lerp(p0.dy2..=p1.dy2, e);
+    emit(
+        sample_path(
+            [-80.0, 770.0 + d2],
+            &[
+                Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
+                Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [1680.0, 225.0 + d2]),
+                Line([1680.0, 940.0]),
+                Line([-80.0, 940.0]),
+            ],
+        ),
+        mix_c(2),
+    );
+    // 4) wave3
+    let d3 = egui::lerp(p0.dy3..=p1.dy3, e);
+    emit(
+        sample_path(
+            [560.0, 940.0],
+            &[
+                Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [1680.0, 420.0 + d3]),
+                Line([1680.0, 940.0]),
+            ],
+        ),
+        mix_c(3),
+    );
+    // 5) optional wave4 smoothly entering/exiting from below viewport
+    if p0.tier_count == 4 || p1.tier_count == 4 {
+        let d4_0 = if p0.tier_count == 4 { p0.dy4 } else { 360.0 };
+        let d4_1 = if p1.tier_count == 4 { p1.dy4 } else { 360.0 };
+        let d4 = egui::lerp(d4_0..=d4_1, e);
+        emit(
+            sample_path(
+                [860.0, 940.0],
+                &[
+                    Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
+                    Line([1680.0, 940.0]),
+                ],
+            ),
+            mix_c(4),
+        );
+    }
+
+    // 6) Hero Shape (2 concentric tiers) + subtle mid-morph pulse
+    let pulse = 1.0 + 0.04 * (PI * e).sin();
+    let hero_poly = ShapePolygon::lerp(p0.hero_shape.to_shape_kind(), p1.hero_shape.to_shape_kind(), e);
+    let hero_rot = egui::lerp(p0.hero_rot_deg..=p1.hero_rot_deg, e);
+    let hero_center = pos2(1425.0, 150.0);
+    emit_blob(&hero_poly, hero_center, 330.0 * pulse, hero_rot, mix_c(5));
+    emit_blob(&hero_poly, hero_center, 178.0 * pulse, hero_rot + 15.0, mix_c(6));
+
+    // 7) Secondary Shape
+    let sec_poly = ShapePolygon::lerp(p0.sec_shape.to_shape_kind(), p1.sec_shape.to_shape_kind(), e);
+    let sec_rot = egui::lerp(p0.sec_rot_deg..=p1.sec_rot_deg, e);
+    emit_blob(&sec_poly, pos2(165.0, 780.0), 285.0 * pulse, sec_rot, mix_c(7));
+}
+
 /// Paints the locked Bản 1 (`100% Opaque HCT`) app backdrop over `viewport_rect`.
 #[cfg(test)]
 pub fn paint_m3e_backdrop(
@@ -1972,66 +2184,75 @@ pub fn paint_rounded_artwork(
     }
 }
 
+/// Cached rounded-rect polygon matching `r_frac` (`corner_radius / dim`) in `[-1.0, 1.0]` box space.
+fn build_rounded_rect_polygon(r_frac: f32) -> ShapePolygon {
+    let r = (r_frac * 2.0).clamp(0.02, 0.99);
+    let inner = 1.0 - r;
+    let mut raw = Vec::with_capacity(512);
+    let push_line = |pts: &mut Vec<[f32; 2]>, a: [f32; 2], b: [f32; 2], steps: usize| {
+        for i in 0..steps {
+            let u = i as f32 / steps as f32;
+            pts.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]);
+        }
+    };
+    let push_arc = |pts: &mut Vec<[f32; 2]>, c: [f32; 2], a0: f32, a1: f32, steps: usize| {
+        for i in 0..steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+        }
+    };
+    push_line(&mut raw, [0.0, -1.0], [inner, -1.0], 32);
+    push_arc(&mut raw, [inner, -inner], -FRAC_PI_2, 0.0, 48);
+    push_line(&mut raw, [1.0, -inner], [1.0, inner], 64);
+    push_arc(&mut raw, [inner, inner], 0.0, FRAC_PI_2, 48);
+    push_line(&mut raw, [inner, 1.0], [-inner, 1.0], 64);
+    push_arc(&mut raw, [-inner, inner], FRAC_PI_2, PI, 48);
+    push_line(&mut raw, [-1.0, inner], [-1.0, -inner], 64);
+    push_arc(&mut raw, [-inner, -inner], PI, PI + FRAC_PI_2, 48);
+    push_line(&mut raw, [-inner, -1.0], [0.0, -1.0], 32);
+
+    let n = raw.len();
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0_f32);
+    let mut total = 0.0_f32;
+    for i in 0..n {
+        let a = raw[i];
+        let b = raw[(i + 1) % n];
+        total += (b[0] - a[0]).hypot(b[1] - a[1]);
+        cum.push(total);
+    }
+    let mut points = [[0.0_f32; 2]; SHAPE_POINTS];
+    let mut seg = 0usize;
+    for (k, dst) in points.iter_mut().enumerate() {
+        let target_s = (k as f32 / SHAPE_POINTS as f32) * total;
+        while seg + 1 < n && cum[seg + 1] < target_s {
+            seg += 1;
+        }
+        let s0 = cum[seg];
+        let s1 = cum[seg + 1];
+        let frac = if (s1 - s0) > 1e-7 {
+            ((target_s - s0) / (s1 - s0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a = raw[seg];
+        let b = raw[(seg + 1) % n];
+        *dst = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
+    }
+    ShapePolygon { points }
+}
+
 /// Box-space `r_frac = 0.22` rounded-rect polygon matching `paint_rounded_artwork` pixel-for-pixel
 /// at rest (`t = 0.0`) so hover morph transitions start with zero scale/corner snap.
 pub(crate) fn hover_rest_rounded_rect_polygon() -> &'static ShapePolygon {
     static REST_POLY: OnceLock<ShapePolygon> = OnceLock::new();
-    REST_POLY.get_or_init(|| {
-        let r = 0.44_f32; // 0.22 * 2.0 in [-1.0, 1.0] box coordinates
-        let inner = 1.0 - r;
-        let mut raw = Vec::with_capacity(512);
-        let push_line = |pts: &mut Vec<[f32; 2]>, a: [f32; 2], b: [f32; 2], steps: usize| {
-            for i in 0..steps {
-                let u = i as f32 / steps as f32;
-                pts.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]);
-            }
-        };
-        let push_arc = |pts: &mut Vec<[f32; 2]>, c: [f32; 2], a0: f32, a1: f32, steps: usize| {
-            for i in 0..steps {
-                let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
-                pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
-            }
-        };
-        push_line(&mut raw, [0.0, -1.0], [inner, -1.0], 32);
-        push_arc(&mut raw, [inner, -inner], -FRAC_PI_2, 0.0, 48);
-        push_line(&mut raw, [1.0, -inner], [1.0, inner], 64);
-        push_arc(&mut raw, [inner, inner], 0.0, FRAC_PI_2, 48);
-        push_line(&mut raw, [inner, 1.0], [-inner, 1.0], 64);
-        push_arc(&mut raw, [-inner, inner], FRAC_PI_2, PI, 48);
-        push_line(&mut raw, [-1.0, inner], [-1.0, -inner], 64);
-        push_arc(&mut raw, [-inner, -inner], PI, PI + FRAC_PI_2, 48);
-        push_line(&mut raw, [-inner, -1.0], [0.0, -1.0], 32);
+    REST_POLY.get_or_init(|| build_rounded_rect_polygon(0.22))
+}
 
-        let n = raw.len();
-        let mut cum = Vec::with_capacity(n + 1);
-        cum.push(0.0_f32);
-        let mut total = 0.0_f32;
-        for i in 0..n {
-            let a = raw[i];
-            let b = raw[(i + 1) % n];
-            total += (b[0] - a[0]).hypot(b[1] - a[1]);
-            cum.push(total);
-        }
-        let mut points = [[0.0_f32; 2]; SHAPE_POINTS];
-        let mut seg = 0usize;
-        for (k, dst) in points.iter_mut().enumerate() {
-            let target_s = (k as f32 / SHAPE_POINTS as f32) * total;
-            while seg + 1 < n && cum[seg + 1] < target_s {
-                seg += 1;
-            }
-            let s0 = cum[seg];
-            let s1 = cum[seg + 1];
-            let frac = if (s1 - s0) > 1e-7 {
-                ((target_s - s0) / (s1 - s0)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let a = raw[seg];
-            let b = raw[(seg + 1) % n];
-            *dst = [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
-        }
-        ShapePolygon { points }
-    })
+/// Box-space `r_frac = 10.0 / 52.0` rounded-square polygon matching Playbar idle `CornerRadius::same(10)`.
+pub(crate) fn playbar_rest_rounded_rect_polygon() -> &'static ShapePolygon {
+    static PLAYBAR_REST_POLY: OnceLock<ShapePolygon> = OnceLock::new();
+    PLAYBAR_REST_POLY.get_or_init(|| build_rounded_rect_polygon(10.0 / 52.0))
 }
 
 /// Paints a square cover tile that rests in `Squircle` and spring-morphs into `target_shape`

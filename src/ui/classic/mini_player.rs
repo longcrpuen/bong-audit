@@ -306,7 +306,8 @@ pub fn render_mini_player_with_bg(
                 },
             );
 
-            // Corner actions (laid out right-to-left: Close, Restore, Heart).
+            // Corner actions (laid out right-to-left: Close, Restore, Heart, BG Mode).
+            let mut corner_tooltip: Option<(Rect, String)> = None;
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(corner_rect)
@@ -314,58 +315,60 @@ pub fn render_mini_player_with_bg(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let close_tip = theme.tr("Thoát Bông", "Exit Bông");
-                    if mini_icon_button(
+                    let close_resp = mini_corner_button(
                         ui,
-                        theme,
                         "bong_mini_close_btn",
                         vec2(24.0, 24.0),
                         hover_pill,
-                        close_tip,
                         |p, c, hov| {
                             let fg = if hov {
                                 theme.on_surface
                             } else {
                                 theme.on_surface_variant
                             };
-                            icons::paint_close_icon(p, c, 13.0, fg);
+                            icons::paint_m3e_close_icon(p, c, 14.0, fg);
                         },
-                    )
-                    .clicked()
-                    {
+                    );
+                    if close_resp.hovered() {
+                        corner_tooltip = Some((close_resp.rect, close_tip.to_string()));
+                    }
+                    if close_resp.clicked() {
                         win_actions.close = true;
                     }
 
-                    if mini_icon_button(
+                    let restore_tip = theme.tr("Mở lại cửa sổ đầy đủ", "Restore full window");
+                    let restore_resp = mini_corner_button(
                         ui,
-                        theme,
                         "bong_mini_restore_btn",
                         vec2(24.0, 24.0),
                         hover_pill,
-                        theme.tr("Mở lại cửa sổ đầy đủ", "Restore full window"),
                         |p, c, hov| {
                             let fg = if hov {
                                 theme.on_surface
                             } else {
                                 theme.on_surface_variant
                             };
-                            icons::paint_restore_window_icon(p, c, 14.0, fg);
+                            icons::paint_m3e_restore_window_icon(p, c, 15.0, fg);
                         },
-                    )
-                    .clicked()
-                    {
+                    );
+                    if restore_resp.hovered() {
+                        corner_tooltip = Some((restore_resp.rect, restore_tip.to_string()));
+                    }
+                    if restore_resp.clicked() {
                         win_actions.toggle_mini_player = true;
                     }
 
                     if let Some(ref track) = state.active_track {
                         let is_liked = liked_ids.contains(&track.id);
                         let pill_idx = ui.painter().add(egui::Shape::Noop);
-                        let (heart_act, heart_resp) = icons::borderless_heart_button(
+                        let (heart_act, heart_resp) = icons::borderless_heart_button_styled(
                             ui,
                             ("bong_mini_heart", track.id),
                             is_liked,
                             vec2(24.0, 24.0),
-                            15.0,
+                            15.5,
                             theme,
+                            true,
                         );
                         if heart_resp.hovered() {
                             ui.painter().set(
@@ -389,42 +392,41 @@ pub fn render_mini_player_with_bg(
                             theme.tr("Nền", "BG"),
                             bg_mode_short_label(theme.lang, cur_mode)
                         );
-                        if mini_icon_button(
+                        let active_bg = cur_mode != PlayerSurfaceBgMode::Theme;
+                        let bg_resp = mini_corner_button(
                             ui,
-                            theme,
                             "bong_mini_bg_mode_btn",
                             vec2(24.0, 24.0),
                             hover_pill,
-                            &tip,
                             |p, c, hov| {
                                 let fg = if hov {
                                     theme.on_surface
                                 } else {
                                     theme.on_surface_variant
                                 };
-                                let ring_col = match cur_mode {
-                                    PlayerSurfaceBgMode::Theme => fg,
-                                    PlayerSurfaceBgMode::AppBackdrop
-                                    | PlayerSurfaceBgMode::AlbumArtTonal => {
-                                        if theme.is_light {
-                                            Color32::from_rgb(196, 48, 56)
-                                        } else {
-                                            Color32::from_rgb(235, 87, 87)
-                                        }
-                                    }
-                                };
-                                p.circle_stroke(c, 5.5, Stroke::new(1.3_f32, fg));
-                                p.circle_filled(c, 2.3, ring_col);
+                                icons::paint_m3e_backdrop_layers_icon(
+                                    p,
+                                    c,
+                                    14.5,
+                                    fg,
+                                    theme.primary,
+                                    active_bg,
+                                );
                             },
-                        )
-                        .clicked()
-                        {
+                        );
+                        if bg_resp.hovered() {
+                            corner_tooltip = Some((bg_resp.rect, tip));
+                        }
+                        if bg_resp.clicked() {
                             opts.m3e_cfg.mini_player_bg_mode = cur_mode.next();
                             *opts.config_changed = true;
                         }
                     }
                 },
             );
+            if let Some((anchor_r, tip_text)) = corner_tooltip {
+                paint_mini_corner_tooltip(ctx, card_rect, anchor_r, &tip_text, theme);
+            }
 
             // Bottom inset interactive pill seekbar (`>= 12px` horizontal inset, `>= 8px` lift).
             let seek_left = (card_rect.left() + MINI_SEEK_INSET_X).min(card_rect.right());
@@ -576,6 +578,56 @@ pub fn render_mini_player_with_bg(
 
     icons::render_unlike_hold_hint(ctx, theme);
     (player_actions, win_actions)
+}
+
+fn mini_corner_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    size: egui::Vec2,
+    hover_pill: Color32,
+    paint_glyph: impl FnOnce(&egui::Painter, Pos2, bool),
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same((size.y * 0.5).round() as u8), hover_pill);
+    }
+    paint_glyph(ui.painter(), rect.center(), hovered);
+    resp
+}
+
+/// Dark tonal non-overlapping tooltip placed to the left of Mini Player top-row buttons
+/// so it never collides with the playback timestamp row below.
+fn paint_mini_corner_tooltip(
+    ctx: &egui::Context,
+    card_rect: Rect,
+    anchor_rect: Rect,
+    text: &str,
+    theme: &BongTheme,
+) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("bong_mini_corner_tooltip"),
+    ));
+    let galley = painter.layout_no_wrap(text.to_owned(), theme.medium(11.0), theme.on_surface);
+    let pill_w = (galley.size().x + 14.0).ceil();
+    let pill_h = 22.0_f32;
+    let right = (anchor_rect.left() - 6.0).min(card_rect.right() - 8.0);
+    let left = (right - pill_w).max(card_rect.left() + 8.0);
+    let top = (anchor_rect.center().y - pill_h * 0.5).max(card_rect.top() + 6.0);
+    let rect = Rect::from_min_size(pos2(left, top), vec2((right - left).max(16.0), pill_h));
+    painter.rect_filled(rect, CornerRadius::same(7), theme.surface_container_highest);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.22)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, theme.on_surface);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -959,5 +1011,103 @@ mod tests {
         assert!(!has_outer_border, "Mini Player must have zero 1px hard outer border stroke");
         assert!(has_concentric_art, "Mini Player artwork must sit at 8px pad with 16px radius");
         assert!(has_inset_lifted_seek, "Mini Player seekbar must be inset >=12px X and lifted >=8px Y");
+    }
+
+    #[test]
+    fn mini_player_bg_icon_has_no_red_dot_and_tooltip_avoids_timestamp() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let mut latch = SeekLatchState::default();
+        let state = sample_state(true);
+        let liked = HashSet::new();
+        let mut cfg = AppearanceConfig {
+            preset: PresetId::Fluent,
+            theme_mode: ThemeMode::Dark,
+            language: AppLanguage::En,
+            ..Default::default()
+        };
+        cfg.m3e.mini_player_bg_mode = PlayerSurfaceBgMode::AppBackdrop;
+        let theme = BongTheme::from_appearance(&cfg, None, FLUENT_FALLBACK_ACCENT, false);
+        let app_pal = crate::ui::m3e::color::generate_palette(
+            bong::config::DEFAULT_M3E_SEED,
+            bong::config::M3eColorScheme::Expressive,
+            bong::config::M3eContrast::Standard,
+            true,
+        );
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(MINI_PLAYER_W, MINI_PLAYER_H));
+        // BG mode button sits left of Heart, Restore, Close in top-right corner.
+        let bg_hover = pos2(card.right() - 10.0 - 24.0 * 3.0 - 3.0 * 3.0 - 12.0, card.top() + 22.0);
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let mut out = egui::FullOutput::default();
+        for f in 0..3 {
+            let mut changed = false;
+            out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(card),
+                    time: Some(1.0 + f as f64 * 0.05),
+                    events: vec![egui::Event::PointerMoved(bg_hover)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_mini_player_with_bg(
+                        ctx,
+                        &theme,
+                        &state,
+                        &liked,
+                        &mut artwork,
+                        &mut latch,
+                        None,
+                        Instant::now(),
+                        Some(MiniPlayerBgOpts {
+                            m3e_cfg: &mut cfg.m3e,
+                            app_palette: &app_pal,
+                            album_palette: None,
+                            is_dark: true,
+                            config_changed: &mut changed,
+                        }),
+                    );
+                },
+            );
+        }
+        let red_dot = Color32::from_rgb(235, 87, 87);
+        let mut saw_red_dot = false;
+        let mut tip_rect: Option<Rect> = None;
+        let mut time_rect: Option<Rect> = None;
+        fn scan(
+            s: &egui::Shape,
+            red_dot: Color32,
+            saw_red_dot: &mut bool,
+            tip_rect: &mut Option<Rect>,
+            time_rect: &mut Option<Rect>,
+        ) {
+            match s {
+                egui::Shape::Circle(c) if c.fill == red_dot => *saw_red_dot = true,
+                egui::Shape::Text(t) => {
+                    let r = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    if t.galley.text().starts_with("BG:") {
+                        *tip_rect = Some(r);
+                    } else if t.galley.text().contains(" / ") {
+                        *time_rect = Some(r);
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for x in v {
+                        scan(x, red_dot, saw_red_dot, tip_rect, time_rect);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            scan(&cs.shape, red_dot, &mut saw_red_dot, &mut tip_rect, &mut time_rect);
+        }
+        assert!(!saw_red_dot, "Mini Player BG mode icon must not render a red recording dot");
+        let tip = tip_rect.expect("expected BG mode hover tooltip");
+        let time = time_rect.expect("expected playback timestamp");
+        assert!(
+            !tip.intersects(time),
+            "BG tooltip {tip:?} must not overlap timestamp {time:?}"
+        );
     }
 }

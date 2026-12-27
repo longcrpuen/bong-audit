@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use bong::models::RepeatMode;
 use egui::{
-    Color32, CornerRadius, CursorIcon, Id, Order, Painter, Pos2, Rect, Response, Sense, Ui, Vec2,
-    pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Id, Order, Painter, Pos2, Rect, Response, Sense, Stroke,
+    Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::preset::PresetId;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::{anim_bool_timed, lerp_color};
+use crate::ui::color::{anim_bool_timed, lerp_color, unorm_tint};
 
 const DEFAULT_UNLIKE_MS: f64 = 600.0;
 const UNLIKE_RETURN_SECS: f64 = 0.22;
@@ -291,6 +291,105 @@ pub fn paint_restore_window_icon(painter: &Painter, center: Pos2, size: f32, col
     vector::paint_icon(painter, IconKey::RestoreWindow, center, size, color);
 }
 
+/// Bold rounded M3E-weight stacked layers icon for Mini Player background mode switching.
+/// Uses theme-coherent `fg` + `accent` with zero red recording dots.
+pub fn paint_m3e_backdrop_layers_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    fg: Color32,
+    accent: Color32,
+    active: bool,
+) {
+    let s = size * 0.5;
+    let stroke_col = if active { accent } else { fg };
+    let sw = (size * 0.135).clamp(1.7, 2.2);
+    // Upper diamond layer
+    let top = vec2(0.0, -s * 0.68);
+    let right = vec2(s * 0.82, -s * 0.18);
+    let bottom = vec2(0.0, s * 0.30);
+    let left = vec2(-s * 0.82, -s * 0.18);
+    let diamond = vec![center + top, center + right, center + bottom, center + left];
+    if active {
+        painter.add(egui::Shape::convex_polygon(
+            diamond.clone(),
+            unorm_tint(accent, 0.28),
+            Stroke::NONE,
+        ));
+    }
+    painter.add(egui::Shape::closed_line(diamond, Stroke::new(sw, stroke_col)));
+    // Lower chevron shelf
+    let l1 = center + vec2(-s * 0.78, s * 0.24);
+    let m1 = center + vec2(0.0, s * 0.72);
+    let r1 = center + vec2(s * 0.78, s * 0.24);
+    painter.line_segment([l1, m1], Stroke::new(sw, fg));
+    painter.line_segment([m1, r1], Stroke::new(sw, fg));
+    painter.circle_filled(l1, sw * 0.5, fg);
+    painter.circle_filled(m1, sw * 0.5, fg);
+    painter.circle_filled(r1, sw * 0.5, fg);
+}
+
+/// Bold rounded M3E-weight heart icon (plump filled when liked, bold rounded outline when unliked).
+pub fn paint_m3e_bold_heart_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    filled: bool,
+    color: Color32,
+) {
+    if filled {
+        vector::paint_icon(painter, IconKey::HeartFilled, center, size * 1.08, color);
+    } else {
+        let s = size * 0.44;
+        let pts: Vec<Pos2> = (0..32)
+            .map(|i| {
+                let t = std::f32::consts::TAU * (i as f32 / 32.0);
+                let x = 16.0 * t.sin().powi(3);
+                let y = -(13.0 * t.cos()
+                    - 5.0 * (2.0 * t).cos()
+                    - 2.0 * (3.0 * t).cos()
+                    - (4.0 * t).cos());
+                center + vec2(x, y + 1.4) * (s / 16.0)
+            })
+            .collect();
+        let sw = (size * 0.14).clamp(1.8, 2.3);
+        painter.add(egui::Shape::closed_line(pts, Stroke::new(sw, color)));
+    }
+}
+
+/// Bold rounded M3E-weight restore-window icon (rounded frame + bold diagonal expand arrow).
+pub fn paint_m3e_restore_window_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.44;
+    let sw = (size * 0.14).clamp(1.8, 2.2);
+    let r = Rect::from_center_size(center + vec2(0.0, 0.2), Vec2::splat(s * 1.9));
+    painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(sw, color), egui::StrokeKind::Middle);
+    let p0 = pos2(r.left() + s * 0.46, r.bottom() - s * 0.46);
+    let p1 = pos2(r.right() - s * 0.42, r.top() + s * 0.42);
+    painter.line_segment([p0, p1], Stroke::new(sw, color));
+    let h0 = pos2(p1.x - s * 0.52, p1.y);
+    let h1 = pos2(p1.x, p1.y + s * 0.52);
+    painter.line_segment([h0, p1], Stroke::new(sw, color));
+    painter.line_segment([p1, h1], Stroke::new(sw, color));
+    for pt in [p0, p1, h0, h1] {
+        painter.circle_filled(pt, sw * 0.5, color);
+    }
+}
+
+/// Bold rounded M3E-weight close (`×`) icon with circular endcaps matching Play/Pause weight.
+pub fn paint_m3e_close_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let d = size * 0.34;
+    let sw = (size * 0.165).clamp(1.9, 2.4);
+    let a0 = center + vec2(-d, -d);
+    let a1 = center + vec2(d, d);
+    let b0 = center + vec2(d, -d);
+    let b1 = center + vec2(-d, d);
+    painter.line_segment([a0, a1], Stroke::new(sw, color));
+    painter.line_segment([b0, b1], Stroke::new(sw, color));
+    for pt in [a0, a1, b0, b1] {
+        painter.circle_filled(pt, sw * 0.5, color);
+    }
+}
+
 /// Allocates and renders an icon-only clickable button with pointer cursor and optional tooltip.
 pub fn icon_only_button(
     ui: &mut Ui,
@@ -419,6 +518,19 @@ pub fn borderless_heart_button(
     icon_size: f32,
     theme: &BongTheme,
 ) -> (HeartAction, Response) {
+    borderless_heart_button_styled(ui, id_salt, is_liked, size, icon_size, theme, false)
+}
+
+/// Variant of `borderless_heart_button` allowing bold rounded M3E heart weight (Mini Player).
+pub fn borderless_heart_button_styled(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    is_liked: bool,
+    size: Vec2,
+    icon_size: f32,
+    theme: &BongTheme,
+    bold_m3e: bool,
+) -> (HeartAction, Response) {
     let id = ui.make_persistent_id(id_salt);
     let phase_id = id.with("unlike_hold");
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
@@ -447,7 +559,11 @@ pub fn borderless_heart_button(
         } else {
             theme.on_surface_variant
         };
-        paint_heart_icon(ui.painter(), rect.center(), draw_size, false, fg);
+        if bold_m3e {
+            paint_m3e_bold_heart_icon(ui.painter(), rect.center(), draw_size, false, fg);
+        } else {
+            paint_heart_icon(ui.painter(), rect.center(), draw_size, false, fg);
+        }
         if resp.clicked() {
             action = HeartAction::Like;
         }
@@ -560,7 +676,11 @@ pub fn borderless_heart_button(
     let fg = lerp_color(dim_gray, active_fg, fill_factor);
 
     if drain_progress > 0.001 {
-        paint_heart_icon(ui.painter(), rect.center(), draw_size, false, dim_gray);
+        if bold_m3e {
+            paint_m3e_bold_heart_icon(ui.painter(), rect.center(), draw_size, false, dim_gray);
+        } else {
+            paint_heart_icon(ui.painter(), rect.center(), draw_size, false, dim_gray);
+        }
         if fill_factor > 0.02 {
             let half = draw_size * 0.52;
             let fill_top = rect.center().y + half - (half * 2.0 * fill_factor);
@@ -569,8 +689,14 @@ pub fn borderless_heart_button(
                 pos2(rect.right() + 2.0, rect.bottom() + 2.0),
             );
             let clipped = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_rect));
-            paint_heart_icon(&clipped, rect.center(), draw_size, true, fg);
+            if bold_m3e {
+                paint_m3e_bold_heart_icon(&clipped, rect.center(), draw_size, true, fg);
+            } else {
+                paint_heart_icon(&clipped, rect.center(), draw_size, true, fg);
+            }
         }
+    } else if bold_m3e {
+        paint_m3e_bold_heart_icon(ui.painter(), rect.center(), draw_size, true, fg);
     } else {
         paint_heart_icon(ui.painter(), rect.center(), draw_size, true, fg);
     }

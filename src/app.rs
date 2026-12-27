@@ -91,6 +91,13 @@ enum SmtcPlaybackStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
     JumpToVibe,
+    JumpToHome,
+    NextTab,
+    PrevTab,
+    JumpToTab1,
+    JumpToTab2,
+    JumpToTab3,
+    JumpToTab4,
     TogglePause,
     SeekBackward,
     SeekForward,
@@ -5206,9 +5213,39 @@ impl BongApp {
             hotkey_recording,
         ) {
             match action {
-                ShortcutAction::JumpToVibe => {
+                ShortcutAction::JumpToVibe
+                | ShortcutAction::JumpToHome
+                | ShortcutAction::NextTab
+                | ShortcutAction::PrevTab
+                | ShortcutAction::JumpToTab1
+                | ShortcutAction::JumpToTab2
+                | ShortcutAction::JumpToTab3
+                | ShortcutAction::JumpToTab4 => {
                     if m3e_active && !repeat {
-                        self.m3e_shell.jump_to_vibe();
+                        use crate::ui::m3e::shell::M3eDestination as D;
+                        let nav_opt = match action {
+                            ShortcutAction::JumpToVibe | ShortcutAction::JumpToTab1 => {
+                                self.m3e_shell.jump_to_destination(D::Bento)
+                            }
+                            ShortcutAction::JumpToHome | ShortcutAction::JumpToTab2 => {
+                                self.m3e_shell.jump_to_destination(D::Home)
+                            }
+                            ShortcutAction::JumpToTab3 => {
+                                self.m3e_shell.jump_to_destination(D::Explore)
+                            }
+                            ShortcutAction::JumpToTab4 => {
+                                self.m3e_shell.jump_to_destination(D::Library)
+                            }
+                            ShortcutAction::NextTab => self.m3e_shell.cycle_top_tab(1),
+                            ShortcutAction::PrevTab => self.m3e_shell.cycle_top_tab(-1),
+                            _ => None,
+                        };
+                        if let Some(nav) = nav_opt {
+                            let classic = self.shell.classic_mut();
+                            classic.nav = nav;
+                            classic.pending_scroll_reset = true;
+                            classic.tab_changed_this_frame = true;
+                        }
                         self.pending_toggle_fullscreen |= self.window_fullscreen;
                         self.apply_views_actions(
                             ctx,
@@ -6402,6 +6439,13 @@ fn map_hotkey_action(action: bong::config::HotkeyAction) -> ShortcutAction {
     use bong::config::HotkeyAction as H;
     match action {
         H::JumpToVibe => ShortcutAction::JumpToVibe,
+        H::JumpToHome => ShortcutAction::JumpToHome,
+        H::NextTab => ShortcutAction::NextTab,
+        H::PrevTab => ShortcutAction::PrevTab,
+        H::JumpToTab1 => ShortcutAction::JumpToTab1,
+        H::JumpToTab2 => ShortcutAction::JumpToTab2,
+        H::JumpToTab3 => ShortcutAction::JumpToTab3,
+        H::JumpToTab4 => ShortcutAction::JumpToTab4,
         H::FocusSearch => ShortcutAction::FocusSearch,
         H::ToggleFocusView => ShortcutAction::ToggleFocusView,
         H::ToggleFullscreen => ShortcutAction::ToggleFullscreen,

@@ -183,6 +183,77 @@ pub fn paint_resolved_block_decor(
     );
 }
 
+/// Resolves 2 distinct low-contrast geometric shapes inside the Playbar container,
+/// driven by the shared `block_decor_seed`. Zero sine waves.
+pub fn resolve_playbar_decor(bar_rect: Rect, seed: u64) -> [ResolvedBlockDecor; 2] {
+    let h = bar_rect.height().max(48.0);
+    let mut rng0 = fnv1a_block_seed("playbar_decor_0", seed);
+    let mut rng1 = fnv1a_block_seed("playbar_decor_1", seed);
+    let idx0 = (splitmix_next(&mut rng0) % OFFICIAL_M3E_SHAPES.len() as u64) as usize;
+    let raw_idx1 = (splitmix_next(&mut rng1) % (OFFICIAL_M3E_SHAPES.len() - 1) as u64) as usize;
+    let idx1 = if raw_idx1 >= idx0 { raw_idx1 + 1 } else { raw_idx1 };
+
+    let make = |rng: &mut u64, idx: usize, nx_min: f32, nx_max: f32| {
+        let shape = OFFICIAL_M3E_SHAPES[idx];
+        let nx = nx_min + splitmix_f32(rng) * (nx_max - nx_min);
+        let ny = 0.16 + splitmix_f32(rng) * 0.68;
+        let dim = h * (0.95 + splitmix_f32(rng) * 0.40);
+        let rot = (splitmix_f32(rng) - 0.5) * 0.85;
+        let center = bar_rect.min + bar_rect.size() * vec2(nx, ny);
+        ResolvedBlockDecor {
+            shape,
+            anchor: BlockDecorAnchor::EdgeMid,
+            rect: Rect::from_center_size(center, vec2(dim, dim)),
+            rotation_rad: rot,
+            alpha_scale: 1.0,
+        }
+    };
+    [
+        make(&mut rng0, idx0, 0.10, 0.34),
+        make(&mut rng1, idx1, 0.66, 0.92),
+    ]
+}
+
+/// Paints 2 subtle random Playbar background decor shapes clipped to `(bar_rect, bar_r)`.
+#[cfg(test)]
+pub fn paint_playbar_decor(
+    painter: &Painter,
+    bar_rect: Rect,
+    bar_r: CornerRadius,
+    seed: u64,
+    ink: Color32,
+    base_alpha: f32,
+) {
+    for d in resolve_playbar_decor(bar_rect, seed) {
+        paint_resolved_block_decor(painter, bar_rect, bar_r, d, ink, base_alpha);
+    }
+}
+
+/// Morphs the 2 Playbar background decor shapes smoothly from `prev_seed` to `seed`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_playbar_decor_morphed(
+    painter: &Painter,
+    bar_rect: Rect,
+    bar_r: CornerRadius,
+    prev_seed: Option<u64>,
+    seed: u64,
+    t: f32,
+    ink: Color32,
+    base_alpha: f32,
+) {
+    let curr = resolve_playbar_decor(bar_rect, seed);
+    if let Some(ps) = prev_seed.filter(|&ps| ps != seed && t < 0.999) {
+        let prev = resolve_playbar_decor(bar_rect, ps);
+        for i in 0..2 {
+            paint_morphed_block_decor(painter, bar_rect, bar_r, prev[i], curr[i], t, ink, base_alpha);
+        }
+    } else {
+        for d in curr {
+            paint_resolved_block_decor(painter, bar_rect, bar_r, d, ink, base_alpha);
+        }
+    }
+}
+
 /// Morphs a block decor shape, position, size, and rotation from `from` to `to` using `ShapePolygon::lerp`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_morphed_block_decor(
@@ -854,6 +925,46 @@ mod tests {
                 mesh_count >= 7,
                 "expected >= 7 opaque Bản 1 wave/shape meshes, got {mesh_count}"
             );
+        }
+    }
+
+    #[test]
+    fn playbar_decor_restores_two_distinct_clipped_shapes_and_morphs() {
+        let ctx = egui::Context::default();
+        let pal = sample_palette(true);
+        let bar = Rect::from_min_size(pos2(16.0, 600.0), vec2(1200.0, 84.0));
+        let bar_r = CornerRadius::same(28);
+        let a = resolve_playbar_decor(bar, 3);
+        let b = resolve_playbar_decor(bar, 3);
+        assert_eq!(a, b);
+        assert_ne!(a[0].shape, a[1].shape, "playbar decor shapes must be distinct");
+        let c = resolve_playbar_decor(bar, 4);
+        assert_ne!(a, c, "rerolling seed must change playbar decor");
+
+        for (prev, t) in [(None, 1.0_f32), (Some(3), 0.5)] {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                if prev.is_none() {
+                    paint_playbar_decor(&p, bar, bar_r, 4, pal.primary, 0.08);
+                } else {
+                    paint_playbar_decor_morphed(&p, bar, bar_r, prev, 4, t, pal.primary, 0.08);
+                }
+            });
+            let meshes: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    Shape::Mesh(m) if !m.indices.is_empty() => Some(m),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes.len(), 2, "expected 2 playbar decor meshes");
+            for m in meshes {
+                for v in &m.vertices {
+                    let sdf = rounded_rect_sdf_per_corner(bar, bar_r, v.pos);
+                    assert!(sdf <= 1.0, "playbar decor vertex leaked past rounded bar: {sdf}");
+                }
+            }
         }
     }
 
