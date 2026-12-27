@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use bong::audio::{ProcessMemoryMb, eq};
 use bong::config::{
     AppLanguage, CloseAction, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3E_SCRIM_DEFAULT,
-    M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBackdropDashMode, M3eBackdropPreset, M3eBentoColorStrategy,
+    M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBentoColorStrategy,
     M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
     M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
 };
@@ -30,7 +30,7 @@ use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::color::{unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
-    M3eTextKey, close_action_label, m3e_backdrop_preset_label, m3e_color_preset_label,
+    M3eTextKey, close_action_label, m3e_color_preset_label,
     m3e_contrast_label, m3e_font_pairing_label, m3e_motion_preset_label,
     m3e_player_bar_style_label, m3e_scheme_label, m3e_seed_source_label, m3e_text,
     m3e_ui_family_label, tr,
@@ -40,7 +40,7 @@ use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
     self, DynamicButtonGroupState, ExpressiveSwitchState, concentric_corner_radius,
     concentric_radius, font_mono_bold, m3e_connected_button_group, m3e_expressive_switch,
-    m3e_standard_button_group, m3e_state_layer_alpha, m3e_vertical_scroll,
+    m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
@@ -107,8 +107,6 @@ pub struct M3eSettingsDrawerState {
     ui_family_group: DynamicButtonGroupState,
     contrast_group: DynamicButtonGroupState,
     motion_group: DynamicButtonGroupState,
-    dash_mode_group: DynamicButtonGroupState,
-    backdrop_preset_group: DynamicButtonGroupState,
     bento_color_strategy_group: DynamicButtonGroupState,
     block_decor_group: DynamicButtonGroupState,
     crossfade_style_group: DynamicButtonGroupState,
@@ -156,8 +154,6 @@ impl Default for M3eSettingsDrawerState {
             ui_family_group: DynamicButtonGroupState::default(),
             contrast_group: DynamicButtonGroupState::default(),
             motion_group: DynamicButtonGroupState::default(),
-            dash_mode_group: DynamicButtonGroupState::default(),
-            backdrop_preset_group: DynamicButtonGroupState::default(),
             bento_color_strategy_group: DynamicButtonGroupState::default(),
             block_decor_group: DynamicButtonGroupState::default(),
             crossfade_style_group: DynamicButtonGroupState::default(),
@@ -408,6 +404,7 @@ pub struct M3eSettingsOutput {
     pub needs_repaint: bool,
     pub drawer_rect: Option<Rect>,
     pub scrim_rect: Option<Rect>,
+    pub scroll_offset_y: f32,
 }
 
 /// Computes docked scrim & sheet bounds strictly between `top_inset` and `bottom_inset`
@@ -479,7 +476,8 @@ pub fn render_m3e_settings_drawer(
     }
     let sheet_w = sheet_rect.width();
 
-    // Tonal scrim bounded below top chrome and above bottom dock; click outside to close.
+    // Invisible click-outside dismiss region bounded below top chrome and above bottom dock.
+    // No dark scrim fill is painted so users can inspect live theme/color changes at 100% brightness.
     M3eLayer::DrawerScrim
         .area()
         .movable(false)
@@ -489,11 +487,6 @@ pub fn render_m3e_settings_drawer(
         .default_size(scrim_rect.size())
         .show(ctx, |ui| {
             ui.set_clip_rect(scrim_rect);
-            ui.painter().rect_filled(
-                scrim_rect,
-                CornerRadius::ZERO,
-                unorm_black(0.32 * slide_t),
-            );
             let left_rect = Rect::from_min_max(
                 scrim_rect.min,
                 pos2(sheet_rect.left().max(scrim_rect.left()), scrim_rect.bottom()),
@@ -543,7 +536,7 @@ pub fn render_m3e_settings_drawer(
                             .inner_margin(Margin {
                                 left: side_pad,
                                 right: right_pad,
-                                top: 2,
+                                top: 10,
                                 bottom: 20,
                             })
                             .show(ui, |ui| {
@@ -651,11 +644,7 @@ pub fn render_m3e_full_settings_view(
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
 
-    let floating_clearance = if appearance.m3e.player_bar_style != M3ePlayerBarStyle::CleanDocked {
-        136.0
-    } else {
-        0.0
-    };
+    let floating_clearance = 0.0;
     let card_r_px = appearance
         .m3e
         .card_radius_px
@@ -663,7 +652,7 @@ pub fn render_m3e_full_settings_view(
     let safe_pad_x = controls::optical_safe_pad_x(card_r_px).ceil() as i8;
     let safe_pad_y = controls::optical_safe_pad_y(card_r_px).ceil().max(16.0) as i8;
     let hdr_card_r = controls::corner_u8(card_r_px);
-    let _ = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
         Frame::new()
             .inner_margin(Margin {
                 left: 22,
@@ -768,7 +757,6 @@ pub fn render_m3e_full_settings_view(
                                         render_group_backdrop_composition(
                                             ui,
                                             appearance,
-                                            drawer_state,
                                             &input,
                                             &mut out,
                                         );
@@ -873,7 +861,6 @@ pub fn render_m3e_full_settings_view(
                             render_group_backdrop_composition(
                                 ui,
                                 appearance,
-                                drawer_state,
                                 &input,
                                 &mut out,
                             );
@@ -959,6 +946,7 @@ pub fn render_m3e_full_settings_view(
                 }
             });
     });
+    out.scroll_offset_y = scroll_out.state.offset.y;
 
     out
 }
@@ -969,14 +957,23 @@ fn render_drawer_header(
     lang: AppLanguage,
     out: &mut M3eSettingsOutput,
 ) {
-    Frame::new()
+    let outer_r = DRAWER_OUTER_RADIUS_PX.round() as u8;
+    let hdr_resp = Frame::new()
+        .fill(palette.surface_container)
+        .corner_radius(CornerRadius {
+            nw: outer_r,
+            ne: 0,
+            sw: 0,
+            se: 0,
+        })
         .inner_margin(Margin {
             left: 18,
             right: 14,
             top: 16,
-            bottom: 10,
+            bottom: 12,
         })
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(m3e_text(lang, M3eTextKey::M3eSettings))
@@ -1009,7 +1006,13 @@ fn render_drawer_header(
                     }
                 });
             });
-        });
+        })
+        .response;
+    let r = hdr_resp.rect;
+    ui.painter().line_segment(
+        [pos2(r.left(), r.bottom() - 0.5), pos2(r.right(), r.bottom() - 0.5)],
+        Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.50)),
+    );
 }
 
 fn inspector_group(ui: &mut Ui, palette: &M3ePalette, add_contents: impl FnOnce(&mut Ui)) {
@@ -1092,6 +1095,7 @@ pub(super) const PALETTE_PRESETS: [M3eColorPreset; 11] = [
     M3eColorPreset::Lavender,
 ];
 
+#[cfg(test)]
 pub(super) fn swatch_label(
     painter: &egui::Painter,
     rect: Rect,
@@ -1099,7 +1103,7 @@ pub(super) fn swatch_label(
     palette_card: bool,
 ) -> (Pos2, std::sync::Arc<egui::Galley>) {
     let (left, bottom) = if palette_card { (14., 10.) } else { (15., 12.) };
-    let font = font_medium(painter.ctx(), 12.5);
+    let font = font_medium(painter.ctx(), 12.0);
     let layout = |size| {
         painter.layout_no_wrap(
             text.to_owned(),
@@ -1130,6 +1134,68 @@ pub(super) fn swatch_label(
     )
 }
 
+pub(super) fn uniform_swatch_font_metrics(
+    painter: &egui::Painter,
+    card_width: f32,
+    labels: &[&str],
+    palette_card: bool,
+) -> (f32, f32) {
+    let left = if palette_card { 14.0 } else { 15.0 };
+    let right = if palette_card {
+        card_width * 0.5 - 6.0
+    } else {
+        card_width * studio_swatches::SCHEME_LABEL_FRACTION - 3.0
+    };
+    let avail_w = (right - left).max(1.0);
+    let base_font = font_medium(painter.ctx(), 12.0);
+    let layout = |text: &str, size: f32| {
+        painter.layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::new(size, base_font.family.clone()),
+            Color32::WHITE,
+        )
+    };
+    let mut size = 12.0_f32;
+    for &text in labels {
+        let mut g = layout(text, size);
+        if g.mesh_bounds.width() > avail_w {
+            size = (size * (avail_w / g.mesh_bounds.width())).max(1.0);
+            g = layout(text, size);
+            while g.mesh_bounds.width() > avail_w && size > 1.0 {
+                size = (size * (avail_w / g.mesh_bounds.width()).min(0.95)).max(1.0);
+                g = layout(text, size);
+            }
+        }
+    }
+    let mut max_ink_bottom = 0.0_f32;
+    for &text in labels {
+        let g = layout(text, size);
+        max_ink_bottom = max_ink_bottom.max(g.mesh_bounds.bottom());
+    }
+    (size, max_ink_bottom)
+}
+
+pub(super) fn swatch_label_uniform(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    palette_card: bool,
+    font_size: f32,
+    baseline_ink_bottom: f32,
+) -> (Pos2, std::sync::Arc<egui::Galley>) {
+    let (left, bottom) = if palette_card { (14., 10.) } else { (15., 12.) };
+    let font = font_medium(painter.ctx(), font_size);
+    let label = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let ink = label.mesh_bounds;
+    (
+        pos2(
+            rect.left() + left - ink.left(),
+            rect.bottom() - bottom - baseline_ink_bottom,
+        ),
+        label,
+    )
+}
+
 fn render_group_expressive_palette(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -1155,6 +1221,10 @@ fn render_group_expressive_palette(
         let total = PALETTE_PRESETS.len();
         let rows = total.div_ceil(cols);
         let rounding = CornerRadius::same(20);
+        let preset_labels: [&str; 11] =
+            std::array::from_fn(|i| m3e_color_preset_label(lang, PALETTE_PRESETS[i]));
+        let (label_font_size, label_baseline_bottom) =
+            uniform_swatch_font_metrics(ui.painter(), tile_w, &preset_labels, true);
 
         for row in 0..rows {
             ui.horizontal(|ui| {
@@ -1182,7 +1252,14 @@ fn render_group_expressive_palette(
                                 ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                             }
 
-                            let (label_pos, galley) = swatch_label(ui.painter(), rect, label, true);
+                            let (label_pos, galley) = swatch_label_uniform(
+                                ui.painter(),
+                                rect,
+                                label,
+                                true,
+                                label_font_size,
+                                label_baseline_bottom,
+                            );
                             ui.painter().galley_with_override_text_color(
                                 label_pos + vec2(0.0, 1.0),
                                 galley.clone(),
@@ -1236,64 +1313,14 @@ fn render_group_expressive_palette(
 fn render_group_backdrop_composition(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
-    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
-    let motion = appearance.m3e.motion_preset;
 
     inspector_group(ui, p, |ui| {
         group_title(ui, p, m3e_text(lang, M3eTextKey::BackdropComposition));
-        let preset_opts: [(M3eBackdropPreset, &str); 5] =
-            M3eBackdropPreset::ALL.map(|preset| (preset, m3e_backdrop_preset_label(lang, preset)));
-        let (bp_pick, bp_rep) = m3e_standard_button_group(
-            ui,
-            "m3e_settings_backdrop_preset",
-            &preset_opts,
-            appearance.m3e.backdrop_preset,
-            30.0,
-            p,
-            motion,
-            &mut drawer_state.backdrop_preset_group,
-        );
-        out.needs_repaint |= bp_rep;
-        if let Some(chosen) = bp_pick {
-            if appearance.m3e.backdrop_preset != chosen {
-                appearance.m3e.backdrop_preset = chosen;
-                out.config_changed = true;
-            }
-        }
-
-        ui.label(option_row_label(ui, p, m3e_text(lang, M3eTextKey::DashedStrokeMode)));
-        let dash_opts = [
-            (
-                M3eBackdropDashMode::OuterHalo,
-                tr(lang, "Vòng ngoài", "Outer Ring"),
-            ),
-            (
-                M3eBackdropDashMode::ExactContour,
-                tr(lang, "Viền sát", "Tight Outline"),
-            ),
-        ];
-        let (d_pick, d_rep) = m3e_connected_button_group(
-            ui,
-            "m3e_settings_dash_mode",
-            &dash_opts,
-            appearance.m3e.backdrop_dash_mode,
-            34.0,
-            p,
-            motion,
-            &mut drawer_state.dash_mode_group,
-        );
-        out.needs_repaint |= d_rep;
-        if let Some(chosen) = d_pick {
-            if appearance.m3e.backdrop_dash_mode != chosen {
-                appearance.m3e.backdrop_dash_mode = chosen;
-                out.config_changed = true;
-            }
-        }
 
         let row_w = ui.available_width().max(140.0);
         let gap = 6.0_f32;
@@ -1919,6 +1946,10 @@ fn render_group_color_scheme(
             88.0
         };
         let rounding = CornerRadius::same(22);
+        let scheme_labels: [&str; 9] =
+            std::array::from_fn(|i| m3e_scheme_label(input.lang, M3eColorScheme::ALL[i]));
+        let (scheme_font_size, scheme_baseline_bottom) =
+            uniform_swatch_font_metrics(ui.painter(), card_w, &scheme_labels, false);
         for (row, schemes) in M3eColorScheme::ALL.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -1930,7 +1961,14 @@ fn render_group_color_scheme(
                     let response = response.on_hover_cursor(CursorIcon::PointingHand);
                     if ui.is_rect_visible(rect) {
                         let tones = swatches[idx];
-                        let (label_pos, galley) = swatch_label(ui.painter(), rect, name, false);
+                        let (label_pos, galley) = swatch_label_uniform(
+                            ui.painter(),
+                            rect,
+                            name,
+                            false,
+                            scheme_font_size,
+                            scheme_baseline_bottom,
+                        );
                         ui.painter().rect_filled(rect, rounding, tones[0]);
                         drawer_state.scheme_meshes[idx].paint(ui.painter(), rect, tones, |size| {
                             studio_swatches::scheme_mesh(size, idx, tones)
@@ -4233,9 +4271,14 @@ mod tests {
             let (_r, rows) = locate(scheme_lbl);
             assert_eq!(rows, 1, "scheme label {scheme_lbl} must stay single-line");
         }
-        for bp in M3eBackdropPreset::ALL {
-            assert!(rendered.contains(m3e_backdrop_preset_label(AppLanguage::En, bp)));
+        for obsolete in ["Tension", "Gallery", "Outer Ring", "Tight Outline"] {
+            assert!(
+                !rendered.contains(obsolete),
+                "obsolete backdrop control {obsolete:?} must be removed"
+            );
         }
+        assert!(rendered.contains("Randomize Layout"));
+        assert!(rendered.contains("Reset"));
         assert!(rendered.contains("Expressive Dock"));
         assert!(rendered.contains("Floating Pill"));
         assert!(rendered.contains("Clean Docked"));
@@ -4290,7 +4333,7 @@ mod tests {
                     });
                 },
             );
-            let rects: Vec<_> = PALETTE_PRESETS
+            let entries: Vec<_> = PALETTE_PRESETS
                 .iter()
                 .map(|&preset| {
                     let label = m3e_color_preset_label(AppLanguage::En, preset);
@@ -4300,16 +4343,20 @@ mod tests {
                             Shape::Text(text) if text.galley.job.text == label => {
                                 assert_eq!(text.galley.rows.len(), 1, "{label}");
                                 assert!(!text.galley.elided, "{label}");
-                                Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()))
+                                Some((
+                                    text.pos.y,
+                                    text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                                ))
                             }
                             _ => None,
                         })
                         .unwrap_or_else(|| panic!("missing preset label {label}"))
                 })
                 .collect();
-            for (i, rect) in rects.iter().enumerate() {
+            let rects: Vec<_> = entries.iter().map(|(_, r)| *r).collect();
+            for (i, (baseline_y, rect)) in entries.iter().enumerate() {
                 assert!(screen.contains_rect(*rect));
-                assert!((rect.bottom() - rects[i / cols * cols].bottom()).abs() < 0.5);
+                assert!((baseline_y - entries[i / cols * cols].0).abs() < 0.5);
                 assert!(rects[..i].iter().all(|prior| !rect.intersects(*prior)));
                 if i >= cols {
                     assert!(rect.top() > rects[i - cols].bottom());
@@ -5044,5 +5091,147 @@ mod tests {
         );
         assert!(cache_actions.clear_cache);
         let _ = make_input;
+    }
+
+    #[test]
+    fn drawer_paints_zero_dark_scrim_and_still_closes_on_outside_click() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig::default();
+        let mut drawer_state = M3eSettingsDrawerState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let make_input = || M3eSettingsInput {
+            palette: &palette,
+            seed: DEFAULT_M3E_SEED,
+            lang: AppLanguage::En,
+            is_dark: true,
+            edit_mode: false,
+            wallpaper_loading: false,
+            wallpaper_error: None,
+            top_inset: crate::ui::m3e::shell::TOP_BAR_H,
+            bottom_inset: 100.0,
+            crossfade_ms: 2500,
+            crossfade_style: CrossfadeStyle::Smooth,
+            instant_pause: false,
+        };
+        let mut out = M3eSettingsOutput::default();
+        let mut full = egui::FullOutput::default();
+        for i in 0..30 {
+            full = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(i as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        make_input(),
+                    );
+                },
+            );
+        }
+        let scrim_rect = out.scrim_rect.expect("scrim_rect");
+        let drawer_rect = out.drawer_rect.expect("drawer_rect");
+        let has_scrim_fill = full.shapes.iter().any(|cs| match &cs.shape {
+            Shape::Rect(rs) => {
+                rs.rect.width() > scrim_rect.width() - 2.0
+                    && rs.rect.height() > scrim_rect.height() - 2.0
+                    && rs.fill.a() > 0
+            }
+            _ => false,
+        });
+        assert!(!has_scrim_fill, "M3E Studio drawer must paint zero dark scrim overlay");
+
+        let click_pos = pos2(drawer_rect.left() - 60.0, scrim_rect.center().y);
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        make_input(),
+                    );
+                },
+            );
+        }
+        assert!(out.close_requested, "outside click must still dismiss drawer");
+    }
+
+    #[test]
+    fn palette_and_scheme_cards_use_uniform_font_size_and_baseline() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            for lang in [AppLanguage::En, AppLanguage::Vi] {
+                let p_labels: [&str; 11] =
+                    std::array::from_fn(|i| m3e_color_preset_label(lang, PALETTE_PRESETS[i]));
+                for card_w in [112.0_f32, 136.0] {
+                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(card_w, 54.0));
+                    let (fs, base_b) = uniform_swatch_font_metrics(&painter, card_w, &p_labels, true);
+                    assert!(fs <= 12.0, "palette font size {fs} must be <= 12.0");
+                    let mut sizes = Vec::new();
+                    let mut baselines = Vec::new();
+                    for &lbl in &p_labels {
+                        let (pos, g) = swatch_label_uniform(&painter, rect, lbl, true, fs, base_b);
+                        sizes.push(g.job.sections[0].format.font_id.size);
+                        baselines.push(pos.y);
+                        let ink = g.mesh_bounds.translate(pos.to_vec2());
+                        assert!(ink.left() >= 14.0 - 0.01, "{lbl}: {ink:?}");
+                        assert!(ink.bottom() <= rect.bottom() - 10.0 + 0.01, "{lbl}: {ink:?}");
+                    }
+                    assert!(sizes.iter().all(|&s| (s - fs).abs() < 1e-4));
+                    assert!(baselines.iter().all(|&y| (y - baselines[0]).abs() < 1e-4));
+                }
+
+                let s_labels: [&str; 9] =
+                    std::array::from_fn(|i| m3e_scheme_label(lang, M3eColorScheme::ALL[i]));
+                for card_w in [148.0_f32, 180.0] {
+                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(card_w, 88.0));
+                    let (fs, base_b) =
+                        uniform_swatch_font_metrics(&painter, card_w, &s_labels, false);
+                    assert!(fs <= 12.0, "scheme font size {fs} must be <= 12.0");
+                    let limit_x = card_w * studio_swatches::SCHEME_LABEL_FRACTION - 3.0;
+                    let mut sizes = Vec::new();
+                    let mut baselines = Vec::new();
+                    for &lbl in &s_labels {
+                        let (pos, g) = swatch_label_uniform(&painter, rect, lbl, false, fs, base_b);
+                        sizes.push(g.job.sections[0].format.font_id.size);
+                        baselines.push(pos.y);
+                        let ink = g.mesh_bounds.translate(pos.to_vec2());
+                        assert!(ink.left() >= 15.0 - 0.01, "{lbl}: {ink:?}");
+                        assert!(ink.right() <= limit_x + 0.5, "{lbl}: {ink:?} > {limit_x}");
+                        assert!(ink.bottom() <= rect.bottom() - 12.0 + 0.01, "{lbl}: {ink:?}");
+                    }
+                    assert!(sizes.iter().all(|&s| (s - fs).abs() < 1e-4));
+                    assert!(baselines.iter().all(|&y| (y - baselines[0]).abs() < 1e-4));
+                }
+            }
+        });
     }
 }

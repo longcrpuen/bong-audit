@@ -86,6 +86,35 @@ pub(crate) fn queue_row_dissolve_alpha(row_top: f32, row_h: f32, cutoff_y: f32) 
     }
 }
 
+pub(crate) fn queue_row_symmetric_dissolve_alpha(
+    row_top: f32,
+    row_h: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    can_scroll_up: bool,
+    can_scroll_down: bool,
+) -> f32 {
+    let fade_h = QUEUE_DISSOLVE_H.min(((viewport_bottom - viewport_top) * 0.35).max(1.0));
+    let row_mid = row_top + row_h * 0.5;
+    let top_alpha = if !can_scroll_up || row_mid >= viewport_top + fade_h {
+        1.0
+    } else if row_mid <= viewport_top {
+        0.0
+    } else {
+        let t = ((row_mid - viewport_top) / fade_h).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let bottom_alpha = if !can_scroll_down || row_mid <= viewport_bottom - fade_h {
+        1.0
+    } else if row_mid >= viewport_bottom {
+        0.0
+    } else {
+        let t = ((viewport_bottom - row_mid) / fade_h).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    top_alpha.min(bottom_alpha)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueHeaderLayout {
     pub header_rect: Rect,
@@ -1410,6 +1439,41 @@ mod tests {
             let mid = queue_row_dissolve_alpha(cutoff_y - 48.0, 56.0, cutoff_y);
             assert!(mid > 0.0 && mid < 1.0);
         }
+
+        // Symmetric queue dissolve bounds check:
+        let v_top = 100.0_f32;
+        let v_bottom = 420.0_f32;
+        assert_eq!(
+            queue_row_symmetric_dissolve_alpha(v_top, 56.0, v_top, v_bottom, false, true),
+            1.0
+        );
+        let top_scrolled =
+            queue_row_symmetric_dissolve_alpha(v_top, 56.0, v_top, v_bottom, true, true);
+        assert!(top_scrolled > 0.0 && top_scrolled < 1.0);
+        assert_eq!(
+            queue_row_symmetric_dissolve_alpha(
+                v_bottom - 56.0,
+                56.0,
+                v_top,
+                v_bottom,
+                true,
+                false
+            ),
+            1.0
+        );
+        let bottom_overflow = queue_row_symmetric_dissolve_alpha(
+            v_bottom - 56.0,
+            56.0,
+            v_top,
+            v_bottom,
+            true,
+            true,
+        );
+        assert!(bottom_overflow > 0.0 && bottom_overflow < 1.0);
+        assert_eq!(
+            queue_row_symmetric_dissolve_alpha(230.0, 56.0, v_top, v_bottom, true, true),
+            1.0
+        );
 
         let docked = BongTheme::from_appearance(
             &AppearanceConfig {

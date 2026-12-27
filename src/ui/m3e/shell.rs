@@ -92,13 +92,25 @@ pub(super) fn player_bar_panel_height(style: M3ePlayerBarStyle) -> f32 {
     }
 }
 
-pub(super) fn floating_player_bar_scroll_clearance(style: M3ePlayerBarStyle) -> f32 {
+pub const PLAYBAR_CONTENT_GAP_PX: f32 = 8.0;
+
+pub(super) fn playbar_reserved_bottom_height(style: M3ePlayerBarStyle) -> f32 {
     match style {
-        M3ePlayerBarStyle::ExpressiveDock => 144.0,
-        M3ePlayerBarStyle::FloatingPill => 138.0,
-        M3ePlayerBarStyle::SculptedWave => 148.0,
-        M3ePlayerBarStyle::CleanDocked => 16.0,
+        M3ePlayerBarStyle::ExpressiveDock => {
+            EXPRESSIVE_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET + PLAYBAR_CONTENT_GAP_PX
+        }
+        M3ePlayerBarStyle::FloatingPill => {
+            FLOATING_PILL_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET + PLAYBAR_CONTENT_GAP_PX
+        }
+        M3ePlayerBarStyle::SculptedWave => {
+            SCULPTED_WAVE_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET + PLAYBAR_CONTENT_GAP_PX
+        }
+        M3ePlayerBarStyle::CleanDocked => SHARED_PLAYER_BAR_H,
     }
+}
+
+pub(super) fn floating_player_bar_scroll_clearance(_style: M3ePlayerBarStyle) -> f32 {
+    18.0
 }
 
 pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBarStyle) -> Rect {
@@ -359,6 +371,8 @@ pub struct M3eShellState {
     last_detail_open: (bool, bool),
     playing_motion_active: bool,
     disc_motion_active: bool,
+    active_page_scroll_y: f32,
+    top_bar_scroll_t: f32,
     last_frame_at: Instant,
 }
 
@@ -420,6 +434,8 @@ impl Default for M3eShellState {
             last_detail_open: (false, false),
             playing_motion_active: false,
             disc_motion_active: false,
+            active_page_scroll_y: 0.0,
+            top_bar_scroll_t: 0.0,
             last_frame_at: Instant::now(),
         }
     }
@@ -942,9 +958,9 @@ impl M3eShellState {
         } else {
             0.0
         };
-        if show_persistent_dock && !floating_bar {
+        if show_persistent_dock {
             egui::TopBottomPanel::bottom("m3e_shared_player_bar")
-                .exact_height(bar_panel_h)
+                .exact_height(playbar_reserved_bottom_height(bar_style))
                 .show_separator_line(false)
                 .frame(Frame::NONE)
                 .show(ctx, |_| {});
@@ -1009,6 +1025,7 @@ impl M3eShellState {
                     self.last_central_panel_rect = Some(ui.max_rect());
                 }
                 if show_bento_now {
+                    self.active_page_scroll_y = 0.0;
                     let bento_out = render_bento_canvas(
                         ui,
                         &mut classic.appearance.m3e,
@@ -1070,6 +1087,7 @@ impl M3eShellState {
                         && input.artist_page.is_none();
 
                     if initial_loading && !is_explore_or_library_tab {
+                        self.active_page_scroll_y = 0.0;
                         let skel_kind = if input.playlist_page.is_some()
                             || input.artist_page.is_some()
                         {
@@ -1085,6 +1103,8 @@ impl M3eShellState {
                                 render_m3e_loading_skeleton(ui, skel_kind, &palette, card_r);
                             });
                     } else {
+                        let prev_scroll_y = self.active_page_scroll_y;
+                        let mut next_scroll_y = 0.0_f32;
                         let (page_actions, hover_rep, tab_coarse) =
                             self.render_native_tab_view(
                                 ui,
@@ -1099,10 +1119,13 @@ impl M3eShellState {
                                 scroll_bottom_clearance,
                                 dt,
                                 reset_scroll,
+                                &mut next_scroll_y,
                                 &mut full_settings_out,
                                 &mut out.player_actions.open_external_url,
                             );
-                        page_hover_repaint = hover_rep;
+                        self.active_page_scroll_y = if reset_scroll { 0.0 } else { next_scroll_y };
+                        page_hover_repaint = hover_rep
+                            || ((prev_scroll_y > 1.0) != (self.active_page_scroll_y > 1.0));
                         coarse_clock_repaint = tab_coarse;
                         let prev_views = std::mem::take(&mut out.view_actions);
                         out.view_actions = merge_views_actions(prev_views, page_actions);
@@ -1877,6 +1900,43 @@ impl M3eShellState {
             ),
         );
         self.last_top_drag_rect = panel_rect;
+        let on_bento = self.destination == M3eDestination::Bento
+            && input.playlist_page.is_none()
+            && input.artist_page.is_none();
+        let scroll_target = if !on_bento && self.active_page_scroll_y > 1.0 {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        if (scroll_target - self.top_bar_scroll_t).abs() > 0.002 {
+            let step = (dt * 10.0).clamp(0.08, 1.0);
+            self.top_bar_scroll_t += (scroll_target - self.top_bar_scroll_t) * step;
+            if (scroll_target - self.top_bar_scroll_t).abs() <= 0.002 {
+                self.top_bar_scroll_t = scroll_target;
+            } else {
+                needs_repaint = true;
+            }
+        } else {
+            self.top_bar_scroll_t = scroll_target;
+        }
+        if self.top_bar_scroll_t > 0.001 {
+            let bar_bg = if self.top_bar_scroll_t >= 0.999 {
+                palette.surface_container_low
+            } else {
+                unorm_tint(palette.surface_container_low, self.top_bar_scroll_t)
+            };
+            ui.painter().rect_filled(panel_rect, CornerRadius::ZERO, bar_bg);
+            ui.painter().line_segment(
+                [
+                    pos2(panel_rect.left(), panel_rect.bottom() - 0.5),
+                    pos2(panel_rect.right(), panel_rect.bottom() - 0.5),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    unorm_tint(palette.outline_variant, 0.45 * self.top_bar_scroll_t),
+                ),
+            );
+        }
         let bg_drag_resp = ui.interact(
             panel_rect,
             Id::new("m3e_top_bar_bg_drag"),
@@ -3464,6 +3524,7 @@ impl M3eShellState {
         scroll_bottom_clearance: f32,
         dt: f32,
         reset_scroll: bool,
+        page_scroll_y: &mut f32,
         full_settings_out: &mut Option<M3eSettingsOutput>,
         open_external_url: &mut Option<String>,
     ) -> (ViewsActions, bool, Option<Duration>) {
@@ -3486,6 +3547,7 @@ impl M3eShellState {
                 queue_open,
                 reset_scroll,
                 scroll_bottom_clearance,
+                page_scroll_y,
                 &mut actions,
                 open_external_url,
             );
@@ -3505,6 +3567,7 @@ impl M3eShellState {
                 queue_open,
                 reset_scroll,
                 scroll_bottom_clearance,
+                page_scroll_y,
                 &mut actions,
                 open_external_url,
             );
@@ -3525,6 +3588,7 @@ impl M3eShellState {
                     queue_open,
                     reset_scroll,
                     scroll_bottom_clearance,
+                    page_scroll_y,
                     &mut self.home_hover_tiles,
                     &mut self.home_shuffle_hover,
                     input,
@@ -3546,6 +3610,7 @@ impl M3eShellState {
                     queue_open,
                     reset_scroll,
                     scroll_bottom_clearance,
+                    page_scroll_y,
                     &mut self.explore_kind_group,
                     &mut self.explore_genre_group,
                     input,
@@ -3564,6 +3629,7 @@ impl M3eShellState {
                     queue_open,
                     reset_scroll,
                     scroll_bottom_clearance,
+                    page_scroll_y,
                     input,
                     &mut actions,
                     open_external_url,
@@ -3580,6 +3646,7 @@ impl M3eShellState {
                     queue_open,
                     reset_scroll,
                     scroll_bottom_clearance,
+                    page_scroll_y,
                     input,
                     &mut actions,
                     open_external_url,
@@ -3622,6 +3689,7 @@ impl M3eShellState {
                         actions: &mut actions,
                     }),
                 );
+                *page_scroll_y = full_out.scroll_offset_y;
                 hover_repaint |= full_out.needs_repaint;
                 *full_settings_out = Some(full_out);
             }
@@ -4264,7 +4332,7 @@ fn m3e_page_content_margin(
             left: 22,
             right: 22,
             top: 8,
-            bottom: 24,
+            bottom: if bottom_clearance > 0.0 { 0 } else { 18 },
         })
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
@@ -4395,6 +4463,7 @@ fn render_home_tab(
     queue_open: bool,
     reset_scroll: bool,
     scroll_bottom_clearance: f32,
+    page_scroll_y: &mut f32,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     shuffle_hover: &mut Spring1D,
     input: &mut ClassicFrameInput<'_>,
@@ -4486,7 +4555,7 @@ fn render_home_tab(
     }
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
-    let _ = m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 16.0;
 
@@ -4994,6 +5063,7 @@ fn render_home_tab(
             }
         });
     });
+    *page_scroll_y = scroll_out.state.offset.y;
     (hover_repaint, coarse_clock)
 }
 
@@ -5546,6 +5616,7 @@ fn render_explore_tab(
     queue_open: bool,
     reset_scroll: bool,
     scroll_bottom_clearance: f32,
+    page_scroll_y: &mut f32,
     kind_group: &mut DynamicButtonGroupState,
     genre_group: &mut DynamicButtonGroupState,
     input: &mut ClassicFrameInput<'_>,
@@ -5553,7 +5624,7 @@ fn render_explore_tab(
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
-    let _ = m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -5906,6 +5977,7 @@ fn render_explore_tab(
             });
         });
     });
+    *page_scroll_y = scroll_out.state.offset.y;
     needs_repaint
 }
 
@@ -6138,13 +6210,14 @@ fn render_search_tab(
     queue_open: bool,
     reset_scroll: bool,
     scroll_bottom_clearance: f32,
+    page_scroll_y: &mut f32,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
-    let _ = m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6376,6 +6449,7 @@ fn render_search_tab(
             });
         });
     });
+    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6389,11 +6463,12 @@ fn render_library_tab(
     queue_open: bool,
     reset_scroll: bool,
     scroll_bottom_clearance: f32,
+    page_scroll_y: &mut f32,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
-    let _ = m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6604,6 +6679,7 @@ fn render_library_tab(
                     });
         });
     });
+    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6619,11 +6695,12 @@ fn render_playlist_detail_view(
     queue_open: bool,
     reset_scroll: bool,
     scroll_bottom_clearance: f32,
+    page_scroll_y: &mut f32,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
-    let _ = m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6737,6 +6814,7 @@ fn render_playlist_detail_view(
             });
         });
     });
+    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6752,11 +6830,12 @@ fn render_artist_detail_view(
     queue_open: bool,
     reset_scroll: bool,
     scroll_bottom_clearance: f32,
+    page_scroll_y: &mut f32,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
-    let _ = m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
+    let scroll_out = m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6884,6 +6963,7 @@ fn render_artist_detail_view(
                 });
         });
     });
+    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12386,16 +12466,17 @@ mod tests {
                 assert!(cr.nw >= 28 && cr.sw >= 28, "FloatingPill must be full pill: {cr:?}");
             }
 
-            // CentralPanel extends down to screen.bottom() under floating styles (not cropped),
-            // whereas CleanDocked allocates an 84px bottom panel above screen.bottom().
+            // CentralPanel terminates strictly above floating playbar (8px clearance),
+            // whereas CleanDocked reserves its full 84px bottom panel height.
             let central_rect = h
                 .shell
                 .last_central_panel_rect
                 .expect("central panel rect recorded");
             if is_floating_player_bar(style) {
+                let expected_bottom = bar_rect.top() - PLAYBAR_CONTENT_GAP_PX;
                 assert!(
-                    (central_rect.bottom() - screen.bottom()).abs() < 0.5,
-                    "CentralPanel must extend to screen.bottom() under floating {style:?}, got {}",
+                    (central_rect.bottom() - expected_bottom).abs() < 0.5,
+                    "CentralPanel must stop above floating {style:?} (expected {expected_bottom}), got {}",
                     central_rect.bottom()
                 );
             } else {

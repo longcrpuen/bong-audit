@@ -89,7 +89,7 @@ pub(super) fn is_landscape_layout(aspect: f32) -> bool {
     aspect >= LANDSCAPE_ASPECT_THRESHOLD
 }
 
-const DUAL_CHAMBER_BANNER_ASPECT: f32 = 2.2;
+const DUAL_CHAMBER_BANNER_ASPECT: f32 = LANDSCAPE_ASPECT_THRESHOLD;
 
 #[derive(Clone, Copy)]
 pub(super) struct CardChromeInks {
@@ -325,35 +325,29 @@ fn light_and_dark(a: Color32, b: Color32) -> (Color32, Color32) {
     }
 }
 
-/// Resolves multi-role container + ink + contrasting secondary/tertiary accent for clock cards,
-/// honoring the Bento graph solver role rather than hard-locking clocks to `primary_container`.
+fn strong_aa(background: Color32, preferred: Color32, fallback: Color32) -> Color32 {
+    if contrast_ratio(background, preferred) >= 4.5 {
+        preferred
+    } else if contrast_ratio(background, fallback) >= 4.5 {
+        fallback
+    } else if contrast_ratio(background, Color32::WHITE) >= contrast_ratio(background, Color32::BLACK)
+    {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+/// Resolves vibrant M3E Expressive primary tonal container + ink + accent for clock cards.
 fn clock_role_colors(
     palette: &M3ePalette,
-    role: BentoSurfaceRole,
-    prefer_accent_container: bool,
+    _role: BentoSurfaceRole,
+    _prefer_accent_container: bool,
 ) -> (Color32, Color32, Color32) {
-    let normalized_role = match role {
-        BentoSurfaceRole::TertiaryContainer => BentoSurfaceRole::PrimaryContainer,
-        other => other,
-    };
-    let effective = if prefer_accent_container && !normalized_role.is_accent_container() {
-        BentoSurfaceRole::PrimaryContainer
-    } else {
-        normalized_role
-    };
-    let (bg, fg, _) = effective.resolve(palette);
-    let accent_candidate = match effective {
-        BentoSurfaceRole::PrimaryContainer => palette.primary,
-        BentoSurfaceRole::SecondaryContainer => palette.primary,
-        _ => palette.primary,
-    };
-    // Avoid equal-lightness saturated hues side-by-side or muddy tertiary tones.
-    let accent = if contrast_ratio(bg, accent_candidate) >= 3.0
-        && contrast_ratio(fg, accent_candidate) >= 1.15
-    {
-        accent_candidate
-    } else if contrast_ratio(bg, palette.secondary) >= 3.0 {
-        palette.secondary
+    let bg = palette.primary_container;
+    let fg = palette.on_primary_container;
+    let accent = if contrast_ratio(bg, palette.primary) >= 3.0 {
+        palette.primary
     } else if contrast_ratio(bg, palette.on_primary_container) >= 3.0 {
         palette.on_primary_container
     } else {
@@ -697,19 +691,19 @@ fn analog(
     role: BentoSurfaceRole,
     leaf: bool,
 ) {
-    let (role_bg, role_fg, accent_dot) = clock_role_colors(palette, role, true);
-    let dial_bg = mix_rgb(palette.surface_container_highest, role_bg, 0.34);
-    let tick_ink = strong_tone(dial_bg, role_fg, Color32::WHITE);
-    let hour_tone = strong_tone(dial_bg, palette.primary, Color32::WHITE);
-    let minute_tone = strong_tone(dial_bg, role_fg, Color32::WHITE);
-    let second_dot = strong_tone(dial_bg, accent_dot, hour_tone);
+    let _ = role;
+    let dial_bg = palette.primary_container;
+    let tick_ink = strong_aa(dial_bg, palette.on_primary_container, palette.primary);
+    let hour_tone = strong_aa(dial_bg, palette.primary, palette.on_primary_container);
+    let minute_tone = strong_aa(dial_bg, palette.on_primary_container, palette.primary);
+    let second_dot = strong_aa(dial_bg, palette.primary, palette.on_primary_container);
 
     let center = pos2(100., 100.);
     let now = time.date_time;
     let minute = f32::from(now.minute) + f32::from(now.second) / 60.;
     let hour_angle = angle((f32::from(now.hour % 12) + minute / 60.) / 12.);
     if leaf {
-        let leaf_fill = mix_rgb(role_bg, palette.secondary, 0.22);
+        let leaf_fill = palette.primary;
         let leaf_poly = rounded_rect(
             Rect::from_min_max(pos2(3., 3.), pos2(197., 197.)),
             [96., 96., 96., 18.],
@@ -723,7 +717,7 @@ fn analog(
         face.disk(center, 96., dial_bg);
         let sweep = 75.0_f32.to_radians();
         let wedge = arc(center, 92., hour_angle - sweep * 0.5, sweep, 36).collect();
-        face.polygon(&Polygon::sector(wedge, center), unorm_tint(second_dot, 0.30));
+        face.polygon(&Polygon::sector(wedge, center), unorm_tint(hour_tone, 0.28));
         for y in [20., 180.] {
             face.disk(pos2(100., y), 4.2, tick_ink);
         }
@@ -992,26 +986,26 @@ fn dual_chamber(
     let minutes = format!("{:02}", time.minute);
     let hh = format!("{:02}", time.hour);
     if aspect >= DUAL_CHAMBER_BANNER_ASPECT {
-        let face = Face::new(painter, bounds, vec2(328., 116.));
-        // Align both groups across the light and dark chambers.
-        face.display_text(pos2(76., 54.), vec2(126., 84.), hh, dark, font_display_wide);
-        face.colon_dots(pos2(160., 54.), 72., [dark, light]);
+        let face = Face::new(painter, bounds, vec2(260., 136.));
+        // Align both groups across the light and dark chambers with bold responsive scaling.
+        face.display_text(pos2(60., 68.), vec2(116., 104.), hh, dark, font_display_wide);
+        face.colon_dots(pos2(130., 68.), 86., [dark, light]);
         face.display_text(
-            pos2(245., 54.),
-            vec2(124., 84.),
+            pos2(200., 68.),
+            vec2(116., 104.),
             minutes,
             light,
             font_display_wide,
         );
         face.display_text(
-            pos2(36., 98.),
-            vec2(48., 20.),
+            pos2(30., 122.),
+            vec2(46., 18.),
             format!(":{:02}", time.second),
             dark,
             font_display_light,
         );
         if let Some(date) = date {
-            face.text(pos2(276., 14.), vec2(84., 18.), date, light, false);
+            face.text(pos2(216., 15.), vec2(76., 18.), date, light, false);
         }
     } else {
         let at = |x: f32, y: f32| bounds.min + bounds.size() * vec2(x / 200.0, y / 188.0);
@@ -1019,14 +1013,14 @@ fn dual_chamber(
         // The stacked groups follow the diagonal between the two chambers.
         paint_fitted_text(
             painter,
-            box_at(58., 54., 88., 68.),
+            box_at(60., 56., 106., 84.),
             hh,
             dark,
             font_display_black_round,
         );
         paint_fitted_text(
             painter,
-            box_at(147., 126., 96., 68.),
+            box_at(142., 128., 106., 84.),
             minutes,
             light,
             font_display_black_round,
@@ -1034,7 +1028,7 @@ fn dual_chamber(
         if let Some(date) = date {
             paint_fitted_text(
                 painter,
-                box_at(161., 26., 65., 19.),
+                box_at(158., 24., 70., 20.),
                 date,
                 light,
                 font_semibold,
@@ -1042,7 +1036,7 @@ fn dual_chamber(
         }
         paint_fitted_text(
             painter,
-            box_at(30., 146., 47., 22.),
+            box_at(32., 152., 50., 24.),
             format!(":{:02}", time.second),
             dark,
             font_display_tall_thin,
@@ -1343,7 +1337,7 @@ mod tests {
                 } else {
                     let (_, seconds) = glyphs(&format!(":{:02}", now.date_time.second));
                     assert_eq!(hour_face, minute_face);
-                    if aspect < 2.2 {
+                    if aspect < DUAL_CHAMBER_BANNER_ASPECT {
                         assert_eq!(hour_face, family("m3e_display_black_round"));
                         assert!(hour.center().y < bounds.center().y);
                         assert!(minute.center().y > bounds.center().y);
@@ -1351,6 +1345,17 @@ mod tests {
                     } else {
                         assert_eq!(hour_face, family("m3e_display_wide"));
                         assert!((hour.center().y - minute.center().y).abs() < 1.0);
+                        if (aspect - 1.65).abs() < 0.01 {
+                            assert!(
+                                hour.width() >= bounds.width() * 0.36
+                                    && hour.height() >= bounds.height() * 0.34,
+                                "DualChamber horizontal digits at aspect 1.65 should be enlarged, got {:.1}x{:.1} vs {:.1}x{:.1}",
+                                hour.width(),
+                                hour.height(),
+                                bounds.width(),
+                                bounds.height()
+                            );
+                        }
                     }
                 }
             }
@@ -1721,5 +1726,40 @@ mod tests {
             &item.shape,
             Shape::Circle(dial) if dial.radius >= 40.0 && !dial.stroke.is_empty()
         )));
+    }
+
+    #[test]
+    fn analog_clocks_use_primary_container_with_aa_contrast_across_all_presets() {
+        for preset in crate::ui::m3e::settings::PALETTE_PRESETS {
+            for is_dark in [true, false] {
+                let palette = super::super::color::generate_palette(
+                    preset.seed_rgb(),
+                    M3eColorScheme::Expressive,
+                    M3eContrast::Standard,
+                    is_dark,
+                );
+                let (bg, fg, _accent) =
+                    clock_role_colors(&palette, BentoSurfaceRole::SecondaryContainer, true);
+                assert_eq!(
+                    bg, palette.primary_container,
+                    "{preset:?} dark={is_dark} must use primary_container, not dull secondary_container"
+                );
+                assert_eq!(fg, palette.on_primary_container);
+                let dial_bg = palette.primary_container;
+                let tick_ink = strong_aa(dial_bg, palette.on_primary_container, palette.primary);
+                let hour_tone = strong_aa(dial_bg, palette.primary, palette.on_primary_container);
+                let minute_tone =
+                    strong_aa(dial_bg, palette.on_primary_container, palette.primary);
+                assert!(contrast_ratio(dial_bg, tick_ink) >= 4.5, "{preset:?} dark={is_dark} tick");
+                assert!(
+                    contrast_ratio(dial_bg, hour_tone) >= 4.5,
+                    "{preset:?} dark={is_dark} hour"
+                );
+                assert!(
+                    contrast_ratio(dial_bg, minute_tone) >= 4.5,
+                    "{preset:?} dark={is_dark} minute"
+                );
+            }
+        }
     }
 }

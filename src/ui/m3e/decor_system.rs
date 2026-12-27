@@ -403,9 +403,9 @@ fn build_semantic_stats_polygons() -> [(Polygon, Rect); 4] {
     })
 }
 
-/// Paints a Listening Stats tile's oversized rounded-clipped vector decor in either:
-/// - `BlockDecorMode::Default`: smooth semantic cubic-Bézier icon (Headphones / Waveform / Flame / Note)
-/// - `BlockDecorMode::Random`: deterministic `(seed, block_id)` shape + anchor across all 5 anchors.
+/// Paints a Listening Stats tile's rounded-clipped vector decor in either:
+/// - `BlockDecorMode::Default`: sleek semantic cubic-Bézier icon (Headphones / Waveform / Flame / Note)
+/// - `BlockDecorMode::Random`: deterministic `(seed, block_id)` shape anchored strictly to safe right-side corners.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_stats_tile_decor(
     painter: &Painter,
@@ -417,8 +417,8 @@ pub fn paint_stats_tile_decor(
     mode: BlockDecorMode,
     seed: u64,
 ) {
-    let available = tile_rect.width() * 0.48;
-    if available < 8.0 || tile_rect.height() < 24.0 {
+    let max_w = (tile_rect.width() * 0.34).min(tile_rect.height() * 0.72);
+    if max_w < 8.0 || tile_rect.height() < 24.0 {
         return;
     }
     let clip = rounded_rect(
@@ -433,24 +433,26 @@ pub fn paint_stats_tile_decor(
             let polys = SEMANTIC_POLYS.get_or_init(build_semantic_stats_polygons);
             let (polygon, bounds) = &polys[stat.index()];
             let h = tile_rect.height();
-            let left = tile_rect.right() - available;
-            let right = tile_rect.right() + available * 0.27;
-            let bottom = tile_rect.bottom() + (available * 0.23).min(h * 0.11);
-            let ceiling = tile_rect.top() + h * 0.16 + 2.0 * AA_FEATHER_PX;
-            let scale = ((right - left) / bounds.width()).min((bottom - ceiling) / bounds.height());
+            let right = tile_rect.right() + max_w * 0.10;
+            let bottom = tile_rect.bottom() + (max_w * 0.10).min(h * 0.08);
+            let ceiling = tile_rect.top() + h * 0.26 + 2.0 * AA_FEATHER_PX;
+            let scale = (max_w / bounds.width()).min(((bottom - ceiling).max(8.0)) / bounds.height());
             let origin = pos2(right, bottom) - bounds.max.to_vec2() * scale;
             let mesh = polygon.mesh(|p| origin + p.to_vec2() * scale, &clip, fill);
             painter.add(Shape::mesh(mesh));
         }
         BlockDecorMode::Random => {
+            const STATS_SAFE_ANCHORS: [BlockDecorAnchor; 2] = [
+                BlockDecorAnchor::TopRight,
+                BlockDecorAnchor::BottomRight,
+            ];
             let mut rng = fnv1a_block_seed(stat.block_id(), seed);
             let kind = BLOCK_DECOR_SHAPE_POOL
                 [(splitmix_next(&mut rng) as usize) % BLOCK_DECOR_SHAPE_POOL.len()];
-            let anchor = BlockDecorAnchor::ALL
-                [(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
-            let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
+            let anchor = STATS_SAFE_ANCHORS
+                [(splitmix_next(&mut rng) as usize) % STATS_SAFE_ANCHORS.len()];
             let rot = (splitmix_f32(&mut rng) - 0.5) * 0.9;
-            let (nx, ny) = anchor.normalized_center(flip_edge_left);
+            let (nx, ny) = anchor.normalized_center(false);
 
             let points: Vec<Pos2> = kind
                 .polygon()
@@ -461,19 +463,15 @@ pub fn paint_stats_tile_decor(
             let raw_bounds = Rect::from_points(&points);
             let poly = Polygon::new(points);
             let raw_center = raw_bounds.center();
-            let target_dim = (tile_rect.width().min(tile_rect.height()) * 0.86)
-                .clamp(24.0, available * 1.18);
+            let max_dim = (tile_rect.width() * 0.34).min(tile_rect.height() * 0.64);
+            let target_dim = (tile_rect.width().min(tile_rect.height()) * 0.54)
+                .clamp(18.0, max_dim.max(18.0));
             let scale = target_dim / raw_bounds.width().max(raw_bounds.height()).max(0.01);
             let (sin_r, cos_r) = rot.sin_cos();
             let anchor_pos = pos2(
                 tile_rect.left() + tile_rect.width() * nx,
                 tile_rect.top() + tile_rect.height() * ny,
             );
-            let fill = if anchor.is_text_side() {
-                stats_tile_decor_fill(tile_bg, mix_rgb(tile_bg, tile_fg, 0.72), is_dark)
-            } else {
-                fill
-            };
             let mesh = poly.mesh(
                 |p| {
                     let d = (p - raw_center) * scale;
@@ -685,8 +683,8 @@ mod tests {
             let mut bottom_bleed = false;
             for v in &mesh.vertices {
                 assert!(v.pos.is_finite());
-                assert!(v.pos.y >= tile.top() + tile.height() * 0.16);
-                assert!(v.pos.x >= tile.left() + tile.width() * 0.50);
+                assert!(v.pos.y >= tile.top() + tile.height() * 0.26);
+                assert!(v.pos.x >= tile.left() + tile.width() * 0.64);
                 if v.color != Color32::TRANSPARENT {
                     let sdf = rounded_rect_sdf_per_corner(tile, tile_r, v.pos);
                     assert!(sdf <= 0.1, "{kind:?} vertex outside rounded rect: {sdf}");
@@ -705,49 +703,75 @@ mod tests {
     }
 
     #[test]
-    fn stats_random_mode_varies_meshes_across_seeds_and_stays_inside_clip() {
+    fn stats_random_mode_varies_meshes_across_seeds_and_stays_strictly_right_side() {
         let ctx = egui::Context::default();
-        let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 82.0));
         let tile_r = CornerRadius::same(16);
         let tile_bg = Color32::from_gray(28);
         let tile_fg = Color32::WHITE;
+        let mut saw_top_right = false;
+        let mut saw_bottom_right = false;
         let mut signatures = HashSet::new();
 
-        for seed in 1..=16_u64 {
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
-                let painter = ctx.layer_painter(egui::LayerId::background());
-                paint_stats_tile_decor(
-                    &painter,
-                    tile,
-                    tile_r,
-                    StatsDecorKind::Streak,
-                    [tile_bg, tile_fg],
-                    true,
-                    BlockDecorMode::Random,
-                    seed,
-                );
-            });
-            let [shape] = out.shapes.as_slice() else {
-                panic!("expected 1 mesh in random mode");
-            };
-            let Shape::Mesh(mesh) = &shape.shape else {
-                panic!("expected Mesh in random mode");
-            };
-            assert!(mesh.is_valid() && !mesh.indices.is_empty());
-            for v in &mesh.vertices {
-                assert!(v.pos.is_finite());
-                if v.color != Color32::TRANSPARENT {
-                    let sdf = rounded_rect_sdf_per_corner(tile, tile_r, v.pos);
-                    assert!(sdf <= 0.1, "random vertex outside clip: {sdf}");
-                    assert!(
-                        contrast_ratio(tile_fg, v.color) >= 4.5,
-                        "random stats fill must keep >= 4.5:1 contrast"
-                    );
+        for size in [vec2(180.0, 72.0), vec2(160.0, 82.0), vec2(130.0, 58.0)] {
+            let tile = Rect::from_min_size(pos2(0.0, 0.0), size);
+            for kind in [
+                StatsDecorKind::Today,
+                StatsDecorKind::Week,
+                StatsDecorKind::Streak,
+                StatsDecorKind::Tracks,
+            ] {
+                for seed in 1..=64_u64 {
+                    let out = ctx.run(egui::RawInput::default(), |ctx| {
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        paint_stats_tile_decor(
+                            &painter,
+                            tile,
+                            tile_r,
+                            kind,
+                            [tile_bg, tile_fg],
+                            true,
+                            BlockDecorMode::Random,
+                            seed,
+                        );
+                    });
+                    let [shape] = out.shapes.as_slice() else {
+                        panic!("expected 1 mesh in random mode");
+                    };
+                    let Shape::Mesh(mesh) = &shape.shape else {
+                        panic!("expected Mesh in random mode");
+                    };
+                    assert!(mesh.is_valid() && !mesh.indices.is_empty());
+                    let mut sum_y = 0.0_f32;
+                    for v in &mesh.vertices {
+                        assert!(v.pos.is_finite());
+                        assert!(
+                            v.pos.x > tile.center().x,
+                            "random stats decor vertex {v:?} leaked onto left half of {tile:?}"
+                        );
+                        sum_y += v.pos.y;
+                        if v.color != Color32::TRANSPARENT {
+                            let sdf = rounded_rect_sdf_per_corner(tile, tile_r, v.pos);
+                            assert!(sdf <= 0.1, "random vertex outside clip: {sdf}");
+                            assert!(
+                                contrast_ratio(tile_fg, v.color) >= 4.5,
+                                "random stats fill must keep >= 4.5:1 contrast"
+                            );
+                        }
+                    }
+                    let avg_y = sum_y / mesh.vertices.len() as f32;
+                    if avg_y < tile.center().y {
+                        saw_top_right = true;
+                    } else {
+                        saw_bottom_right = true;
+                    }
+                    if kind == StatsDecorKind::Streak && size == vec2(160.0, 82.0) {
+                        let first = mesh.vertices[0].pos;
+                        signatures.insert((first.x.round() as i32, first.y.round() as i32));
+                    }
                 }
             }
-            let first = mesh.vertices[0].pos;
-            signatures.insert((first.x.round() as i32, first.y.round() as i32));
         }
+        assert!(saw_top_right && saw_bottom_right, "expected both TopRight and BottomRight anchors");
         assert!(signatures.len() >= 6, "expected varied stats positions across seeds");
     }
 

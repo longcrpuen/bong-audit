@@ -279,6 +279,13 @@ pub(super) fn render_m3e_queue_panel_body(
                 let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
                 let list_top = ui.cursor().min.y;
                 let queue_len = input.state.queue.len();
+                let scroll_offset_y = (scroll_bounds.top() - list_top).max(0.0);
+                let total_content_h = queue_len as f32 * QUEUE_ROW_H
+                    + queue_len.saturating_sub(1) as f32 * QUEUE_ROW_GAP
+                    + 16.0;
+                let can_scroll_up = scroll_offset_y > 1.0;
+                let can_scroll_down =
+                    scroll_offset_y + scroll_bounds.height() < total_content_h - 1.0;
 
                 for (idx, track) in input.state.queue.iter().enumerate() {
                         let is_active = input.state.queue_index == Some(idx);
@@ -338,11 +345,15 @@ pub(super) fn render_m3e_queue_panel_body(
                             let row_hovered = interactive
                                 && (row_resp.hovered()
                                     || remove_resp.as_ref().is_some_and(Response::hovered));
-                            let row_alpha = crate::ui::classic::queue::queue_row_dissolve_alpha(
-                                row_rect.top(),
-                                QUEUE_ROW_H,
-                                scroll_bounds.bottom(),
-                            ) * panel_alpha;
+                            let row_alpha =
+                                crate::ui::classic::queue::queue_row_symmetric_dissolve_alpha(
+                                    row_rect.top(),
+                                    QUEUE_ROW_H,
+                                    scroll_bounds.top(),
+                                    scroll_bounds.bottom(),
+                                    can_scroll_up,
+                                    can_scroll_down,
+                                ) * panel_alpha;
 
                             let artist_clicked = paint_m3e_queue_row(
                                 ui,
@@ -537,15 +548,29 @@ fn render_m3e_related_panel_body(
     let scroll_h = (avail_rect.height() - bottom_corner_inset).max(40.0);
     let scroll_w = avail_rect.width().max(60.0);
     let scroll_bounds = Rect::from_min_size(avail_rect.min, vec2(scroll_w, scroll_h));
+    let related_h_key = ui.id().with("m3e_focus_related_content_h");
+    let est_content_h = (related_tracks.len() + artist_tracks.len()) as f32
+        * (QUEUE_ROW_H + QUEUE_ROW_GAP)
+        + if !artist_tracks.is_empty() { 40.0 } else { 0.0 }
+        + 16.0;
+    let cached_content_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(related_h_key))
+        .unwrap_or(est_content_h);
 
     ui.allocate_ui_with_layout(
         scroll_bounds.size(),
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
-            let _ = m3e_vertical_scroll(ui, "m3e_focus_related_scroll", false, |ui| {
+            let scroll_out = m3e_vertical_scroll(ui, "m3e_focus_related_scroll", false, |ui| {
                 ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
                 let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
+                let list_top = ui.cursor().min.y;
+                let scroll_offset_y = (scroll_bounds.top() - list_top).max(0.0);
+                let can_scroll_up = scroll_offset_y > 1.0;
+                let can_scroll_down =
+                    scroll_offset_y + scroll_bounds.height() < cached_content_h - 1.0;
                 let mut render_rows = |ui: &mut Ui, list_salt: &str, tracks: &[Track]| {
                     let list_id = Id::new(list_salt);
                     for (idx, track) in tracks.iter().enumerate() {
@@ -567,11 +592,15 @@ fn render_m3e_related_panel_body(
                                 row_resp
                             };
                             let row_hovered = interactive && row_resp.hovered();
-                            let row_alpha = crate::ui::classic::queue::queue_row_dissolve_alpha(
-                                row_rect.top(),
-                                QUEUE_ROW_H,
-                                scroll_bounds.bottom(),
-                            ) * panel_alpha;
+                            let row_alpha =
+                                crate::ui::classic::queue::queue_row_symmetric_dissolve_alpha(
+                                    row_rect.top(),
+                                    QUEUE_ROW_H,
+                                    scroll_bounds.top(),
+                                    scroll_bounds.bottom(),
+                                    can_scroll_up,
+                                    can_scroll_down,
+                                ) * panel_alpha;
                             let artist_clicked = paint_m3e_queue_row(
                                 ui,
                                 list_id,
@@ -642,6 +671,8 @@ fn render_m3e_related_panel_body(
                 }
                 ui.add_space(16.0);
             });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(related_h_key, scroll_out.content_size.y));
         },
     );
 }

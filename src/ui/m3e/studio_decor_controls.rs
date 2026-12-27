@@ -274,25 +274,76 @@ pub fn render_wave_ui2c3_controls(
                 out.needs_repaint = true;
             }
 
-            // 4) Clock Font Preference
+            // 4) Clock Font Preference (2x2 pill grid matching Font Pairing)
             section_label(
                 ui,
                 palette,
                 tr(lang, "Phông chữ đồng hồ", "Clock Font Preference"),
             );
-            let font_opts = ClockFontPreference::ALL
-                .map(|pref| (pref, clock_font_label(lang, pref)));
-            if let Some(chosen) = segmented_selector(
-                ui,
-                "wave_ui2c3_clock_font",
-                &font_opts,
-                config.clock_font_preference,
-                palette,
-            ) {
-                config.clock_font_preference = chosen;
-                out.config_changed = true;
-                out.needs_repaint = true;
-            }
+            let gap = 6.0_f32;
+            let chip_w = ((ui.available_width() - gap) * 0.5).max(80.0);
+            let chip_h = 32.0_f32;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+                for row in 0..2 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..2 {
+                            if let Some(&pref) = ClockFontPreference::ALL.get(row * 2 + col) {
+                                let selected = config.clock_font_preference == pref;
+                                let label = clock_font_label(lang, pref);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(chip_w, chip_h), Sense::click());
+                                let resp = ui
+                                    .interact(
+                                        rect,
+                                        ui.id().with(("wave_ui2c3_clock_font", row * 2 + col)),
+                                        Sense::click(),
+                                    )
+                                    .union(resp)
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                let (bg, fg) = if selected {
+                                    (palette.primary, palette.on_primary)
+                                } else {
+                                    (
+                                        palette.surface_container_high,
+                                        if resp.hovered() {
+                                            palette.on_surface
+                                        } else {
+                                            palette.on_surface_variant
+                                        },
+                                    )
+                                };
+                                let rounding = CornerRadius::same(16);
+                                ui.painter().rect_filled(rect, rounding, bg);
+                                let state_a = m3e_state_layer_alpha(&resp);
+                                if state_a > 0.0 {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        rounding,
+                                        unorm_tint(fg, state_a),
+                                    );
+                                }
+                                let galley = ui.painter().layout_no_wrap(
+                                    label.to_owned(),
+                                    font_medium(ui.ctx(), 12.0),
+                                    fg,
+                                );
+                                ui.painter().galley(
+                                    rect.center() - galley.size() * 0.5,
+                                    galley,
+                                    fg,
+                                );
+                                if resp.clicked() && !selected {
+                                    config.clock_font_preference = pref;
+                                    out.config_changed = true;
+                                    out.needs_repaint = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         });
 
     out
@@ -434,5 +485,35 @@ mod tests {
         assert!(res.config_changed);
         assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
         assert_eq!(cfg.block_decor_seed, 1);
+
+        // Verify 2x2 Clock Font Preference grid layout in EN & VI (zero overlap/overflow).
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(290.0, 520.0));
+        for lang in [AppLanguage::En, AppLanguage::Vi] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(narrow),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_wave_ui2c3_controls(ui, &mut cfg, &pal, lang);
+                    });
+                },
+            );
+            let labels = ClockFontPreference::ALL.map(|p| clock_font_label(lang, p));
+            let centers: Vec<Pos2> = labels
+                .iter()
+                .map(|lbl| find_text_center(&out, lbl).expect("clock font pill"))
+                .collect();
+            // 2 rows x 2 columns: row 0 aligned, row 1 aligned, row 1 strictly below row 0.
+            assert!((centers[0].y - centers[1].y).abs() < 1.0);
+            assert!((centers[2].y - centers[3].y).abs() < 1.0);
+            assert!(centers[2].y > centers[0].y + 20.0);
+            assert!(centers[0].x < centers[1].x);
+            assert!(centers[2].x < centers[3].x);
+            for &c in &centers {
+                assert!(c.x > narrow.left() && c.x < narrow.right());
+            }
+        }
     }
 }

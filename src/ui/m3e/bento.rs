@@ -949,7 +949,6 @@ pub fn ensure_valid_widgets(config: &mut M3eConfig) {
             *flag = vis;
         }
     }
-    compact_vertical_gaps(&mut valid);
     config.bento_widgets = valid;
 }
 
@@ -2089,6 +2088,7 @@ pub fn render_bento_canvas(
                                 WIDGET_STATS => render_stats_widget(
                                     ui,
                                     cell_rect,
+                                    grid_cell_rect(layout_canvas, &placement),
                                     config,
                                     bento.edit_mode,
                                     &input,
@@ -4954,9 +4954,25 @@ fn paint_stats_tile_organic_decor(
     }
 }
 
+fn stats_grid_dims(layout_rect: Rect, card_r: CornerRadius) -> (usize, usize) {
+    let radius = f32::from(card_r.nw);
+    let inner = layout_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
+    let avail_w = inner.width().max(1.0);
+    let avail_h = (inner.height() - 26.0).max(1.0);
+    if (avail_w >= 420.0 && avail_h < 150.0) || avail_w / avail_h >= 2.8 {
+        (4_usize, 1_usize)
+    } else if avail_h / avail_w >= 1.5 || (avail_w < 126.0 && avail_h >= 136.0) {
+        (1_usize, 4_usize)
+    } else {
+        (2_usize, 2_usize)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_stats_widget(
     ui: &mut Ui,
     card_rect: Rect,
+    layout_rect: Rect,
     config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
@@ -5024,15 +5040,7 @@ fn render_stats_widget(
             if avail_w < 48.0 || avail_h < 30.0 {
                 return;
             }
-            let (cols, rows) = if (avail_w >= 420.0 && avail_h < 150.0)
-                || avail_w / avail_h.max(1.0) >= 2.8
-            {
-                (4_usize, 1_usize)
-            } else if avail_h / avail_w >= 1.5 || (avail_w < 126.0 && avail_h >= 136.0) {
-                (1_usize, 4_usize)
-            } else {
-                (2_usize, 2_usize)
-            };
+            let (cols, rows) = stats_grid_dims(layout_rect, card_r);
             let gap = 8.0_f32;
             let tile_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
             let tile_h = (avail_h - gap * (rows as f32 - 1.0)) / rows as f32;
@@ -5297,24 +5305,16 @@ fn render_clock_widget(
                 let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
                 let edit_inset = if edit_mode { 28.0 } else { 0.0 };
                 let large = card_rect.width().min(card_rect.height()) >= 340.0;
-                let emblem_r = if large { 16.0 } else { 12.0 };
+                let mut emblem_r = if large { 15.0 } else { 11.5 };
                 let date_sz = if large { 14.0 } else { 11.5 };
                 let greet_sz = if large { 15.0 } else { 12.0 };
-                let header_h = emblem_r * 2.0;
                 let time_of_day = TimeOfDay::from_hour(dt.hour);
 
-                let left_w = (inner.width() * 0.56).max(60.0);
-                let right_x = inner.left() + left_w + 10.0;
+                let gap_x = 12.0_f32;
+                let usable_w = (inner.width() - edit_inset).max(100.0);
+                let left_w = (usable_w * 0.62).max(60.0);
+                let right_x = inner.left() + left_w + gap_x;
                 let right_w = (inner.right() - edit_inset - right_x).max(40.0);
-                let right_edge = right_x + right_w;
-
-                paint_clock_emblem(
-                    &painter,
-                    pos2(right_edge - emblem_r, inner.top() + emblem_r),
-                    emblem_r,
-                    time_of_day,
-                    inks.date_fg,
-                );
 
                 let date_str = format_clock_date(dt, input.lang);
                 let pill_pad = if inks.date_pill_bg.is_some() { 14.0 } else { 0.0 };
@@ -5324,27 +5324,6 @@ fn render_clock_widget(
                     inks.date_fg,
                     (right_w - pill_pad).max(16.0),
                 ));
-                let date_y = inner.center().y - header_h * 0.5;
-                if let Some(pill_bg) = inks.date_pill_bg {
-                    let pill_w = (date_g.size().x + 14.0).min(right_w);
-                    let pill_rect = Rect::from_min_size(
-                        pos2(right_edge - pill_w, date_y),
-                        vec2(pill_w, header_h),
-                    );
-                    painter.rect_filled(pill_rect, header_h * 0.5, pill_bg);
-                    painter.galley(
-                        pos2(pill_rect.left() + 7.0, pill_rect.center().y - date_g.size().y * 0.5),
-                        date_g,
-                        inks.date_fg,
-                    );
-                } else {
-                    painter.galley(
-                        pos2(right_edge - date_g.size().x, date_y + (header_h - date_g.size().y) * 0.5),
-                        date_g,
-                        inks.date_fg,
-                    );
-                }
-
                 let greeting_key = match time_of_day {
                     TimeOfDay::Morning => M3eTextKey::GoodMorning,
                     TimeOfDay::Midday => M3eTextKey::GoodAfternoon,
@@ -5357,8 +5336,51 @@ fn render_clock_widget(
                     inks.greeting_fg,
                     right_w.max(20.0),
                 ));
+
+                let date_h = (date_g.size().y + 8.0).max(20.0);
+                let greet_h = greeting_g.size().y;
+                let mut row_gap = (inner.height() * 0.055).clamp(4.0, 7.0);
+                let mut stack_h = emblem_r * 2.0 + row_gap + date_h + row_gap + greet_h;
+                if stack_h > inner.height() {
+                    row_gap = 2.0;
+                    emblem_r = ((inner.height() - date_h - greet_h - row_gap * 2.0) * 0.5)
+                        .clamp(8.0, emblem_r);
+                    stack_h = emblem_r * 2.0 + row_gap + date_h + row_gap + greet_h;
+                }
+                let stack_top = (inner.center().y - stack_h * 0.5).max(inner.top());
+
+                paint_clock_emblem(
+                    &painter,
+                    pos2(right_x + emblem_r, stack_top + emblem_r),
+                    emblem_r,
+                    time_of_day,
+                    inks.date_fg,
+                );
+
+                let date_y = stack_top + emblem_r * 2.0 + row_gap;
+                if let Some(pill_bg) = inks.date_pill_bg {
+                    let pill_w = (date_g.size().x + 14.0).min(right_w);
+                    let pill_rect = Rect::from_min_size(
+                        pos2(right_x, date_y),
+                        vec2(pill_w, date_h),
+                    );
+                    painter.rect_filled(pill_rect, date_h * 0.5, pill_bg);
+                    painter.galley(
+                        pos2(pill_rect.left() + 7.0, pill_rect.center().y - date_g.size().y * 0.5),
+                        date_g,
+                        inks.date_fg,
+                    );
+                } else {
+                    painter.galley(
+                        pos2(right_x, date_y + (date_h - date_g.size().y) * 0.5),
+                        date_g,
+                        inks.date_fg,
+                    );
+                }
+
+                let greet_y = date_y + date_h + row_gap;
                 painter.galley(
-                    pos2(right_edge - greeting_g.size().x, inner.bottom() - greeting_g.size().y),
+                    pos2(right_x, greet_y),
                     greeting_g,
                     inks.greeting_fg,
                 );
@@ -8419,7 +8441,7 @@ mod tests {
                 .sum();
             let coverage = solid_area / tile.area();
             assert!(
-                (0.10..=0.33).contains(&coverage),
+                (0.05..=0.33).contains(&coverage),
                 "stats shape {kind:?} covers {coverage:.3}"
             );
         }
@@ -8446,6 +8468,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     render_stats_widget(
                         ui,
+                        card,
                         card,
                         &config,
                         false,
@@ -9962,5 +9985,153 @@ mod tests {
         }
         let (cell, gap, weeks) = heatmap_grid_metrics(90.0, 60.0);
         assert!(weeks as f32 * (cell.x + gap) - gap > 90.0);
+    }
+
+    #[test]
+    fn ensure_valid_widgets_preserves_user_placed_lower_row_widgets() {
+        let mut cfg = M3eConfig {
+            show_stats_widget: true,
+            show_queue_widget: false,
+            show_recent_widget: false,
+            ..Default::default()
+        };
+        cfg.bento_widgets = vec![
+            placement(WIDGET_HERO_ART, 0, 0, 6, 4),
+            placement(WIDGET_PLAYER_CONTROLS, 0, 4, 6, 4),
+            placement(WIDGET_STATS, 6, 4, 6, 2),
+        ];
+        ensure_valid_widgets(&mut cfg);
+        let stats = cfg
+            .bento_widgets
+            .iter()
+            .find(|w| w.id == WIDGET_STATS)
+            .expect("stats placement");
+        assert!(stats.visible);
+        assert_eq!(stats.row, 4, "ensure_valid_widgets must not pull lower-row widgets back to row 0");
+        assert_eq!(stats.col, 6);
+    }
+
+    #[test]
+    fn listening_stats_keeps_identical_grid_dims_in_edit_and_done_modes() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut cfg = M3eConfig {
+            show_stats_widget: true,
+            show_queue_widget: false,
+            show_recent_widget: false,
+            ..Default::default()
+        };
+        cfg.bento_widgets = vec![
+            placement(WIDGET_HERO_ART, 0, 0, 6, 4),
+            placement(WIDGET_PLAYER_CONTROLS, 0, 4, 6, 4),
+            placement(WIDGET_STATS, 6, 0, 6, 3),
+        ];
+        let stats_snap = ListeningStatsSnapshot::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(980.0, 620.0));
+        let card_r = card_corner_radius(&cfg);
+
+        // Sanity check that the edit banner actually shrinks the cell across the 150px threshold.
+        let stage = screen.shrink2(vec2(BENTO_OUTER_MARGIN_X, BENTO_OUTER_MARGIN_Y));
+        let done_canvas = bento_canvas_rect(stage);
+        let edit_canvas = bento_canvas_rect(Rect::from_min_max(stage.min + vec2(0.0, 56.0), stage.max));
+        let placement_stats = cfg.bento_widgets.iter().find(|w| w.id == WIDGET_STATS).unwrap();
+        let done_cell = grid_cell_rect(done_canvas, placement_stats);
+        let edit_cell = grid_cell_rect(edit_canvas, placement_stats);
+        assert_eq!(stats_grid_dims(done_cell, card_r), (2, 2));
+        assert_ne!(
+            stats_grid_dims(edit_cell, card_r),
+            stats_grid_dims(done_cell, card_r),
+            "test canvas must exercise the 4x1 vs 2x2 threshold if layout_rect were ignored"
+        );
+
+        let mut tile_layout = |edit_mode: bool| -> (usize, usize) {
+            let mut bento = BentoState {
+                edit_mode,
+                ..Default::default()
+            };
+            let audio = sample_audio(false, false);
+            let dsp = AudioDspConfig::default();
+            let liked_ids = HashSet::new();
+            let home_feed = HomeFeedState::default();
+            let downloads = DownloadsUiState::default();
+            let mut seek_wheel = SeekWheel::default();
+            let mut volume_wheel = VolumeWheel::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let _ = render_bento_canvas(
+                                ui,
+                                &mut cfg,
+                                &mut bento,
+                                BentoRenderInput {
+                                    audio: &audio,
+                                    dsp: &dsp,
+                                    liked_ids: &liked_ids,
+                                    liked_tracks: &[],
+                                    history: &[],
+                                    home_feed: &home_feed,
+                                    downloads: &downloads,
+                                    listening_stats: &stats_snap,
+                                    window_visible_unminimized: true,
+                                    artwork: &mut artwork,
+                                    seek_wheel: &mut seek_wheel,
+                                    volume_wheel: &mut volume_wheel,
+                                    wheel_target_ms: None,
+                                    queue_drawer_open: false,
+                                    palette: &palette,
+                                    lang: AppLanguage::En,
+                                    is_dark: true,
+                                    arrive_active: false,
+                                },
+                            );
+                        });
+                },
+            );
+            let tones = stats_tile_tones(&palette, true);
+            let mut tile_rects = Vec::new();
+            let min_top = if edit_mode {
+                stage.top() + 58.0
+            } else {
+                done_cell.top()
+            };
+            for cs in &out.shapes {
+                if let Shape::Rect(rs) = &cs.shape {
+                    if rs.rect.left() > done_cell.left() - 2.0
+                        && rs.rect.top() >= min_top
+                        && rs.rect.width() < done_cell.width() - 20.0
+                        && tones.iter().any(|(bg, _)| *bg == rs.fill)
+                        && rs.rect.width() > 40.0
+                        && rs.rect.height() > 24.0
+                    {
+                        tile_rects.push(rs.rect);
+                    }
+                }
+            }
+            assert_eq!(tile_rects.len(), 4, "expected 4 stats tiles (edit_mode={edit_mode})");
+            let mut ys: Vec<i32> = tile_rects.iter().map(|r| r.top().round() as i32).collect();
+            ys.sort_unstable();
+            ys.dedup();
+            let mut xs: Vec<i32> = tile_rects.iter().map(|r| r.left().round() as i32).collect();
+            xs.sort_unstable();
+            xs.dedup();
+            (xs.len(), ys.len())
+        };
+
+        assert_eq!(tile_layout(false), (2, 2));
+        assert_eq!(tile_layout(true), (2, 2));
     }
 }
