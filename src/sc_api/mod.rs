@@ -674,7 +674,9 @@ const API_BASE: &str = "https://api-v2.soundcloud.com";
 const SOUNDCLOUD_HOME_URL: &str = "https://soundcloud.com";
 const MAX_ASSET_SCRIPTS_TO_SCAN: usize = 8;
 /// Tight connect/API/chunk timeouts so stalled endpoints fail fast and cannot hang switches.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const HLS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const HLS_RETRY_DELAY: Duration = Duration::from_millis(250);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -701,6 +703,16 @@ pub enum ScError {
     Unauthorized,
     #[error("Database error: {0}")]
     Db(#[from] DbError),
+}
+
+fn is_transient_hls_send_error(err: &ScError) -> bool {
+    match err {
+        ScError::Timeout => true,
+        ScError::Http(err) => {
+            !err.is_redirect() && (err.is_connect() || err.is_timeout() || err.is_request())
+        }
+        _ => false,
+    }
 }
 
 pub type ScApiError = ScError;
@@ -778,6 +790,7 @@ impl ScClient {
             }
             attempt.follow()
         });
+        // reqwest 0.12 uses hyper-util's default 300 ms Happy Eyeballs fallback.
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .redirect(redirect_policy)
@@ -986,6 +999,17 @@ impl ScClient {
         url: reqwest::Url,
         cancel: &CancellationToken,
     ) -> Result<(reqwest::Response, Option<u64>), ScError> {
+        self.send_request_with_timeout(method, url, cancel, API_REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn send_request_with_timeout(
+        &self,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(reqwest::Response, Option<u64>), ScError> {
         if cancel.is_cancelled() {
             return Err(ScError::Cancelled);
         }
@@ -1007,7 +1031,7 @@ impl ScClient {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ScError::Cancelled),
-            res = tokio::time::timeout(API_REQUEST_TIMEOUT, req.send()) => {
+            res = tokio::time::timeout(timeout, req.send()) => {
                 match res {
                     Ok(inner) => Ok((inner?, sent_oauth_gen)),
                     Err(_) => Err(ScError::Timeout),
@@ -2293,7 +2317,27 @@ impl ScClient {
         cancel: &CancellationToken,
     ) -> Result<stream::HlsPlaylist, ScError> {
         let url = reqwest::Url::parse(m3u8_url).map_err(|_| ScError::InvalidUrl)?;
-        let resp = self.send_get(url, cancel).await?;
+        let send = || async {
+            self.send_request_with_timeout(
+                reqwest::Method::GET,
+                url.clone(),
+                cancel,
+                HLS_REQUEST_TIMEOUT,
+            )
+            .await
+            .map(|(resp, _)| resp)
+        };
+        let resp = match send().await {
+            Err(err) if is_transient_hls_send_error(&err) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ScError::Cancelled),
+                    _ = tokio::time::sleep(HLS_RETRY_DELAY) => {}
+                }
+                send().await?
+            }
+            result => result?,
+        };
         let status = resp.status();
         let bytes = read_bytes(resp, cancel).await?;
         if !status.is_success() {
@@ -3428,6 +3472,104 @@ struct StreamUrlResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hls_timeout_settings_allow_connect_and_retry() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(HLS_REQUEST_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(HLS_RETRY_DELAY, Duration::from_millis(250));
+        assert!(is_transient_hls_send_error(&ScError::Timeout));
+        assert!(!is_transient_hls_send_error(&ScError::InvalidUrl));
+    }
+
+    #[tokio::test]
+    async fn hls_playlist_retries_one_send_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                if attempt == 1 {
+                    let body = "#EXTM3U\n#EXTINF:1,\nsegment.ts\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let client =
+            ScClient::new_with_api_base(Db::open_in_memory().unwrap(), format!("http://{addr}"))
+                .unwrap();
+        let playlist = client
+            .fetch_hls_playlist(
+                &format!("http://{addr}/playlist.m3u8"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(playlist.segments.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_playlist_stops_after_second_send_failure() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err());
+        });
+        let client = ScClient::new_with_api_base(Db::open_in_memory().unwrap(), format!("http://{addr}")).unwrap();
+        let result = client.fetch_hls_playlist(&format!("http://{addr}/playlist.m3u8"), &CancellationToken::new()).await;
+        assert!(matches!(result, Err(ScError::Http(_))));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hls_playlist_cancels_during_retry_delay() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            drop(socket);
+            closed_tx.send(()).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let client =
+            ScClient::new_with_api_base(Db::open_in_memory().unwrap(), format!("http://{addr}"))
+                .unwrap();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let request = tokio::spawn(async move {
+            client
+                .fetch_hls_playlist(&format!("http://{addr}/playlist.m3u8"), &token)
+                .await
+        });
+        closed_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        assert!(matches!(request.await.unwrap(), Err(ScError::Cancelled)));
+        server.await.unwrap();
+    }
 
     #[test]
     fn builds_url_with_params_and_client_id() {
