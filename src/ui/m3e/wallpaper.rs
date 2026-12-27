@@ -241,10 +241,12 @@ impl WallpaperState {
         self.loaded.is_some() || self.texture.is_some()
     }
 
+    #[cfg(test)]
     pub fn loaded(&self) -> Option<&LoadedWallpaper> {
         self.loaded.as_ref()
     }
 
+    #[cfg(test)]
     pub fn texture(&self) -> Option<&TextureHandle> {
         self.texture.as_ref()
     }

@@ -535,7 +535,7 @@ pub fn render_m3e_settings_drawer(
 
                     render_drawer_header(ui, input.palette, input.lang, &mut out);
 
-                    m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                    let scroll = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
                         let right_pad =
                             (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
@@ -594,6 +594,15 @@ pub fn render_m3e_settings_drawer(
                                     &input,
                                     &mut out,
                                 );
+                                let decor_out =
+                                    super::studio_decor_controls::render_wave_ui2c3_controls(
+                                        ui,
+                                        &mut appearance.m3e,
+                                        input.palette,
+                                        input.lang,
+                                    );
+                                out.config_changed |= decor_out.config_changed;
+                                out.needs_repaint |= decor_out.needs_repaint;
                                 render_group_motion_preset(
                                     ui,
                                     appearance,
@@ -618,6 +627,22 @@ pub fn render_m3e_settings_drawer(
                                 }
                             });
                     });
+                    let mut fade_bounds = scroll.inner_rect;
+                    fade_bounds.max.x -= DRAWER_SCROLLBAR_GUTTER_PX;
+                    fade_bounds = fade_bounds.intersect(ui.clip_rect());
+                    if fade_bounds.is_positive() {
+                        let offset = scroll.state.offset.y;
+                        let show_top = offset > 1.0;
+                        let show_bottom = scroll.content_size.y > offset + fade_bounds.height() + 1.0;
+                        controls::paint_scroll_edge_fades_for_state(
+                            &ui.painter().with_clip_rect(fade_bounds),
+                            fade_bounds,
+                            input.palette.surface_container_low,
+                            20.0,
+                            show_top,
+                            show_bottom,
+                        );
+                    }
                 });
         });
 
@@ -654,7 +679,7 @@ pub fn render_m3e_full_settings_view(
     let safe_pad_x = controls::optical_safe_pad_x(card_r_px).ceil() as i8;
     let safe_pad_y = controls::optical_safe_pad_y(card_r_px).ceil().max(16.0) as i8;
     let hdr_card_r = controls::corner_u8(card_r_px);
-    m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
         Frame::new()
             .inner_margin(Margin {
                 left: 22,
@@ -770,6 +795,15 @@ pub fn render_m3e_full_settings_view(
                                             &input,
                                             &mut out,
                                         );
+                                        let decor_out =
+                                            super::studio_decor_controls::render_wave_ui2c3_controls(
+                                                ui,
+                                                &mut appearance.m3e,
+                                                input.palette,
+                                                input.lang,
+                                            );
+                                        out.config_changed |= decor_out.config_changed;
+                                        out.needs_repaint |= decor_out.needs_repaint;
                                         render_group_corner_radius(
                                             ui,
                                             appearance,
@@ -866,6 +900,15 @@ pub fn render_m3e_full_settings_view(
                                 &input,
                                 &mut out,
                             );
+                            let decor_out =
+                                super::studio_decor_controls::render_wave_ui2c3_controls(
+                                    ui,
+                                    &mut appearance.m3e,
+                                    input.palette,
+                                    input.lang,
+                                );
+                            out.config_changed |= decor_out.config_changed;
+                            out.needs_repaint |= decor_out.needs_repaint;
                             render_group_corner_radius(ui, appearance, &input, &mut out);
                             render_group_clock_styles(ui, appearance, &input, &mut out);
                             render_group_seed_and_wallpaper(
@@ -932,6 +975,22 @@ pub fn render_m3e_full_settings_view(
                 }
             });
     });
+    let mut fade_bounds = scroll.inner_rect;
+    fade_bounds.max.x -= 12.0;
+    fade_bounds = fade_bounds.intersect(ui.clip_rect());
+    if fade_bounds.is_positive() {
+        let offset = scroll.state.offset.y;
+        let show_top = offset > 1.0;
+        let show_bottom = scroll.content_size.y > offset + fade_bounds.height() + 1.0;
+        controls::paint_scroll_edge_fades_for_state(
+            &ui.painter().with_clip_rect(fade_bounds),
+            fade_bounds,
+            p.bg_base,
+            22.0,
+            show_top,
+            show_bottom,
+        );
+    }
 
     out
 }

@@ -8562,6 +8562,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
         app.shell.classic_mut().appearance.ui_family = UiFamily::M3eExpressive;
+        app.m3e_shell
+            .set_destination(crate::ui::m3e::shell::M3eDestination::Home);
         app.m3e_shell.toggle_queue_drawer();
         app.m3e_shell.toggle_focus();
         assert!(app.m3e_shell.is_focus_open());

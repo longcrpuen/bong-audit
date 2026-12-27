@@ -309,27 +309,30 @@ fn clock_role_colors(
     role: BentoSurfaceRole,
     prefer_accent_container: bool,
 ) -> (Color32, Color32, Color32) {
-    let effective = if prefer_accent_container && !role.is_accent_container() {
-        BentoSurfaceRole::SecondaryContainer
+    let normalized_role = match role {
+        BentoSurfaceRole::TertiaryContainer => BentoSurfaceRole::PrimaryContainer,
+        other => other,
+    };
+    let effective = if prefer_accent_container && !normalized_role.is_accent_container() {
+        BentoSurfaceRole::PrimaryContainer
     } else {
-        role
+        normalized_role
     };
     let (bg, fg, _) = effective.resolve(palette);
     let accent_candidate = match effective {
-        BentoSurfaceRole::PrimaryContainer => palette.tertiary,
-        BentoSurfaceRole::SecondaryContainer => palette.tertiary,
-        BentoSurfaceRole::TertiaryContainer => palette.primary,
-        _ => palette.tertiary,
+        BentoSurfaceRole::PrimaryContainer => palette.primary,
+        BentoSurfaceRole::SecondaryContainer => palette.primary,
+        _ => palette.primary,
     };
-    // Avoid equal-lightness saturated hues side-by-side: fall back to secondary/primary/fg with >=3:1 contrast.
+    // Avoid equal-lightness saturated hues side-by-side or muddy tertiary tones.
     let accent = if contrast_ratio(bg, accent_candidate) >= 3.0
         && contrast_ratio(fg, accent_candidate) >= 1.15
     {
         accent_candidate
-    } else if contrast_ratio(bg, palette.primary) >= 3.0 {
-        palette.primary
     } else if contrast_ratio(bg, palette.secondary) >= 3.0 {
         palette.secondary
+    } else if contrast_ratio(bg, palette.on_primary_container) >= 3.0 {
+        palette.on_primary_container
     } else {
         fg
     };
@@ -353,18 +356,11 @@ fn dual_chamber_silhouette() -> &'static Polygon {
 
 fn dual_chamber_tones(palette: &M3ePalette, role: BentoSurfaceRole) -> (Color32, Color32) {
     let (a, b) = match role {
-        BentoSurfaceRole::SecondaryContainer => {
-            if contrast_ratio(palette.tertiary, palette.secondary_container) >= 4.5 {
-                (palette.tertiary, palette.secondary_container)
+        BentoSurfaceRole::SecondaryContainer | BentoSurfaceRole::TertiaryContainer => {
+            if contrast_ratio(palette.primary, palette.primary_container) >= 4.5 {
+                (palette.primary, palette.primary_container)
             } else {
-                (palette.on_secondary_container, palette.secondary_container)
-            }
-        }
-        BentoSurfaceRole::TertiaryContainer => {
-            if contrast_ratio(palette.primary, palette.tertiary_container) >= 4.5 {
-                (palette.primary, palette.tertiary_container)
-            } else {
-                (palette.on_tertiary_container, palette.tertiary_container)
+                (palette.on_primary_container, palette.primary_container)
             }
         }
         _ => (palette.primary, palette.on_primary),
@@ -582,7 +578,7 @@ fn condensed_split(
         painter,
         minutes,
         accent,
-        font_display_ultra_tall,
+        font_display_tall_thin,
         vec2(cluster_budget_w * 0.36, span * 0.66),
     );
     let period = fit_clock_galley(
@@ -827,9 +823,18 @@ fn chrono_eq(
         return;
     }
 
-    // Cohesive M3E 60-30-10 tonal ladder: primary hero, harmonized secondary, soft tertiary container.
+    // Cohesive M3E 60-30-10 tonal ladder using primary_container steps (zero muddy tertiary brown).
     let min_tone = mix_rgb(palette.secondary, palette.primary_container, 0.20);
-    let sec_tone = mix_rgb(palette.tertiary_container, palette.secondary_container, 0.25);
+    let sec_tone = palette.primary_container;
+    let sec_fg = if contrast_ratio(palette.on_primary_container, sec_tone) >= 4.5 {
+        palette.on_primary_container
+    } else if contrast_ratio(palette.on_surface, sec_tone) >= 4.5 {
+        palette.on_surface
+    } else if contrast_ratio(Color32::WHITE, sec_tone) >= contrast_ratio(Color32::BLACK, sec_tone) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
     let rows = [
         (
             time.hour,
@@ -850,7 +855,7 @@ fn chrono_eq(
             f32::from(time.second) / 60.0,
             "SEC",
             sec_tone,
-            palette.on_tertiary_container,
+            sec_fg,
         ),
     ];
 
@@ -1260,7 +1265,7 @@ mod tests {
                 if style == ClockStyle::CondensedSplit {
                     let (period_face, period) = glyphs("PM");
                     assert_eq!(hour_face, family("m3e_display_ultra_tall"));
-                    assert_eq!(minute_face, family("m3e_display_ultra_tall"));
+                    assert_eq!(minute_face, family("m3e_display_tall_thin"));
                     assert_eq!(period_face, font_medium(&ctx, 16.0).family);
                     assert!(hour.right() < minute.left());
                     assert!(hour.height() > minute.height() * 1.2);

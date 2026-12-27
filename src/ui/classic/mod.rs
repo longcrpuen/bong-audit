@@ -158,6 +158,9 @@ pub struct ClassicShell {
     pub last_search_header_visible: bool,
     pub last_vertical_scroll_id: Option<Id>,
     pub mini_player: bool,
+    mini_app_palette_cache: crate::ui::m3e::shell::PaletteMemoCache,
+    mini_album_palette_cache: crate::ui::m3e::shell::PaletteMemoCache,
+    mini_album_seed_cache: Option<(u64, String, [u8; 3])>,
 }
 
 impl ClassicShell {
@@ -229,6 +232,9 @@ impl ClassicShell {
             last_search_header_visible: true,
             last_vertical_scroll_id: None,
             mini_player: false,
+            mini_app_palette_cache: crate::ui::m3e::shell::PaletteMemoCache::new(),
+            mini_album_palette_cache: crate::ui::m3e::shell::PaletteMemoCache::new(),
+            mini_album_seed_cache: None,
         }
     }
 
@@ -414,7 +420,64 @@ impl ClassicShell {
             self.arrive_active = false;
             self.shelf_scroll_active = false;
             self.row_drag_active = false;
-            let (player_actions, win_actions) = mini_player::render_mini_player(
+            let is_dark = match self.appearance.theme_mode {
+                preset::ThemeMode::Dark => true,
+                preset::ThemeMode::Light => false,
+                preset::ThemeMode::System => !self.sys_light,
+            };
+            let preset = self.appearance.m3e.color_preset;
+            let effective_scheme = if preset == bong::config::M3eColorPreset::Monochrome {
+                bong::config::M3eColorScheme::Monochrome
+            } else {
+                self.appearance.m3e.color_scheme
+            };
+            let app_key = crate::ui::m3e::shell::PaletteCacheKey {
+                seed: preset.seed_rgb(),
+                preset: Some(preset),
+                scheme: effective_scheme,
+                contrast: self.appearance.m3e.contrast,
+                is_dark,
+            };
+            let app_palette = *self.mini_app_palette_cache.get_or_update(app_key);
+            let album_palette = if self.appearance.m3e.mini_player_bg_mode
+                == bong::config::PlayerSurfaceBgMode::AlbumArtTonal
+            {
+                let seed_opt = if let (Some(track), Some(url)) = (display_track, cover_url) {
+                    if let Some((cid, ref curl, cseed)) = self.mini_album_seed_cache {
+                        if cid == track.id && curl == url {
+                            Some(cseed)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        let s = crate::ui::m3e::decor_system::extract_cover_seed_from_artwork(
+                            input.artwork,
+                            url,
+                        )?;
+                        self.mini_album_seed_cache = Some((track.id, url.to_string(), s));
+                        Some(s)
+                    })
+                } else {
+                    None
+                };
+                seed_opt.map(|art_seed| {
+                    let art_key = crate::ui::m3e::shell::PaletteCacheKey {
+                        seed: art_seed,
+                        preset: None,
+                        scheme: bong::config::M3eColorScheme::Expressive,
+                        contrast: self.appearance.m3e.contrast,
+                        is_dark,
+                    };
+                    *self.mini_album_palette_cache.get_or_update(art_key)
+                })
+            } else {
+                None
+            };
+            let mut bg_config_changed = false;
+            let (player_actions, win_actions) = mini_player::render_mini_player_with_bg(
                 ctx,
                 &self.theme,
                 input.state,
@@ -423,7 +486,17 @@ impl ClassicShell {
                 &mut self.seek_latch,
                 Some(input.seek_wheel),
                 now,
+                Some(mini_player::MiniPlayerBgOpts {
+                    m3e_cfg: &mut self.appearance.m3e,
+                    app_palette: &app_palette,
+                    album_palette: album_palette.as_ref(),
+                    is_dark,
+                    config_changed: &mut bg_config_changed,
+                }),
             );
+            if bg_config_changed {
+                self.save_config();
+            }
             return ClassicFrameOutput {
                 win_actions,
                 player_actions,

@@ -9,7 +9,7 @@ use crate::ui::color::{mix_rgb, unorm_tint};
 
 use super::art_geometry::{
     PathSegment::{Cubic as C, Line as L},
-    Polygon, arc, rotate, rounded_rect, rounded_vertices, sample_path,
+    Polygon, arc, radial_wave, rotate, rounded_rect, rounded_vertices, sample_path,
 };
 use super::color::{M3ePalette, contrast_ratio};
 
@@ -574,179 +574,162 @@ fn circle(center: Pos2, radius: f32) -> Polygon {
     Polygon::fan(arc(center, radius, 0., TAU, 48).collect(), center)
 }
 
-fn rounded_panel(x: f32, y: f32, right: f32, bottom: f32, fraction: f32) -> Polygon {
-    let vertices = [
-        pos2(x, y),
-        pos2(right, y),
-        pos2(right, bottom),
-        pos2(x, bottom),
-    ];
-    Polygon::fan(
-        rounded_vertices(&vertices, fraction),
-        pos2((x + right) * 0.5, (y + bottom) * 0.5),
-    )
+fn semicircle(center: Pos2, radius: f32, start: f32) -> Polygon {
+    Polygon::fan(arc(center, radius, start, PI, 36).collect(), center)
 }
 
-// Bauhaus × M3E modular scheme compositions on the 160×80 grid.
+fn diamond(center: Pos2, half_diag: f32, round_frac: f32) -> Polygon {
+    let vertices = [
+        pos2(center.x, center.y - half_diag),
+        pos2(center.x + half_diag, center.y),
+        pos2(center.x, center.y + half_diag),
+        pos2(center.x - half_diag, center.y),
+    ];
+    Polygon::fan(rounded_vertices(&vertices, round_frac), center)
+}
+
+// 9/9 finalized M3E Color Scheme compositions on the 160×80 grid.
 // Every shape clears the bottom-left label safe zone (x < 115, y > 47) while
-// filling the right ~58% with 5 live tonal steps bleeding cleanly to the card edge.
+// bleeding cleanly to the right card edge using live MCU HCT tonal roles.
 
 fn expressive_scheme() -> Vec<(Polygon, usize)> {
+    let center = pos2(138., 38.);
     vec![
-        (panel(64., -4., 116., 18.), 1),
-        (panel(118., 46., 166., 84.), 1),
-        (panel(74., 18., 118., 31.), 2),
-        (panel(118., -4., 130., 46.), 2),
-        (arch_band(144., 26., 46., 22., 12.), 3),
-        (panel(130., 46., 166., 62.), 3),
-        (pill(pos2(95., 39.), vec2(44., 11.), 5.5, 0.), 4),
-        (arch(pos2(144., 36.), vec2(22., 22.), 0.), 4),
-        (panel(130., -4., 166., 8.), 5),
-        (quarter(164., 82., 26., PI), 5),
+        (quarter(164., -4., 54., FRAC_PI_2), 1),
+        (radial_wave(center, 21.5, 2.2, 12, 0.), 3),
+        (radial_wave(center, 11.0, 1.8, 4, 45.), 4),
+        (circle(center, 4.0), 5),
     ]
 }
 
 fn vibrant_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (rounded_panel(64., -4., 116., 18., 0.14), 1),
-        (panel(118., 48., 166., 84.), 1),
-        (quarter_band(162., 0., 46., 34., FRAC_PI_2), 2),
-        (panel(118., 48., 166., 60.), 2),
-        (quarter_band(162., 0., 34., 22., FRAC_PI_2), 3),
-        (pill(pos2(74., 26.), vec2(12., 34.), 6., 0.), 3),
-        (pill(pos2(90., 22.), vec2(12., 42.), 6., 0.), 3),
-        (quarter(162., 0., 22., FRAC_PI_2), 4),
-        (panel(118., 60., 166., 70.), 4),
-        (pill(pos2(106., 24.), vec2(12., 38.), 6., 0.), 5),
-        (pill(pos2(144., 74.), vec2(42., 12.), 6., 0.), 5),
+        // Upper flowing aurora ribbon
+        (
+            Polygon::new(sample_path(
+                [76., -4.],
+                &[
+                    L([166., -4.]),
+                    L([166., 24.]),
+                    C([138., 6.], [112., 34.], [76., 18.]),
+                ],
+            )),
+            1,
+        ),
+        // Mid S-curve ribbon bleeding cleanly to right edge
+        (
+            Polygon::new(sample_path(
+                [108., 22.],
+                &[
+                    C([128., 4.], [144., 38.], [166., 16.]),
+                    L([166., 44.]),
+                    C([144., 60.], [128., 28.], [108., 42.]),
+                ],
+            )),
+            3,
+        ),
+        // Lower S-curve accent ribbon anchored right of label safe zone
+        (
+            Polygon::new(sample_path(
+                [118., 54.],
+                &[
+                    C([134., 36.], [148., 64.], [166., 42.]),
+                    L([166., 84.]),
+                    L([118., 84.]),
+                ],
+            )),
+            5,
+        ),
     ]
 }
 
 fn tonal_spot_scheme() -> Vec<(Polygon, usize)> {
+    let center = pos2(150., 28.);
     vec![
-        (panel(64., -4., 114., 14.), 1),
-        (panel(118., 48., 166., 84.), 1),
-        (panel(72., 14., 114., 28.), 2),
-        (circle(pos2(139., 23.), 22.), 2),
-        (panel(118., 52., 166., 66.), 3),
-        (circle(pos2(139., 23.), 15.5), 3),
-        (panel(84., 28., 114., 42.), 4),
-        (panel(132., 66., 166., 84.), 4),
-        (circle(pos2(139., 23.), 9.), 5),
-        (panel(118., 66., 132., 84.), 5),
+        (circle(center, 38.), 1),
+        (circle(center, 28.), 2),
+        (circle(center, 18.5), 4),
+        (circle(center, 9.5), 5),
     ]
 }
 
 fn fidelity_scheme() -> Vec<(Polygon, usize)> {
+    let center = pos2(148., 25.);
     vec![
-        (
-            outline(&[
-                [64., -4.],
-                [76., -4.],
-                [76., 24.],
-                [114., 24.],
-                [114., 36.],
-                [64., 36.],
-            ]),
-            1,
-        ),
-        (panel(118., 54., 166., 84.), 1),
-        (
-            outline(&[
-                [76., -4.],
-                [88., -4.],
-                [88., 12.],
-                [114., 12.],
-                [114., 24.],
-                [76., 24.],
-            ]),
-            2,
-        ),
-        (panel(118., -4., 132., 54.), 2),
-        (panel(88., -4., 118., 12.), 3),
-        (panel(132., 22., 166., 36.), 3),
-        (panel(132., 66., 166., 84.), 3),
-        (panel(132., -4., 166., 22.), 4),
-        (panel(80., 36., 118., 45.), 4),
-        (panel(132., 36., 150., 54.), 5),
-        (panel(150., 54., 166., 66.), 5),
+        (diamond(center, 33., 0.22), 1),
+        (diamond(center, 21., 0.22), 3),
+        (diamond(center, 10.5, 0.22), 5),
     ]
 }
 
 fn content_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (pill(pos2(90., 7.), vec2(52., 13.), 6.5, 0.), 1),
-        (panel(118., 46., 166., 84.), 1),
-        (pill(pos2(94., 23.), vec2(44., 13.), 6.5, 0.), 2),
-        (arch_band(142., 26., 66., 22., 14.), 2),
-        (pill(pos2(98., 39.), vec2(36., 12.), 6., 0.), 3),
-        (arch_band(142., 28., 66., 14., 7.), 3),
-        (arch(pos2(142., 48.), vec2(14., 36.), 0.), 4),
-        (panel(120., -4., 166., 7.), 5),
-        (rounded_panel(120., 68., 166., 84., 0.14), 5),
+        (quarter_band(164., -4., 54., 41., FRAC_PI_2), 1),
+        (quarter_band(164., -4., 41., 28., FRAC_PI_2), 2),
+        (quarter_band(164., -4., 28., 16., FRAC_PI_2), 4),
+        (quarter(164., -4., 16., FRAC_PI_2), 5),
     ]
 }
 
 fn rainbow_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(64., -4., 112., 10.), 1),
-        (panel(118., 48., 166., 84.), 1),
-        (panel(68., 10., 112., 20.), 2),
-        (arch_band(142., 24., 48., 23., 16.), 2),
-        (panel(118., 50., 166., 62.), 3),
-        (arch_band(142., 24., 48., 16., 9.5), 3),
-        (panel(76., 20., 112., 32.), 4),
-        (arch(pos2(142., 36.), vec2(19., 24.), 0.), 4),
-        (panel(86., 32., 112., 43.), 5),
-        (panel(118., 64., 166., 76.), 5),
+        (arch_band(144., 32., 84., 28., 20.5), 2),
+        (arch_band(144., 32., 84., 20.5, 13.), 4),
+        (arch(pos2(144., 51.5), vec2(26., 65.), 0.), 5),
     ]
 }
 
 fn fruit_salad_scheme() -> Vec<(Polygon, usize)> {
+    // Refined airy geometric collage inspired by historical `fruit_salad_collage()`:
+    // neighboring shapes kiss cleanly at tangents/vertices with ZERO area overlap.
+    let upright_leaf = Polygon::new(sample_path(
+        [132., 39.],
+        &[
+            C([142.5, 47.], [142.5, 65.], [132., 73.]),
+            C([121.5, 65.], [121.5, 47.], [132., 39.]),
+        ],
+    ));
     vec![
-        (quarter(68., 0., 28., 0.), 1),
-        (panel(118., 48., 166., 84.), 1),
-        (quarter_band(68., 0., 40., 28., 0.), 2),
-        (quarter(164., 48., 28., PI), 2),
-        (pill(pos2(116., 18.), vec2(12., 42.), 6., 0.), 3),
-        (pill(pos2(130., 16.), vec2(12., 36.), 6., 0.), 3),
-        (panel(136., -4., 166., 18.), 4),
-        (quarter(164., 82., 28., PI), 4),
-        (pill(pos2(125., 66.), vec2(12., 28.), 6., 0.), 5),
-        (pill(pos2(150., 16.), vec2(26., 11.), 5.5, 0.), 5),
+        (circle(pos2(98., 19.), 14.), 1),
+        (pill(pos2(124., 19.), vec2(24., 13.), 6.5, 0.), 2),
+        (radial_wave(pos2(153., 21.), 15.5, 1.5, 9, 180.), 3),
+        (upright_leaf, 5),
+        (quarter(164., 82., 21., PI), 4),
     ]
 }
 
 fn neutral_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (panel(64., -4., 136., 11.), 1),
-        (panel(118., 48., 166., 84.), 1),
-        (panel(72., 11., 136., 23.), 2),
-        (panel(136., 11., 150., 48.), 2),
-        (panel(82., 23., 136., 35.), 3),
-        (panel(150., 11., 166., 48.), 3),
-        (panel(94., 35., 136., 45.), 4),
-        (panel(130., 58., 166., 84.), 4),
-        (panel(136., -4., 166., 11.), 5),
-        (quarter(164., 82., 20., PI), 5),
+        (circle(pos2(138., 21.), 12.), 5),
+        (
+            Polygon::new(sample_path(
+                [118., 84.],
+                &[
+                    C([126., 48.], [144., 42.], [166., 52.]),
+                    L([166., 84.]),
+                ],
+            )),
+            1,
+        ),
+        (
+            Polygon::new(sample_path(
+                [124., 84.],
+                &[
+                    C([136., 56.], [152., 50.], [166., 60.]),
+                    L([166., 84.]),
+                ],
+            )),
+            3,
+        ),
     ]
 }
 
 fn monochrome_scheme() -> Vec<(Polygon, usize)> {
+    let center = pos2(138., 38.);
     vec![
-        (panel(66., -4., 78., 38.), 1),
-        (panel(78., -4., 90., 28.), 1),
-        (panel(118., 48., 166., 84.), 1),
-        (panel(90., -4., 102., 42.), 2),
-        (panel(102., -4., 114., 32.), 2),
-        (panel(120., 6., 166., 46.), 2),
-        (rounded_panel(128., 13., 160., 39., 0.14), 3),
-        (panel(118., 52., 166., 64.), 3),
-        (rounded_panel(136., 20., 152., 32., 0.16), 4),
-        (panel(118., 64., 138., 84.), 4),
-        (panel(78., 28., 90., 42.), 5),
-        (panel(102., 32., 114., 44.), 5),
-        (panel(144., 66., 166., 84.), 5),
+        (panel(120., -4., 166., 84.), 1),
+        (semicircle(center, 21., FRAC_PI_2), 5),
+        (semicircle(center, 21., -FRAC_PI_2), 2),
     ]
 }
 
@@ -850,6 +833,17 @@ fn scheme_tonal_roles(scheme: M3eColorScheme, pal: &M3ePalette) -> [Color32; 6] 
                     pal.surface_container_lowest,
                 ]
             }
+        }
+        M3eColorScheme::Rainbow => {
+            let base = tinted_scheme_base(pal.surface_container_high, true);
+            [
+                base,
+                mix_rgb(pal.primary_container, pal.primary, 0.28),
+                mix_rgb(pal.secondary_container, pal.secondary, 0.42),
+                pal.secondary,
+                pal.primary,
+                pal.tertiary,
+            ]
         }
         M3eColorScheme::Neutral => {
             let raw = if is_dark {
@@ -1103,13 +1097,12 @@ mod tests {
         for size in [vec2(112., 76.), vec2(140., 80.), vec2(156., 80.), SCHEME_SIZE] {
             for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
                 let shapes = &collages()[i];
-                assert!(shapes.len() >= 9, "{scheme:?} should have modular Bauhaus composition");
+                assert!(shapes.len() >= 3, "{scheme:?} should have crisp modular composition");
                 let used_tones: std::collections::HashSet<usize> =
                     shapes.iter().map(|(_, tone)| *tone).collect();
-                assert_eq!(
-                    used_tones.len(),
-                    5,
-                    "{scheme:?} must use all 5 live tonal steps"
+                assert!(
+                    used_tones.len() >= 3,
+                    "{scheme:?} must use at least 3 live tonal steps"
                 );
                 let pal = generate_palette(DEFAULT_M3E_SEED, scheme, M3eContrast::Standard, true);
                 let tones = scheme_swatch_tones(scheme, &pal);
@@ -1397,5 +1390,79 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         preview.save(&path).expect("save swatch contact sheet");
         println!("Exported {}", path.display());
+    }
+
+    #[test]
+    fn rainbow_has_neutral_base_and_fruit_salad_has_zero_area_overlap() {
+        let pal = generate_palette(
+            M3eColorPreset::OceanBlue.seed_rgb(),
+            M3eColorScheme::Rainbow,
+            M3eContrast::Standard,
+            true,
+        );
+        let rainbow_tones = scheme_swatch_tones(M3eColorScheme::Rainbow, &pal);
+        let (_, chroma, _) = rgb_to_oklch(rainbow_tones[0].r(), rainbow_tones[0].g(), rainbow_tones[0].b());
+        assert!(chroma < 0.01, "Rainbow base must be C=0 neutral, got chroma={chroma}");
+
+        let shapes = fruit_salad_scheme();
+        assert!(shapes.len() >= 4);
+        // Sample directly on the triangulated solid interior triangles of each shape.
+        let tris_per_shape: Vec<Vec<[Pos2; 3]>> = shapes
+            .iter()
+            .map(|(poly, _)| {
+                let mesh = poly.mesh(|p| p, &[], Color32::WHITE);
+                mesh.indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter_map(|tri| {
+                        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize]);
+                        (a.color.a() == 255 && b.color.a() == 255 && c.color.a() == 255)
+                            .then_some([a.pos, b.pos, c.pos])
+                    })
+                    .collect()
+            })
+            .collect();
+        let point_in_tri = |t: [Pos2; 3], p: Pos2| -> bool {
+            side(t[0], t[1], p) > 0.05 && side(t[1], t[2], p) > 0.05 && side(t[2], t[0], p) > 0.05
+        };
+        let mut overlap_samples = 0usize;
+        for yi in 0..160 {
+            for xi in 0..320 {
+                let p = pos2(xi as f32 * 0.5, yi as f32 * 0.5);
+                let hits = tris_per_shape
+                    .iter()
+                    .filter(|tris| tris.iter().any(|&t| point_in_tri(t, p)))
+                    .count();
+                if hits >= 2 {
+                    overlap_samples += 1;
+                }
+            }
+        }
+        assert_eq!(
+            overlap_samples, 0,
+            "fruit_salad_scheme shapes must kiss cleanly with zero area overlap"
+        );
+
+        // Verify all 9 scheme cards strictly clear the lower-left label safe zone (x < 115, y > 47).
+        for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
+            let p = generate_palette(
+                M3eColorPreset::OceanBlue.seed_rgb(),
+                scheme,
+                M3eContrast::Standard,
+                true,
+            );
+            let tones = scheme_swatch_tones(scheme, &p);
+            let mesh = scheme_mesh(SCHEME_SIZE, i, tones);
+            for y in (48..78).step_by(2) {
+                for x in (4..115).step_by(2) {
+                    assert_eq!(
+                        solid_tone_at(&mesh, pos2(x as f32, y as f32)),
+                        None,
+                        "{scheme:?} intrudes into label safe zone at ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 }

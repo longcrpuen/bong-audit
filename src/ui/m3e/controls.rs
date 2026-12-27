@@ -696,6 +696,14 @@ fn m3e_expressive_seekbar_with_height(
                 pos2(track_right, center_y + SEEKBAR_TRACK_HEIGHT * 0.5),
             );
             painter.rect_filled(inactive_rect, track_r, palette.surface_container_highest);
+            // M3E 4px stop indicator dot at trailing end of inactive track.
+            if display_progress < 0.98 && inactive_rect.width() >= 8.0 {
+                painter.circle_filled(
+                    pos2((track_right - 4.0).max(inactive_left + 2.0), center_y),
+                    2.0,
+                    palette.primary,
+                );
+            }
         }
 
         let handle_rect = Rect::from_center_size(
@@ -1987,6 +1995,94 @@ pub fn m3e_vertical_scroll(
     sa.show(ui, add_contents)
 }
 
+fn paint_scroll_edge_band(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_height: f32,
+    is_top: bool,
+) {
+    let h = fade_height.min(clip_rect.height() * 0.5);
+    if !clip_rect.is_positive() || h <= 0.0 || card_bg.a() == 0 {
+        return;
+    }
+    let alpha = f32::from(card_bg.a()) / 255.0;
+    let solid = Color32::from_rgb(card_bg.r(), card_bg.g(), card_bg.b());
+    let edge = if card_bg.a() == 255 {
+        solid
+    } else {
+        unorm_tint(solid, alpha)
+    };
+    let mid = unorm_tint(solid, 0.42 * alpha);
+    let cap = 2.0_f32.min(h);
+    let grad = (h - cap).max(0.0);
+    let stops = if is_top {
+        [
+            (clip_rect.top(), edge),
+            (clip_rect.top() + cap, edge),
+            (clip_rect.top() + cap + grad * 0.45, mid),
+            (clip_rect.top() + h, Color32::TRANSPARENT),
+        ]
+    } else {
+        [
+            (clip_rect.bottom() - h, Color32::TRANSPARENT),
+            (clip_rect.bottom() - cap - grad * 0.45, mid),
+            (clip_rect.bottom() - cap, edge),
+            (clip_rect.bottom(), edge),
+        ]
+    };
+    let mut mesh = egui::Mesh::default();
+    for (y, col) in stops {
+        mesh.colored_vertex(pos2(clip_rect.left(), y), col);
+        mesh.colored_vertex(pos2(clip_rect.right(), y), col);
+    }
+    for strip in 0..3_u32 {
+        let i = strip * 2;
+        mesh.add_triangle(i, i + 1, i + 3);
+        mesh.add_triangle(i, i + 3, i + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints bulletproof top and bottom vertical scroll-edge fades inside `clip_rect`
+/// using clipped `egui::Mesh` strips with a solid `2px` cap flush at `clip_rect.top()`
+/// and `clip_rect.bottom()`, fading smoothly to `alpha = 0` over `fade_height`.
+/// Respects `card_bg.a()` for animating panels and uses UNORM-safe `unorm_tint`.
+/// Call AFTER `ScrollArea::show` closes.
+pub fn paint_scroll_edge_fades(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_height: f32,
+) {
+    if !clip_rect.is_positive() || fade_height <= 0.0 || card_bg.a() == 0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
+    paint_scroll_edge_band(&clipped, clip_rect, card_bg, fade_height, true);
+    paint_scroll_edge_band(&clipped, clip_rect, card_bg, fade_height, false);
+}
+
+/// Variant of `paint_scroll_edge_fades` that paints only the overflowing edge(s).
+pub fn paint_scroll_edge_fades_for_state(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_height: f32,
+    show_top: bool,
+    show_bottom: bool,
+) {
+    if (!show_top && !show_bottom) || !clip_rect.is_positive() || fade_height <= 0.0 || card_bg.a() == 0 {
+        return;
+    }
+    if show_top && show_bottom {
+        paint_scroll_edge_fades(painter, clip_rect, card_bg, fade_height);
+    } else {
+        let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
+        paint_scroll_edge_band(&clipped, clip_rect, card_bg, fade_height, show_top);
+    }
+}
+
 /// Shared horizontal `[elapsed | expressive seekbar | total]` row that expands timestamp columns
 /// dynamically so `H:MM:SS` durations (`1:12:05`, `11:33:36`) never clip.
 #[allow(clippy::too_many_arguments)]
@@ -2177,6 +2273,14 @@ pub fn m3e_pill_volume_slider(
                     ui.painter().rect_filled(
                         Rect::from_min_size(bar_rect.min, vec2(fill_w, bar_rect.height())),
                         CornerRadius::same(4),
+                        palette.primary,
+                    );
+                }
+                // M3E 4px stop indicator dot at trailing end of inactive track.
+                if vol < 0.98 && (bar_rect.width() - fill_w) >= 8.0 {
+                    ui.painter().circle_filled(
+                        pos2(bar_rect.right() - 4.0, bar_rect.center().y),
+                        2.0,
                         palette.primary,
                     );
                 }
@@ -3670,5 +3774,104 @@ mod tests {
             _ => false,
         });
         assert!(flat_active, "paused seekbar must render a flat 4.5px active bar");
+    }
+
+    #[test]
+    fn slider_stop_dots_show_below_98_pct_and_hide_at_or_above() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 80.0));
+        let has_stop_dot = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|cs| {
+                matches!(
+                    &cs.shape,
+                    Shape::Circle(c) if (c.radius - 2.0).abs() < 0.01 && c.fill == palette.primary
+                )
+            })
+        };
+
+        for (progress, expected) in [(0.5_f32, true), (0.98_f32, false)] {
+            let mut sb = SeekbarSpringState::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.1),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = m3e_expressive_seekbar(
+                            ui,
+                            progress,
+                            180.0,
+                            false,
+                            &palette,
+                            M3eMotionPreset::Expressive,
+                            &mut sb,
+                        );
+                    });
+                },
+            );
+            assert_eq!(has_stop_dot(&out), expected, "seekbar progress={progress}");
+        }
+
+        for (vol, expected) in [(0.5_f32, true), (0.98_f32, false)] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(0.2),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = m3e_pill_volume_slider(ui, vol, &palette, 120.0, None);
+                    });
+                },
+            );
+            assert_eq!(has_stop_dot(&out), expected, "volume={vol}");
+        }
+    }
+
+    #[test]
+    fn shared_scroll_edge_fades_respects_opaque_and_translucent_card_bg() {
+        let ctx = egui::Context::default();
+        let clip_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 120.0));
+        let opaque = Color32::from_rgb(30, 32, 40);
+        let out_opaque = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::new("fade_op")));
+            paint_scroll_edge_fades(&painter, clip_rect, opaque, 20.0);
+        });
+        let meshes: Vec<_> = out_opaque
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0].vertices[0].color, opaque);
+        assert_eq!(meshes[0].vertices[2].color, opaque);
+        assert_eq!(meshes[0].vertices[6].color, Color32::TRANSPARENT);
+
+        let translucent = unorm_tint(opaque, 0.5);
+        let out_semi = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::new("fade_tr")));
+            paint_scroll_edge_fades(&painter, clip_rect, translucent, 20.0);
+        });
+        let semi_mesh = out_semi
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .expect("translucent fade mesh");
+        assert!(semi_mesh.vertices[0].color.a() < 200);
     }
 }

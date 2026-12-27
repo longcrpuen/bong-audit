@@ -35,9 +35,9 @@ use crate::ui::fonts::{
     m3e_medium, m3e_semibold, medium, regular,
 };
 use crate::ui::i18n::{self, M3eTextKey};
-use crate::ui::m3e::bento::{BentoRenderInput, BentoState, WIDGET_UP_NEXT, render_bento_canvas};
+use crate::ui::m3e::bento::{BentoRenderInput, BentoState, render_bento_canvas};
 use crate::ui::m3e::color::{
-    self, DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, M3ePalette, M3eSeedSource,
+    DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, M3ePalette, M3eSeedSource,
     generate_palette, palette_for_preset, parse_hex_rgb,
 };
 use crate::ui::m3e::controls::{
@@ -46,7 +46,7 @@ use crate::ui::m3e::controls::{
     corner_u8, font_mono_bold, m3e_connected_button_group, m3e_morph_play_button,
     m3e_nav_pill_tab_label, m3e_pill_action_button, m3e_pill_volume_slider,
     m3e_seekbar_with_timestamps, m3e_squircle_icon_button, m3e_standard_button_group,
-    m3e_state_layer_alpha, m3e_vertical_scroll,
+    m3e_state_layer_alpha, m3e_vertical_scroll, paint_scroll_edge_fades_for_state,
 };
 use crate::ui::m3e::focus::{
     FocusViewState, focus_unified_y_offset, m3e_drag_theme, render_focus_sheet_overlay,
@@ -273,6 +273,7 @@ struct SharedPlayerBarState {
     shuffle_btn: SquircleToggleState,
     like_btn: SquircleToggleState,
     repeat_btn: SquircleToggleState,
+    mini_player_btn: SquircleToggleState,
     queue_btn: SquircleToggleState,
     vibe_btn: SquircleToggleState,
     play_btn: MorphPlayState,
@@ -290,6 +291,7 @@ impl Default for SharedPlayerBarState {
             shuffle_btn: SquircleToggleState::default(),
             like_btn: SquircleToggleState::default(),
             repeat_btn: SquircleToggleState::default(),
+            mini_player_btn: SquircleToggleState::default(),
             queue_btn: SquircleToggleState::default(),
             vibe_btn: SquircleToggleState::default(),
             play_btn: MorphPlayState::default(),
@@ -316,6 +318,7 @@ pub struct M3eShellState {
     settings_open: bool,
     settings_drawer_state: M3eSettingsDrawerState,
     palette_cache: PaletteMemoCache,
+    focus_album_palette_cache: PaletteMemoCache,
     last_applied_key: Option<PaletteCacheKey>,
     last_applied_zoom: f32,
     album_seed_cache: Option<(u64, String, [u8; 3])>,
@@ -376,6 +379,7 @@ impl Default for M3eShellState {
             settings_open: false,
             settings_drawer_state: M3eSettingsDrawerState::default(),
             palette_cache: PaletteMemoCache::new(),
+            focus_album_palette_cache: PaletteMemoCache::new(),
             last_applied_key: None,
             last_applied_zoom: 1.0,
             album_seed_cache: None,
@@ -453,9 +457,14 @@ impl M3eShellState {
 
     #[inline]
     pub fn toggle_queue_drawer(&mut self) {
+        let on_vibe = self.destination == M3eDestination::Bento;
         if self.focus_view_open {
             self.focus_state.up_next_open = !self.focus_state.up_next_open;
-            self.queue_drawer_open = self.focus_state.up_next_open;
+            self.queue_drawer_open = if on_vibe {
+                false
+            } else {
+                self.focus_state.up_next_open
+            };
             if self.queue_drawer_open {
                 self.settings_open = false;
             }
@@ -463,6 +472,12 @@ impl M3eShellState {
                 self.queue_drawer_spring
                     .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
             }
+            return;
+        }
+        // Block Side Queue Drawer on Vibe because Vibe embeds the Up Next bento card.
+        if on_vibe {
+            self.queue_drawer_open = false;
+            self.queue_drawer_spring.snap(0.0);
             return;
         }
         self.queue_drawer_open = !self.queue_drawer_open;
@@ -475,9 +490,14 @@ impl M3eShellState {
 
     #[inline]
     pub fn toggle_queue_in_context(&mut self, window_fullscreen: bool) {
+        let on_vibe = self.destination == M3eDestination::Bento;
         if self.focus_view_open || window_fullscreen {
             self.focus_state.up_next_open = !self.focus_state.up_next_open;
-            self.queue_drawer_open = self.focus_state.up_next_open;
+            self.queue_drawer_open = if on_vibe {
+                false
+            } else {
+                self.focus_state.up_next_open
+            };
             if self.queue_drawer_open {
                 self.settings_open = false;
             }
@@ -574,6 +594,11 @@ impl M3eShellState {
     #[cfg(test)]
     pub fn destination(&self) -> M3eDestination {
         self.destination
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_destination(&mut self, dest: M3eDestination) {
+        self.destination = dest;
     }
 
     pub fn release_wallpaper_buffers(&mut self) {
@@ -932,7 +957,12 @@ impl M3eShellState {
         // 6) Non-modal Docked Queue Side Sheet rendered BEFORE CentralPanel so drag-to-queue
         //    `row_drag::receive` claims cross-list drops before source pages call `row_drag::carry`.
         //    Keep rendering underneath Focus while sliding (`focus_t < 0.999`); occlusion-cull once opaque.
-        let (queue_drawer_repaint, queue_width_changed) = if focus_opaque {
+        let (queue_drawer_repaint, queue_width_changed) = if show_bento_post_nav && !in_focus {
+            self.queue_drawer_open = false;
+            self.queue_drawer_spring.snap(0.0);
+            self.last_queue_drawer_rect = None;
+            (false, false)
+        } else if focus_opaque {
             self.last_queue_drawer_rect = None;
             self.queue_drawer_spring
                 .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
@@ -1100,9 +1130,27 @@ impl M3eShellState {
         };
         if focus_visible {
             let prev_focus_up_next = self.focus_state.up_next_open;
+            let focus_album_palette = if classic.appearance.m3e.focus_bg_mode
+                == bong::config::PlayerSurfaceBgMode::AlbumArtTonal
+            {
+                self.resolve_track_album_seed(display_track, cover_url, input.artwork)
+                    .map(|art_seed| {
+                        let art_key = PaletteCacheKey {
+                            seed: art_seed,
+                            preset: None,
+                            scheme: M3eColorScheme::Expressive,
+                            contrast: classic.appearance.m3e.contrast,
+                            is_dark,
+                        };
+                        *self.focus_album_palette_cache.get_or_update(art_key)
+                    })
+            } else {
+                None
+            };
             let focus_out = render_focus_sheet_overlay(
                 ctx,
                 &palette,
+                focus_album_palette.as_ref(),
                 lang,
                 is_dark,
                 classic,
@@ -1115,8 +1163,16 @@ impl M3eShellState {
                 &mut out,
             );
             focus_sheet_repaint = focus_out.needs_repaint;
+            if let Some(updated_cfg) = focus_out.updated_m3e_config {
+                classic.appearance.m3e = updated_cfg;
+                config_changed = true;
+            }
             if in_focus && self.focus_state.up_next_open != prev_focus_up_next {
-                self.queue_drawer_open = self.focus_state.up_next_open;
+                if show_bento_post_nav {
+                    self.queue_drawer_open = false;
+                } else {
+                    self.queue_drawer_open = self.focus_state.up_next_open;
+                }
                 if self.queue_drawer_open {
                     self.settings_open = false;
                 }
@@ -1227,6 +1283,7 @@ impl M3eShellState {
 
         let q_toggle = std::mem::take(&mut out.player_actions.toggle_queue_drawer);
         let f_toggle = std::mem::take(&mut out.player_actions.toggle_now_playing);
+        out.win_actions.toggle_mini_player |= out.player_actions.toggle_mini_player;
         if f_toggle && input.window_fullscreen {
             out.win_actions.toggle_fullscreen = true;
             self.focus_view_open = false;
@@ -1235,17 +1292,9 @@ impl M3eShellState {
         let f_toggle_windowed = f_toggle && !input.window_fullscreen;
         if !is_vibe_discard_rerun && (q_toggle || f_toggle_windowed) {
             if q_toggle {
-                let up_next_visible = show_bento_now
-                    && !in_focus
-                    && !input.window_fullscreen
-                    && classic
-                        .appearance
-                        .m3e
-                        .bento_widgets
-                        .iter()
-                        .any(|w| w.id == WIDGET_UP_NEXT && w.visible);
-                if up_next_visible {
-                    self.bento_state.focus_up_next_card();
+                if show_bento_now && !in_focus && !input.window_fullscreen {
+                    // Side Queue Drawer is blocked on Vibe; keep toggle cleanly inactive/no-op.
+                    self.queue_drawer_open = false;
                 } else {
                     self.toggle_queue_in_context(input.window_fullscreen);
                 }
@@ -1260,13 +1309,9 @@ impl M3eShellState {
         }
 
         // 7) Right Slide-In `M3E Studio` Inspector & SoundCloud Account Popover.
-        let drawer_bottom_inset = if show_persistent_dock {
-            bar_panel_h
-        } else if vibe_attached_bar {
-            (bar_panel_h - vibe_y_offset).max(0.0)
-        } else {
-            0.0
-        };
+        let drawer_bottom_inset = self
+            .last_mini_dock_rect
+            .map_or(0.0, |bar_rect| (screen_rect.bottom() - bar_rect.top()).max(0.0));
         let wp_err_str = self.wallpaper_error.map(|k| i18n::m3e_text(lang, k));
         let settings_out = render_m3e_settings_drawer(
             ctx,
@@ -1382,6 +1427,24 @@ impl M3eShellState {
         out
     }
 
+    fn resolve_track_album_seed(
+        &mut self,
+        display_track: Option<&Track>,
+        cover_url: Option<&str>,
+        artwork: &ArtworkCache,
+    ) -> Option<[u8; 3]> {
+        let track = display_track?;
+        let url = cover_url?;
+        if let Some((cached_id, ref cached_url, cached_seed)) = self.album_seed_cache {
+            if cached_id == track.id && cached_url == url {
+                return Some(cached_seed);
+            }
+        }
+        let seed = super::decor_system::extract_cover_seed_from_artwork(artwork, url)?;
+        self.album_seed_cache = Some((track.id, url.to_string(), seed));
+        Some(seed)
+    }
+
     fn resolve_seed_and_preset(
         &mut self,
         classic: &ClassicShell,
@@ -1391,34 +1454,9 @@ impl M3eShellState {
     ) -> ([u8; 3], Option<M3eColorPreset>) {
         match classic.appearance.m3e.seed_source {
             M3eSeedSource::AlbumArt => {
-                let Some(track) = display_track else {
-                    let p = classic.appearance.m3e.color_preset;
-                    return (p.seed_rgb(), Some(p));
-                };
-                let Some(url) = cover_url else {
-                    let p = classic.appearance.m3e.color_preset;
-                    return (p.seed_rgb(), Some(p));
-                };
-                if let Some((cached_id, ref cached_url, cached_seed)) = self.album_seed_cache {
-                    if cached_id == track.id && cached_url == url {
-                        return (cached_seed, None);
-                    }
-                }
-                if let Some(small) = artwork.small_image(url) {
-                    let w = small.size[0] as u32;
-                    let h = small.size[1] as u32;
-                    if w > 0 && h > 0 && !small.pixels.is_empty() {
-                        let mut rgba = Vec::with_capacity(small.pixels.len() * 4);
-                        for px in &small.pixels {
-                            rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
-                        }
-                        let seed = color::extract_dominant_seed(&rgba, w, h);
-                        self.album_seed_cache = Some((track.id, url.to_string(), seed));
-                        return (seed, None);
-                    }
-                }
-                if let Some(col) = artwork.accent_color(url) {
-                    return ([col.r(), col.g(), col.b()], None);
+                if let Some(seed) = self.resolve_track_album_seed(display_track, cover_url, artwork)
+                {
+                    return (seed, None);
                 }
                 let p = classic.appearance.m3e.color_preset;
                 (p.seed_rgb(), Some(p))
@@ -1510,6 +1548,15 @@ impl M3eShellState {
         actions: &mut ViewsActions,
         open_external_url: &mut Option<String>,
     ) -> (bool, bool) {
+        if self.destination == M3eDestination::Bento
+            && input.playlist_page.is_none()
+            && input.artist_page.is_none()
+        {
+            self.queue_drawer_open = false;
+            self.queue_drawer_spring.snap(0.0);
+            self.last_queue_drawer_rect = None;
+            return (false, false);
+        }
         self.queue_drawer_spring.set_spec(PANEL_SLIDE);
         self.queue_drawer_spring
             .set_target(if self.queue_drawer_open { 1.0 } else { 0.0 });
@@ -2513,6 +2560,8 @@ impl M3eShellState {
         let is_liked = track.as_ref().is_some_and(|t| input.liked_ids.contains(&t.id));
         let queue_selected = if in_focus {
             self.focus_state.up_next_open
+        } else if self.destination == M3eDestination::Bento {
+            false
         } else {
             self.queue_drawer_open
         };
@@ -2532,6 +2581,10 @@ impl M3eShellState {
                 .repeat_btn
                 .morph_spring
                 .snap(if input.state.repeat_mode != RepeatMode::Off { 1.0 } else { 0.0 });
+            self.shared_player_bar
+                .mini_player_btn
+                .morph_spring
+                .snap(0.0);
             self.shared_player_bar
                 .queue_btn
                 .morph_spring
@@ -2631,56 +2684,15 @@ impl M3eShellState {
         if classic.appearance.m3e.playbar_decor_shapes
             && bar_style != M3ePlayerBarStyle::SculptedWave
         {
-            const PLAYBAR_DECOR_POOL: [M3eShapeKind; 10] = [
-                M3eShapeKind::SoftBurst,
-                M3eShapeKind::Cookie9,
-                M3eShapeKind::Clover4,
-                M3eShapeKind::Flower,
-                M3eShapeKind::Cookie12,
-                M3eShapeKind::PuffyDiamond,
-                M3eShapeKind::Cookie6Sided,
-                M3eShapeKind::Clover8,
-                M3eShapeKind::Sunny,
-                M3eShapeKind::Cookie7,
-            ];
-            let seed = classic.appearance.m3e.backdrop_seed;
-            let k0 = PLAYBAR_DECOR_POOL[(seed as usize) % PLAYBAR_DECOR_POOL.len()];
-            let k1 = PLAYBAR_DECOR_POOL[(seed.wrapping_add(3) as usize) % PLAYBAR_DECOR_POOL.len()];
-            let k2 = PLAYBAR_DECOR_POOL[(seed.wrapping_add(7) as usize) % PLAYBAR_DECOR_POOL.len()];
             let right_host = transport_island_opt.unwrap_or(bar_rect);
             let left_host = track_island_opt.unwrap_or(bar_rect);
-            let decor_specs = [
-                (
-                    k0,
-                    Rect::from_center_size(
-                        pos2(left_host.left() + 68.0, left_host.bottom() - 8.0),
-                        Vec2::splat(92.0),
-                    ),
-                    0.22_f32,
-                    unorm_tint(palette.primary, 0.065),
-                    left_host,
-                ),
-                (
-                    k1,
-                    Rect::from_center_size(
-                        pos2(right_host.right() - 62.0, right_host.top() + 10.0),
-                        Vec2::splat(88.0),
-                    ),
-                    -0.31_f32,
-                    unorm_tint(palette.tertiary, 0.055),
-                    right_host,
-                ),
-                (
-                    k2,
-                    Rect::from_center_size(
-                        pos2(right_host.left() + 92.0, right_host.bottom() - 6.0),
-                        Vec2::splat(70.0),
-                    ),
-                    0.44_f32,
-                    unorm_tint(palette.secondary, 0.05),
-                    right_host,
-                ),
-            ];
+            let decor_specs = super::decor_system::resolve_playbar_decor_specs(
+                left_host,
+                right_host,
+                classic.appearance.m3e.block_decor_mode,
+                classic.appearance.m3e.block_decor_seed,
+                palette,
+            );
             for (kind, s_rect, rot, col, host_rect) in decor_specs {
                 shapes::paint_rounded_clipped_shape_rotated(
                     ui.painter(),
@@ -2692,6 +2704,7 @@ impl M3eShellState {
                     col,
                 );
             }
+            let seed = classic.appearance.m3e.block_decor_seed;
             let wave_host = transport_island_opt.unwrap_or(bar_rect);
             let wave_x0 = wave_host.left() + 28.0;
             let wave_x1 = (wave_host.left() + 220.0).min(wave_host.right() - 28.0);
@@ -3359,9 +3372,39 @@ impl M3eShellState {
                                 player_actions.toggle_queue_drawer = true;
                             }
 
+                            let (mini_r, mini_rep) = m3e_squircle_icon_button(
+                                ui,
+                                false,
+                                vec2(40.0, 40.0),
+                                palette,
+                                motion,
+                                &mut self.shared_player_bar.mini_player_btn,
+                                |painter, r, fg| {
+                                    vector::paint_icon(
+                                        painter,
+                                        IconKey::MiniPlayer,
+                                        r.center(),
+                                        18.0,
+                                        fg,
+                                    );
+                                },
+                            );
+                            needs_repaint |= mini_rep;
+                            if mini_r
+                                .on_hover_text(i18n::tr(
+                                    lang,
+                                    "Trình phát thu nhỏ",
+                                    "Mini Player",
+                                ))
+                                .clicked()
+                            {
+                                child_clicked = true;
+                                player_actions.toggle_mini_player = true;
+                            }
+
                             if show_vol {
                                 ui.add_space(4.0);
-                                let btns_w = if show_back_to_vibe { 88.0 } else { 40.0 };
+                                let btns_w = if show_back_to_vibe { 136.0 } else { 88.0 };
                                 let vol_bar_w =
                                     (right_inner.width() - btns_w - 12.0 - 84.0).clamp(64.0, 126.0);
                                 if let Some(next_vol) = m3e_pill_volume_slider(
@@ -3382,6 +3425,7 @@ impl M3eShellState {
                 let interactive_taken = child_clicked
                     || player_actions.toggle_now_playing
                     || player_actions.toggle_queue_drawer
+                    || player_actions.toggle_mini_player
                     || player_actions.toggle_pause
                     || player_actions.prev
                     || player_actions.next
@@ -4204,6 +4248,30 @@ pub(super) fn render_m3e_track_context_menu(
     true
 }
 
+fn paint_page_scroll_edge_fades(
+    ui: &egui::Ui,
+    scroll: &egui::scroll_area::ScrollAreaOutput<()>,
+    bg: Color32,
+) {
+    let mut bounds = scroll.inner_rect;
+    bounds.max.x -= 12.0;
+    bounds = bounds.intersect(ui.clip_rect());
+    if !bounds.is_positive() {
+        return;
+    }
+    let offset = scroll.state.offset.y;
+    let show_top = offset > 1.0;
+    let show_bottom = scroll.content_size.y > offset + bounds.height() + 1.0;
+    paint_scroll_edge_fades_for_state(
+        &ui.painter().with_clip_rect(bounds),
+        bounds,
+        bg,
+        22.0,
+        show_top,
+        show_bottom,
+    );
+}
+
 fn m3e_page_content_margin(
     ui: &mut egui::Ui,
     bottom_clearance: f32,
@@ -4436,7 +4504,7 @@ fn render_home_tab(
     }
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
-    m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 16.0;
 
@@ -4944,6 +5012,7 @@ fn render_home_tab(
             }
         });
     });
+    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
     (hover_repaint, coarse_clock)
 }
 
@@ -5503,7 +5572,7 @@ fn render_explore_tab(
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
-    m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -5856,6 +5925,7 @@ fn render_explore_tab(
             });
         });
     });
+    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
     needs_repaint
 }
 
@@ -6094,7 +6164,7 @@ fn render_search_tab(
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
-    m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6326,6 +6396,7 @@ fn render_search_tab(
             });
         });
     });
+    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6343,7 +6414,7 @@ fn render_library_tab(
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
-    m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6554,6 +6625,7 @@ fn render_library_tab(
                     });
         });
     });
+    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6573,7 +6645,7 @@ fn render_playlist_detail_view(
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
-    m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6687,6 +6759,7 @@ fn render_playlist_detail_view(
             });
         });
     });
+    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6706,7 +6779,7 @@ fn render_artist_detail_view(
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
-    m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
+    let scroll = m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6834,6 +6907,7 @@ fn render_artist_detail_view(
                 });
         });
     });
+    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7922,6 +7996,7 @@ mod tests {
     use crate::ui::artwork::ArtworkCache;
     use crate::ui::classic::theme::ThemePreset;
     use crate::ui::seek_wheel::SeekWheel;
+    use crate::ui::m3e::bento::WIDGET_UP_NEXT;
     use crate::ui::state::{
         AccountUiState, DownloadsUiState, ExploreState, FeedState, HomeFeedState, PlaylistPageState,
         SearchState,
@@ -8787,6 +8862,7 @@ mod tests {
                 acc.minimize |= fout.win_actions.minimize;
                 acc.toggle_maximize |= fout.win_actions.toggle_maximize;
                 acc.toggle_fullscreen |= fout.win_actions.toggle_fullscreen;
+                acc.toggle_mini_player |= fout.win_actions.toggle_mini_player;
             }
             acc
         }
@@ -11035,7 +11111,7 @@ mod tests {
         assert!(!h.shell.is_queue_open());
         assert!(h.shell.last_queue_drawer_rect().is_none());
 
-        // 2) When WIDGET_UP_NEXT is hidden/removed, toggle_queue_in_context opens Global Queue Drawer.
+        // 2) R4: Side Queue Drawer stays blocked on Vibe even when WIDGET_UP_NEXT is hidden/removed.
         h.classic
             .appearance
             .m3e
@@ -11044,8 +11120,8 @@ mod tests {
         h.classic.appearance.m3e.show_queue_widget = false;
         h.shell.toggle_queue_in_context(false);
         let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
-        assert!(h.shell.is_queue_open());
-        assert!(h.shell.last_queue_drawer_rect().is_some());
+        assert!(!h.shell.is_queue_open());
+        assert!(h.shell.last_queue_drawer_rect().is_none());
     }
 
     #[test]
@@ -11338,15 +11414,15 @@ mod tests {
             rects
         };
 
-        // On Explore (non-Vibe, not in Focus): Queue + Back-to-Vibe (2 right-side 40x40 buttons).
+        // On Explore (non-Vibe, not in Focus): Mini Player + Queue + Back-to-Vibe (3 right-side 40x40 buttons).
         let right_btns = collect_right_40s(&out.shapes);
         assert_eq!(
             right_btns.len(),
-            2,
-            "expected Queue + Back to Vibe on non-Vibe tab, got {right_btns:?}"
+            3,
+            "expected Mini + Queue + Back to Vibe on non-Vibe tab, got {right_btns:?}"
         );
-        let queue_x_before = right_btns[0].center().x;
-        let back_to_vibe_pt = right_btns[1].center();
+        let queue_x_before = right_btns[1].center().x;
+        let back_to_vibe_pt = right_btns[2].center();
 
         // R2: Opening Focus keeps Back-to-Vibe visible so Queue button has 0px horizontal jump.
         h.shell.toggle_focus();
@@ -11355,13 +11431,13 @@ mod tests {
         let focus_right_btns = collect_right_40s(&focus_out.shapes);
         assert_eq!(
             focus_right_btns.len(),
-            2,
-            "R2: Focus View bottom bar must keep Back-to-Vibe visible to prevent horizontal jump, got {focus_right_btns:?}"
+            3,
+            "R2: Focus View bottom bar must keep Mini + Queue + Back-to-Vibe visible to prevent horizontal jump, got {focus_right_btns:?}"
         );
         assert!(
-            (focus_right_btns[0].center().x - queue_x_before).abs() < 0.5,
+            (focus_right_btns[1].center().x - queue_x_before).abs() < 0.5,
             "R2: Queue button must not shift horizontally when entering Focus ({queue_x_before} vs {})",
-            focus_right_btns[0].center().x
+            focus_right_btns[1].center().x
         );
 
         // Clicking Back to Vibe while in Focus closes Focus AND navigates straight to Bento.
@@ -11440,8 +11516,8 @@ mod tests {
             collect_40s(&cs.shape, dock_rect, &mut right_40s);
         }
         right_40s.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
-        assert_eq!(right_40s.len(), 2);
-        let queue_btn_pt = right_40s[0].center();
+        assert_eq!(right_40s.len(), 3);
+        let queue_btn_pt = right_40s[1].center();
 
         // R5b: Clicking Queue in Fullscreen toggles BOTH `focus_state.up_next_open` AND
         // `queue_drawer_open` in 1:1 lockstep (snapping hidden `queue_drawer_spring` while opaque).
@@ -12633,6 +12709,101 @@ mod tests {
         assert!(
             title_r.right() < play_all_r.left() - 4.0,
             "Long playlist title {title_r:?} overlapped Play All {play_all_r:?}"
+        );
+    }
+
+    #[test]
+    fn vibe_blocks_side_queue_drawer_and_auto_closes_when_navigating_back() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        h.shell.toggle_queue_drawer();
+        assert!(h.shell.is_queue_open());
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        assert!(h.shell.last_queue_drawer_rect().is_some());
+
+        // Switching to Vibe must auto-close and suppress Side Queue Drawer.
+        h.shell.destination = M3eDestination::Bento;
+        let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
+        assert!(!h.shell.is_queue_open());
+        assert!(h.shell.last_queue_drawer_rect().is_none());
+
+        // Calling toggle_queue_drawer on Vibe must remain a clean no-op.
+        h.shell.toggle_queue_drawer();
+        let _ = h.step(&ctx, screen, 0.048, Vec::new(), false);
+        assert!(!h.shell.is_queue_open());
+        assert!(h.shell.last_queue_drawer_rect().is_none());
+    }
+
+    #[test]
+    fn m3e_studio_drawer_bottom_is_flush_with_playbar_across_all_styles() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        h.shell.toggle_settings();
+        let mut t = 0.0;
+        for style in M3ePlayerBarStyle::ALL {
+            h.classic.appearance.m3e.player_bar_style = style;
+            for _ in 0..80 {
+                t += 0.016;
+                let _ = h.step(&ctx, screen, t, Vec::new(), false);
+                if !h.shell.needs_repaint() {
+                    break;
+                }
+            }
+            let drawer = h
+                .shell
+                .last_settings_drawer_rect()
+                .expect("M3E Studio drawer rect");
+            let bar = h.shell.last_mini_dock_rect().expect("Playbar rect");
+            assert!(
+                (drawer.bottom() - bar.top()).abs() <= 0.5,
+                "{style:?}: drawer bottom ({}) must align flush with playbar top ({})",
+                drawer.bottom(),
+                bar.top()
+            );
+            assert!(drawer.top() >= TOP_BAR_H - 0.5);
+        }
+    }
+
+    #[test]
+    fn playbar_mini_player_button_emits_toggle_mini_player() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.state.active_track = Some(sample_track(55, "Mini Entry Track"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let (frame, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let dock_rect = h.shell.last_mini_dock_rect().expect("dock rect");
+        let mut right_40s = Vec::new();
+        fn collect_40s(shape: &Shape, dock: Rect, out: &mut Vec<Rect>) {
+            match shape {
+                Shape::Rect(rs)
+                    if dock.contains(rs.rect.center())
+                        && rs.rect.center().x > dock.right() - 340.0
+                        && (rs.rect.width() - 40.0).abs() < 0.5
+                        && (rs.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    out.push(rs.rect);
+                }
+                Shape::Vec(v) => v.iter().for_each(|s| collect_40s(s, dock, out)),
+                _ => {}
+            }
+        }
+        for cs in &frame.shapes {
+            collect_40s(&cs.shape, dock_rect, &mut right_40s);
+        }
+        right_40s.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
+        assert_eq!(right_40s.len(), 3, "expected [Mini, Queue, BackToVibe]");
+        let mini_pt = right_40s[0].center();
+        let win_out = h.click(&ctx, screen, mini_pt, 0.05);
+        assert!(
+            win_out.toggle_mini_player,
+            "clicking Playbar Mini Player button must forward win_actions.toggle_mini_player"
         );
     }
 }
