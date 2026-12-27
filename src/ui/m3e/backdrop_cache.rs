@@ -1,12 +1,13 @@
-//! Offscreen static texture cache for the procedural M3E backdrop.
-//!
-//! Rasterizes the 100%-opaque HCT backdrop once per `(quantized_size, preset, dash_mode, seed,
-//! is_dark, palette_hash)` key into an `egui::TextureHandle`, so normal scroll/hover/queue frames
-//! blit a single textured quad instead of re-tessellating thousands of polygon vertices.
+//! Offscreen static texture cache for the procedural M3E backdrop with GPU crossfade
+//! and scale-dissolve transitions (2 quads during transitions, 1 quad when settled).
 
-use bong::config::{M3eBackdropDashMode, M3eBackdropPreset};
-use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions, Vec2, pos2, vec2};
+use bong::config::{M3eBackdropPreset, PlayerSurfaceBgMode};
+use egui::{
+    Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
+    Vec2, pos2, vec2,
+};
 
+use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::shapes;
 
@@ -14,6 +15,26 @@ const QUANT_STEP_PX: f32 = 32.0;
 const MIN_TEX_DIM: usize = 64;
 const MAX_TEX_DIM: usize = 960;
 const SUB_SCANLINES: usize = 4;
+const CROSSFADE_SECS: f32 = 0.30;
+const SCALE_DISSOLVE_SECS: f32 = 0.34;
+const SCALE_DISSOLVE_DELTA: f32 = 0.025;
+
+/// Logical backdrop surface kind cached inside `M3eBackdropCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackdropSourceMode {
+    #[default]
+    AppBackdrop,
+    AlbumArtTonal,
+    SolidSurface,
+}
+
+/// Transition animation selected when the backdrop cache key changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackdropTransitionKind {
+    #[default]
+    Crossfade,
+    ScaleDissolve,
+}
 
 /// Cache key uniquely identifying the rasterized static M3E backdrop texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,10 +42,11 @@ pub struct BackdropTextureKey {
     pub tex_w: usize,
     pub tex_h: usize,
     pub preset: M3eBackdropPreset,
-    pub dash_mode: M3eBackdropDashMode,
     pub seed: u64,
     pub is_dark: bool,
     pub palette_hash: u64,
+    pub source_mode: BackdropSourceMode,
+    pub overlay_tint_a: u8,
 }
 
 /// Quantizes viewport dimensions to `32 px` buckets and caps the longest side at `960 px`
@@ -40,8 +62,12 @@ pub fn quantize_backdrop_texture_size(viewport: Vec2) -> (usize, usize) {
     } else {
         1.0
     };
-    let tw = (qw * scale).round().clamp(MIN_TEX_DIM as f32, MAX_TEX_DIM as f32) as usize;
-    let th = (qh * scale).round().clamp(MIN_TEX_DIM as f32, MAX_TEX_DIM as f32) as usize;
+    let tw = (qw * scale)
+        .round()
+        .clamp(MIN_TEX_DIM as f32, MAX_TEX_DIM as f32) as usize;
+    let th = (qh * scale)
+        .round()
+        .clamp(MIN_TEX_DIM as f32, MAX_TEX_DIM as f32) as usize;
     (tw, th)
 }
 
@@ -59,7 +85,11 @@ fn blend_over_opaque(dst: Color32, src: Color32, coverage: f32) -> Color32 {
             .round()
             .clamp(0.0, 255.0) as u8
     };
-    Color32::from_rgb(ch(dst.r(), src.r()), ch(dst.g(), src.g()), ch(dst.b(), src.b()))
+    Color32::from_rgb(
+        ch(dst.r(), src.r()),
+        ch(dst.g(), src.g()),
+        ch(dst.b(), src.b()),
+    )
 }
 
 fn fill_polygon_aa(
@@ -148,7 +178,8 @@ fn fill_polygon_aa(
                         pixels[row_base + x] = opaque_src;
                     } else {
                         let dst = pixels[row_base + x];
-                        pixels[row_base + x] = blend_over_opaque(dst, opaque_src, c as f32 * inv_sub);
+                        pixels[row_base + x] =
+                            blend_over_opaque(dst, opaque_src, c as f32 * inv_sub);
                     }
                 }
             }
@@ -165,7 +196,8 @@ pub fn rasterize_opaque_backdrop(
 ) -> ColorImage {
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(tex_w as f32, tex_h as f32));
     let (base_col, layers) = shapes::build_opaque_backdrop_layers(rect, palette, seed);
-    let mut pixels = vec![Color32::from_rgb(base_col.r(), base_col.g(), base_col.b()); tex_w * tex_h];
+    let mut pixels =
+        vec![Color32::from_rgb(base_col.r(), base_col.g(), base_col.b()); tex_w * tex_h];
     for layer in &layers {
         fill_polygon_aa(&mut pixels, tex_w, tex_h, &layer.points, layer.color);
     }
@@ -175,24 +207,96 @@ pub fn rasterize_opaque_backdrop(
     }
 }
 
-/// Single-slot GPU texture cache for the static procedural M3E backdrop.
-#[derive(Default)]
+fn rasterize_backdrop_source(
+    tex_w: usize,
+    tex_h: usize,
+    palette: &M3ePalette,
+    seed: u64,
+    source_mode: BackdropSourceMode,
+    overlay_tint_a: u8,
+) -> ColorImage {
+    match source_mode {
+        BackdropSourceMode::SolidSurface => {
+            let col = Color32::from_rgb(palette.surface.r(), palette.surface.g(), palette.surface.b());
+            ColorImage {
+                size: [tex_w.max(1), tex_h.max(1)],
+                pixels: vec![col; tex_w.max(1) * tex_h.max(1)],
+            }
+        }
+        BackdropSourceMode::AppBackdrop | BackdropSourceMode::AlbumArtTonal => {
+            let mut img = rasterize_opaque_backdrop(tex_w, tex_h, palette, seed);
+            if overlay_tint_a > 0 {
+                let mix_t = f32::from(overlay_tint_a) / 255.0;
+                let tint = palette.surface;
+                for px in &mut img.pixels {
+                    *px = mix_rgb(*px, tint, mix_t);
+                }
+            }
+            img
+        }
+    }
+}
+
+/// GPU texture cache for the static procedural M3E backdrop with smooth `prev -> curr` transitions.
 pub struct M3eBackdropCache {
     key: Option<BackdropTextureKey>,
     texture: Option<TextureHandle>,
+    prev_texture: Option<TextureHandle>,
+    crossfade_t: f32,
+    transition_duration: f32,
+    transition_kind: BackdropTransitionKind,
+    tex_gen: u64,
     hits: u64,
     misses: u64,
 }
 
+impl Default for M3eBackdropCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            texture: None,
+            prev_texture: None,
+            crossfade_t: 1.0,
+            transition_duration: CROSSFADE_SECS,
+            transition_kind: BackdropTransitionKind::Crossfade,
+            tex_gen: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
 impl M3eBackdropCache {
+    #[cfg(test)]
     pub fn ensure_texture(
         &mut self,
         ctx: &Context,
         viewport_size: Vec2,
         palette: &M3ePalette,
         preset: M3eBackdropPreset,
-        dash_mode: M3eBackdropDashMode,
         seed: u64,
+    ) -> Option<TextureId> {
+        self.ensure_texture_ex(
+            ctx,
+            viewport_size,
+            palette,
+            preset,
+            seed,
+            BackdropSourceMode::AppBackdrop,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_texture_ex(
+        &mut self,
+        ctx: &Context,
+        viewport_size: Vec2,
+        palette: &M3ePalette,
+        preset: M3eBackdropPreset,
+        seed: u64,
+        source_mode: BackdropSourceMode,
+        overlay_tint_a: u8,
     ) -> Option<TextureId> {
         if viewport_size.x <= 1.0 || viewport_size.y <= 1.0 {
             return None;
@@ -203,10 +307,11 @@ impl M3eBackdropCache {
             tex_w,
             tex_h,
             preset,
-            dash_mode,
             seed,
             is_dark,
             palette_hash,
+            source_mode,
+            overlay_tint_a,
         };
         if self.key == Some(next_key) {
             if let Some(ref tex) = self.texture {
@@ -214,15 +319,108 @@ impl M3eBackdropCache {
                 return Some(tex.id());
             }
         }
-        let image = rasterize_opaque_backdrop(tex_w, tex_h, palette, seed);
-        let handle = ctx.load_texture("m3e_static_backdrop", image, TextureOptions::LINEAR);
+
+        let prev_key = self.key;
+        let size_only_change = prev_key.is_some_and(|pk| {
+            pk.preset == next_key.preset
+                && pk.seed == next_key.seed
+                && pk.is_dark == next_key.is_dark
+                && pk.palette_hash == next_key.palette_hash
+                && pk.source_mode == next_key.source_mode
+                && pk.overlay_tint_a == next_key.overlay_tint_a
+                && (pk.tex_w != next_key.tex_w || pk.tex_h != next_key.tex_h)
+        });
+        let (tex_w_r, tex_h_r) = if source_mode == BackdropSourceMode::SolidSurface {
+            (8, 8)
+        } else {
+            (tex_w, tex_h)
+        };
+        let image = rasterize_backdrop_source(
+            tex_w_r,
+            tex_h_r,
+            palette,
+            seed,
+            source_mode,
+            overlay_tint_a,
+        );
+        self.tex_gen = self.tex_gen.wrapping_add(1);
+        let tex_name = if self.tex_gen & 1 == 0 {
+            "m3e_static_backdrop_a"
+        } else {
+            "m3e_static_backdrop_b"
+        };
+        let handle = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
         let id = handle.id();
+
+        if let Some(pk) = prev_key {
+            if size_only_change {
+                self.prev_texture = None;
+                self.crossfade_t = 1.0;
+            } else {
+                self.prev_texture = self.texture.take();
+                self.crossfade_t = 0.0;
+                if pk.seed != next_key.seed || pk.preset != next_key.preset {
+                    self.transition_kind = BackdropTransitionKind::ScaleDissolve;
+                    self.transition_duration = SCALE_DISSOLVE_SECS;
+                } else {
+                    self.transition_kind = BackdropTransitionKind::Crossfade;
+                    self.transition_duration = CROSSFADE_SECS;
+                }
+            }
+        }
         self.key = Some(next_key);
         self.texture = Some(handle);
         self.misses += 1;
         Some(id)
     }
 
+    fn paint_current_with_transition(
+        &mut self,
+        painter: &Painter,
+        rect: Rect,
+        clip_rect: Rect,
+        dt: f32,
+    ) -> bool {
+        let Some(curr_id) = self.texture.as_ref().map(TextureHandle::id) else {
+            return false;
+        };
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
+
+        if self.crossfade_t < 1.0 {
+            if let Some(prev_id) = self.prev_texture.as_ref().map(TextureHandle::id) {
+                let dur = self.transition_duration.max(0.05);
+                self.crossfade_t = (self.crossfade_t + dt.clamp(0.0, 0.1) / dur).min(1.0);
+                let inv = 1.0 - self.crossfade_t;
+                let e = 1.0 - inv * inv * inv;
+                let (prev_rect, curr_rect) = match self.transition_kind {
+                    BackdropTransitionKind::Crossfade => (rect, rect),
+                    BackdropTransitionKind::ScaleDissolve => (
+                        Rect::from_center_size(
+                            rect.center(),
+                            rect.size() * (1.0 + SCALE_DISSOLVE_DELTA * e),
+                        ),
+                        Rect::from_center_size(
+                            rect.center(),
+                            rect.size() * ((1.0 - SCALE_DISSOLVE_DELTA) + SCALE_DISSOLVE_DELTA * e),
+                        ),
+                    ),
+                };
+                clipped.image(prev_id, prev_rect, uv, Color32::WHITE);
+                clipped.image(curr_id, curr_rect, uv, unorm_tint(Color32::WHITE, e));
+                if self.crossfade_t >= 1.0 {
+                    self.prev_texture = None;
+                    return false;
+                }
+                return true;
+            }
+            self.crossfade_t = 1.0;
+        }
+        clipped.image(curr_id, rect, uv, Color32::WHITE);
+        false
+    }
+
+    /// Paints the main procedural backdrop, returning `true` while a transition is animating.
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -231,24 +429,81 @@ impl M3eBackdropCache {
         rect: Rect,
         palette: &M3ePalette,
         preset: M3eBackdropPreset,
-        dash_mode: M3eBackdropDashMode,
         seed: u64,
-    ) {
-        if let Some(tex_id) =
-            self.ensure_texture(ctx, rect.size(), palette, preset, dash_mode, seed)
+        dt: f32,
+    ) -> bool {
+        if self
+            .ensure_texture_ex(
+                ctx,
+                rect.size(),
+                palette,
+                preset,
+                seed,
+                BackdropSourceMode::AppBackdrop,
+                0,
+            )
+            .is_some()
         {
-            painter.image(
-                tex_id,
-                rect,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            self.paint_current_with_transition(painter, rect, rect, dt)
+        } else {
+            false
+        }
+    }
+
+    /// Paints the Focus View background surface with smooth crossfade across modes/palettes/seeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_focus_surface(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        full_rect: Rect,
+        clip_rect: Rect,
+        palette: &M3ePalette,
+        bg_mode: PlayerSurfaceBgMode,
+        preset: M3eBackdropPreset,
+        seed: u64,
+        is_dark: bool,
+        dt: f32,
+    ) -> bool {
+        let (source_mode, effective_seed, overlay_tint_a) = match bg_mode {
+            PlayerSurfaceBgMode::Theme => (BackdropSourceMode::SolidSurface, 0, 0),
+            PlayerSurfaceBgMode::AppBackdrop => (
+                BackdropSourceMode::AppBackdrop,
+                seed,
+                ((if is_dark { 0.30_f32 } else { 0.24_f32 }) * 255.0).round() as u8,
+            ),
+            PlayerSurfaceBgMode::AlbumArtTonal => (
+                BackdropSourceMode::AlbumArtTonal,
+                super::decor_system::album_art_backdrop_seed(palette, false),
+                0,
+            ),
+        };
+        if self
+            .ensure_texture_ex(
+                ctx,
+                full_rect.size(),
+                palette,
+                preset,
+                effective_seed,
+                source_mode,
+                overlay_tint_a,
+            )
+            .is_some()
+        {
+            self.paint_current_with_transition(painter, full_rect, clip_rect, dt)
+        } else {
+            false
         }
     }
 
     #[cfg(test)]
     pub fn cache_stats(&self) -> (u64, u64) {
         (self.hits, self.misses)
+    }
+
+    #[cfg(test)]
+    pub fn transition_state(&self) -> (f32, BackdropTransitionKind, bool) {
+        (self.crossfade_t, self.transition_kind, self.prev_texture.is_some())
     }
 }
 
@@ -274,26 +529,95 @@ mod tests {
             true,
         );
         let preset = M3eBackdropPreset::default();
-        let dash = M3eBackdropDashMode::default();
 
-        let id1 = cache.ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_a, preset, dash, 0).unwrap();
+        let id1 = cache
+            .ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_a, preset, 0)
+            .unwrap();
         assert_eq!(cache.cache_stats(), (0, 1));
+        assert_eq!(cache.transition_state().0, 1.0);
 
         // Repeated frame with same logical key hits cache.
-        let id2 = cache.ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_a, preset, dash, 0).unwrap();
+        let id2 = cache
+            .ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_a, preset, 0)
+            .unwrap();
         assert_eq!(id1, id2);
         assert_eq!(cache.cache_stats(), (1, 1));
 
-        // Palette change invalidates cache.
-        let _ = cache.ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_b, preset, dash, 0).unwrap();
+        // Palette change invalidates cache and starts Crossfade.
+        let _ = cache
+            .ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_b, preset, 0)
+            .unwrap();
         assert_eq!(cache.cache_stats(), (1, 2));
+        let (t, kind, has_prev) = cache.transition_state();
+        assert_eq!(t, 0.0);
+        assert_eq!(kind, BackdropTransitionKind::Crossfade);
+        assert!(has_prev);
 
-        // Seed change invalidates cache.
-        let _ = cache.ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_b, preset, dash, 42).unwrap();
+        // Seed change invalidates cache and starts ScaleDissolve.
+        let _ = cache
+            .ensure_texture(&ctx, vec2(1280.0, 720.0), &pal_b, preset, 42)
+            .unwrap();
         assert_eq!(cache.cache_stats(), (1, 3));
+        let (t, kind, has_prev) = cache.transition_state();
+        assert_eq!(t, 0.0);
+        assert_eq!(kind, BackdropTransitionKind::ScaleDissolve);
+        assert!(has_prev);
 
-        // Quantized viewport size change invalidates cache.
-        let _ = cache.ensure_texture(&ctx, vec2(1024.0, 640.0), &pal_b, preset, dash, 42).unwrap();
+        // Quantized viewport size-only change regenerates crisply with zero crossfade.
+        let _ = cache
+            .ensure_texture(&ctx, vec2(1024.0, 640.0), &pal_b, preset, 42)
+            .unwrap();
         assert_eq!(cache.cache_stats(), (1, 4));
+        let (t, _, has_prev) = cache.transition_state();
+        assert_eq!(t, 1.0);
+        assert!(!has_prev);
+    }
+
+    #[test]
+    fn backdrop_crossfade_and_scale_dissolve_settle_to_zero_repaint() {
+        let ctx = Context::default();
+        let mut cache = M3eBackdropCache::default();
+        let pal_a = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let pal_b = generate_palette(
+            [120, 180, 230],
+            M3eColorScheme::TonalSpot,
+            M3eContrast::Standard,
+            true,
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let preset = M3eBackdropPreset::Editorial;
+
+        let step = |cache: &mut M3eBackdropCache, pal: &M3ePalette, seed: u64, dt: f32| {
+            let mut needs_repaint = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                needs_repaint = cache.paint(ctx, &painter, rect, pal, preset, seed, dt);
+            });
+            needs_repaint
+        };
+
+        assert!(!step(&mut cache, &pal_a, 1, 0.016));
+        assert!(step(&mut cache, &pal_b, 1, 0.05));
+        assert_eq!(cache.transition_state().1, BackdropTransitionKind::Crossfade);
+        for _ in 0..8 {
+            let _ = step(&mut cache, &pal_b, 1, 0.05);
+        }
+        assert!(!step(&mut cache, &pal_b, 1, 0.05));
+        assert_eq!(cache.transition_state().0, 1.0);
+        assert!(!cache.transition_state().2);
+
+        assert!(step(&mut cache, &pal_b, 2, 0.05));
+        assert_eq!(cache.transition_state().1, BackdropTransitionKind::ScaleDissolve);
+        for _ in 0..10 {
+            let _ = step(&mut cache, &pal_b, 2, 0.05);
+        }
+        assert!(!step(&mut cache, &pal_b, 2, 0.05));
+        assert_eq!(cache.transition_state().0, 1.0);
+        assert!(!cache.transition_state().2);
     }
 }

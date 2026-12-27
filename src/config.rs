@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -176,7 +177,6 @@ pub const M3E_SCRIM_DEFAULT: f32 = 0.55;
 pub const M3E_GRID_COLS: u8 = 12;
 pub const M3E_GRID_ROWS: u8 = 8;
 pub const M3E_GRID_MAX_H: u8 = 12;
-pub const DEFAULT_M3E_ALBUM_SHAPE: &str = "cookie_9";
 pub const DEFAULT_M3E_BENTO_PRESET: &str = "center_stage";
 pub const M3E_CARD_RADIUS_DEFAULT: f32 = 28.0;
 pub const M3E_CARD_RADIUS_MIN: f32 = 20.0;
@@ -346,19 +346,6 @@ impl M3eBackdropPreset {
     ];
 }
 
-/// Dashed contour scaling mode for backdrop silhouettes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum M3eBackdropDashMode {
-    #[default]
-    OuterHalo,
-    ExactContour,
-}
-
-impl M3eBackdropDashMode {
-    pub const ALL: [Self; 2] = [Self::OuterHalo, Self::ExactContour];
-}
-
 /// Curated Vietnamese-safe M3E font pairing presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -525,6 +512,146 @@ pub enum ClockStyle {
     DualChamber,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyAction {
+    JumpToVibe,
+    FocusSearch,
+    ToggleFocusView,
+    ToggleFullscreen,
+    ToggleMiniPlayer,
+    TogglePause,
+    SeekBackward,
+    SeekForward,
+    PreviousTrack,
+    NextTrack,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
+    ToggleM3eStudio,
+    OpenFullSettings,
+    ToggleQueue,
+}
+
+impl HotkeyAction {
+    pub const ALL: [Self; 16] = [
+        Self::JumpToVibe,
+        Self::FocusSearch,
+        Self::ToggleFocusView,
+        Self::ToggleFullscreen,
+        Self::ToggleMiniPlayer,
+        Self::TogglePause,
+        Self::SeekBackward,
+        Self::SeekForward,
+        Self::PreviousTrack,
+        Self::NextTrack,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::ToggleMute,
+        Self::ToggleM3eStudio,
+        Self::OpenFullSettings,
+        Self::ToggleQueue,
+    ];
+
+    pub fn default_binding(self) -> HotkeyBinding {
+        match self {
+            Self::JumpToVibe => HotkeyBinding::plain("V"),
+            Self::FocusSearch => HotkeyBinding::ctrl("K"),
+            Self::ToggleFocusView => HotkeyBinding::plain("F"),
+            Self::ToggleFullscreen => HotkeyBinding::plain("F11"),
+            Self::ToggleMiniPlayer => HotkeyBinding::ctrl("M"),
+            Self::TogglePause => HotkeyBinding::plain("Space"),
+            Self::SeekBackward => HotkeyBinding::plain("ArrowLeft"),
+            Self::SeekForward => HotkeyBinding::plain("ArrowRight"),
+            Self::PreviousTrack => HotkeyBinding::ctrl("ArrowLeft"),
+            Self::NextTrack => HotkeyBinding::ctrl("ArrowRight"),
+            Self::VolumeUp => HotkeyBinding::plain("ArrowUp"),
+            Self::VolumeDown => HotkeyBinding::plain("ArrowDown"),
+            Self::ToggleMute => HotkeyBinding::plain("M"),
+            Self::ToggleM3eStudio => HotkeyBinding::plain("E"),
+            Self::OpenFullSettings => HotkeyBinding::ctrl("Backtick"),
+            Self::ToggleQueue => HotkeyBinding::plain("Q"),
+        }
+    }
+}
+
+/// Customizable keyboard shortcut binding persisted in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub alt: bool,
+    pub key: String,
+}
+
+impl HotkeyBinding {
+    pub fn plain(key: impl Into<String>) -> Self {
+        Self {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key: key.into(),
+        }
+    }
+
+    pub fn ctrl(key: impl Into<String>) -> Self {
+        Self {
+            ctrl: true,
+            shift: false,
+            alt: false,
+            key: key.into(),
+        }
+    }
+
+    pub fn normalized_key(&self) -> String {
+        self.key.trim().to_string()
+    }
+}
+
+/// Persisted hotkey map with left-hand ergonomic defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub bindings: BTreeMap<HotkeyAction, HotkeyBinding>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        let mut bindings = BTreeMap::new();
+        for action in HotkeyAction::ALL {
+            bindings.insert(action, action.default_binding());
+        }
+        Self { bindings }
+    }
+}
+
+impl HotkeyConfig {
+    pub fn binding_for(&self, action: HotkeyAction) -> HotkeyBinding {
+        self.bindings
+            .get(&action)
+            .cloned()
+            .filter(|b| !b.key.trim().is_empty())
+            .unwrap_or_else(|| action.default_binding())
+    }
+
+    pub fn sanitize(&mut self) {
+        for action in HotkeyAction::ALL {
+            let valid = self
+                .bindings
+                .get(&action)
+                .is_some_and(|b| !b.key.trim().is_empty());
+            if !valid {
+                self.bindings.insert(action, action.default_binding());
+            } else if let Some(b) = self.bindings.get_mut(&action) {
+                b.key = b.normalized_key();
+            }
+        }
+    }
+}
+
 /// Persisted Material 3 Expressive shell preferences stored under `"m3e"` in `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -540,7 +667,6 @@ pub struct M3eConfig {
     pub wallpaper_scrim: f32,
     pub cached_wallpaper_seed: Option<[u8; 3]>,
     pub motion_preset: M3eMotionPreset,
-    pub album_shape: String,
     pub bento_preset: String,
     pub bento_widgets: Vec<M3eWidgetPlacement>,
     #[serde(default = "default_m3e_card_radius")]
@@ -550,13 +676,7 @@ pub struct M3eConfig {
     #[serde(default = "default_true")]
     pub show_queue_widget: bool,
     #[serde(default)]
-    pub swap_columns: bool,
-    #[serde(default)]
-    pub right_column_reversed: bool,
-    #[serde(default)]
     pub backdrop_preset: M3eBackdropPreset,
-    #[serde(default)]
-    pub backdrop_dash_mode: M3eBackdropDashMode,
     #[serde(default)]
     pub backdrop_seed: u64,
     #[serde(default)]
@@ -581,10 +701,6 @@ pub struct M3eConfig {
     pub block_decor_level: M3eBlockDecorLevel,
     #[serde(default)]
     pub player_bar_style: M3ePlayerBarStyle,
-    #[serde(default = "default_true")]
-    pub expressive_decor_type: bool,
-    #[serde(default = "default_true")]
-    pub playbar_decor_shapes: bool,
     #[serde(default)]
     pub focus_bg_mode: PlayerSurfaceBgMode,
     #[serde(default)]
@@ -595,6 +711,8 @@ pub struct M3eConfig {
     pub block_decor_seed: u64,
     #[serde(default)]
     pub clock_font_preference: ClockFontPreference,
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for M3eConfig {
@@ -610,16 +728,12 @@ impl Default for M3eConfig {
             wallpaper_scrim: M3E_SCRIM_DEFAULT,
             cached_wallpaper_seed: None,
             motion_preset: M3eMotionPreset::Expressive,
-            album_shape: DEFAULT_M3E_ALBUM_SHAPE.to_string(),
             bento_preset: DEFAULT_M3E_BENTO_PRESET.to_string(),
             bento_widgets: Vec::new(),
             card_radius_px: M3E_CARD_RADIUS_DEFAULT,
             show_recent_widget: true,
             show_queue_widget: true,
-            swap_columns: false,
-            right_column_reversed: false,
             backdrop_preset: M3eBackdropPreset::Editorial,
-            backdrop_dash_mode: M3eBackdropDashMode::OuterHalo,
             backdrop_seed: 0,
             font_pairing: M3eFontPairing::Rounded,
             guest_display_name: String::new(),
@@ -632,13 +746,12 @@ impl Default for M3eConfig {
             bento_color_strategy: M3eBentoColorStrategy::Balanced,
             block_decor_level: M3eBlockDecorLevel::Expressive,
             player_bar_style: M3ePlayerBarStyle::ExpressiveDock,
-            expressive_decor_type: true,
-            playbar_decor_shapes: true,
             focus_bg_mode: PlayerSurfaceBgMode::Theme,
             mini_player_bg_mode: PlayerSurfaceBgMode::Theme,
             block_decor_mode: BlockDecorMode::Default,
             block_decor_seed: 0,
             clock_font_preference: ClockFontPreference::Rounded,
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
@@ -709,12 +822,10 @@ impl M3eConfig {
             }
         });
 
-        if self.album_shape.trim().is_empty() {
-            self.album_shape = DEFAULT_M3E_ALBUM_SHAPE.to_string();
-        }
         if self.bento_preset.trim().is_empty() {
             self.bento_preset = DEFAULT_M3E_BENTO_PRESET.to_string();
         }
+        self.hotkeys.sanitize();
 
         for widget in &mut self.bento_widgets {
             widget.col = widget.col.min(M3E_GRID_COLS - 1);
@@ -882,16 +993,12 @@ mod tests {
         assert_eq!(cfg.wallpaper_scrim, 0.55);
         assert_eq!(cfg.cached_wallpaper_seed, None);
         assert_eq!(cfg.motion_preset, M3eMotionPreset::Expressive);
-        assert_eq!(cfg.album_shape, "cookie_9");
         assert_eq!(cfg.bento_preset, "center_stage");
         assert!(cfg.bento_widgets.is_empty());
         assert_eq!(cfg.card_radius_px, 28.0);
         assert!(cfg.show_recent_widget);
         assert!(cfg.show_queue_widget);
-        assert!(!cfg.swap_columns);
-        assert!(!cfg.right_column_reversed);
         assert_eq!(cfg.backdrop_preset, M3eBackdropPreset::Editorial);
-        assert_eq!(cfg.backdrop_dash_mode, M3eBackdropDashMode::OuterHalo);
         assert_eq!(cfg.backdrop_seed, 0);
         assert_eq!(cfg.font_pairing, M3eFontPairing::Rounded);
 
@@ -902,10 +1009,45 @@ mod tests {
         let parsed_1e: M3eConfig = serde_json::from_str(wave1e_json).expect("wave1e json");
         assert_eq!(parsed_1e.color_scheme, M3eColorScheme::Vibrant);
         assert_eq!(parsed_1e.backdrop_preset, M3eBackdropPreset::Editorial);
-        assert_eq!(parsed_1e.backdrop_dash_mode, M3eBackdropDashMode::OuterHalo);
         assert_eq!(parsed_1e.backdrop_seed, 0);
         assert_eq!(parsed_1e.font_pairing, M3eFontPairing::Rounded);
         assert!(parsed_1e.bento_widgets[0].visible);
+    }
+
+    #[test]
+    fn m3e_config_legacy_json_with_zombie_fields_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "album_shape": "clover_4",
+            "swap_columns": true,
+            "right_column_reversed": true,
+            "backdrop_dash_mode": "exact-contour",
+            "expressive_decor_type": false,
+            "playbar_decor_shapes": false,
+            "backdrop_preset": "editorial"
+        }"#;
+        let mut parsed: M3eConfig =
+            serde_json::from_str(legacy_json).expect("legacy json with removed fields must load");
+        parsed.sanitize();
+        assert_eq!(parsed.backdrop_preset, M3eBackdropPreset::Editorial);
+        assert_eq!(parsed.hotkeys.binding_for(HotkeyAction::ToggleM3eStudio), HotkeyBinding::plain("E"));
+    }
+
+    #[test]
+    fn hotkey_config_defaults_and_roundtrip_persistence() {
+        let cfg = HotkeyConfig::default();
+        assert_eq!(cfg.bindings.len(), HotkeyAction::ALL.len());
+        assert_eq!(cfg.binding_for(HotkeyAction::ToggleM3eStudio), HotkeyBinding::plain("E"));
+        assert_eq!(cfg.binding_for(HotkeyAction::OpenFullSettings), HotkeyBinding::ctrl("Backtick"));
+        assert_eq!(cfg.binding_for(HotkeyAction::JumpToVibe), HotkeyBinding::plain("V"));
+
+        let mut custom = cfg;
+        custom.bindings.insert(HotkeyAction::ToggleM3eStudio, HotkeyBinding::ctrl("S"));
+        custom.bindings.insert(HotkeyAction::JumpToVibe, HotkeyBinding::plain("   "));
+        let json = serde_json::to_string(&custom).expect("serialize hotkeys");
+        let mut parsed: HotkeyConfig = serde_json::from_str(&json).expect("deserialize hotkeys");
+        parsed.sanitize();
+        assert_eq!(parsed.binding_for(HotkeyAction::ToggleM3eStudio), HotkeyBinding::ctrl("S"));
+        assert_eq!(parsed.binding_for(HotkeyAction::JumpToVibe), HotkeyBinding::plain("V"));
     }
 
     #[test]
@@ -914,7 +1056,6 @@ mod tests {
             wallpaper_scrim: 2.5,
             custom_seed_hex: "not-a-hex".to_string(),
             wallpaper_path: Some(r"\\server\share\wall.png".to_string()),
-            album_shape: "   ".to_string(),
             bento_preset: String::new(),
             bento_widgets: vec![
                 M3eWidgetPlacement {
@@ -941,7 +1082,6 @@ mod tests {
         assert_eq!(cfg.wallpaper_scrim, M3E_SCRIM_MAX);
         assert_eq!(cfg.custom_seed_hex, DEFAULT_M3E_SEED_HEX);
         assert_eq!(cfg.wallpaper_path, None);
-        assert_eq!(cfg.album_shape, DEFAULT_M3E_ALBUM_SHAPE);
         assert_eq!(cfg.bento_preset, DEFAULT_M3E_BENTO_PRESET);
         assert_eq!(cfg.bento_widgets[0].col, 11);
         assert_eq!(cfg.bento_widgets[0].w, 1);
@@ -1013,7 +1153,6 @@ mod tests {
             wallpaper_scrim: 0.68,
             cached_wallpaper_seed: Some([12, 180, 240]),
             motion_preset: M3eMotionPreset::Fluid,
-            album_shape: "clover_4".to_string(),
             bento_preset: "editorial_split".to_string(),
             bento_widgets: vec![M3eWidgetPlacement {
                 id: "now_playing".to_string(),
@@ -1026,10 +1165,7 @@ mod tests {
             card_radius_px: 32.0,
             show_recent_widget: false,
             show_queue_widget: true,
-            swap_columns: true,
-            right_column_reversed: true,
             backdrop_preset: M3eBackdropPreset::Tension,
-            backdrop_dash_mode: M3eBackdropDashMode::ExactContour,
             backdrop_seed: 42,
             font_pairing: M3eFontPairing::Editorial,
             guest_display_name: "Linh".to_string(),
@@ -1042,13 +1178,12 @@ mod tests {
             bento_color_strategy: M3eBentoColorStrategy::Expressive,
             block_decor_level: M3eBlockDecorLevel::Subtle,
             player_bar_style: M3ePlayerBarStyle::FloatingPill,
-            expressive_decor_type: false,
-            playbar_decor_shapes: false,
             focus_bg_mode: PlayerSurfaceBgMode::AlbumArtTonal,
             mini_player_bg_mode: PlayerSurfaceBgMode::AppBackdrop,
             block_decor_mode: BlockDecorMode::Random,
             block_decor_seed: 1337,
             clock_font_preference: ClockFontPreference::Editorial,
+            hotkeys: HotkeyConfig::default(),
         };
         let json = serde_json::to_string(&cfg).expect("serialize m3e");
         assert!(json.contains("\"fruit-salad\""));
@@ -1169,15 +1304,11 @@ mod tests {
         assert_eq!(legacy.bento_color_strategy, M3eBentoColorStrategy::Balanced);
         assert_eq!(legacy.block_decor_level, M3eBlockDecorLevel::Expressive);
         assert_eq!(legacy.player_bar_style, M3ePlayerBarStyle::ExpressiveDock);
-        assert!(legacy.expressive_decor_type);
-        assert!(legacy.playbar_decor_shapes);
 
         let cfg = M3eConfig {
             bento_color_strategy: M3eBentoColorStrategy::CalmTonal,
             block_decor_level: M3eBlockDecorLevel::Subtle,
             player_bar_style: M3ePlayerBarStyle::FloatingPill,
-            expressive_decor_type: false,
-            playbar_decor_shapes: false,
             ..M3eConfig::default()
         };
         let json = serde_json::to_string(&cfg).expect("serialize");
@@ -1185,8 +1316,6 @@ mod tests {
         assert_eq!(parsed.bento_color_strategy, M3eBentoColorStrategy::CalmTonal);
         assert_eq!(parsed.block_decor_level, M3eBlockDecorLevel::Subtle);
         assert_eq!(parsed.player_bar_style, M3ePlayerBarStyle::FloatingPill);
-        assert!(!parsed.expressive_decor_type);
-        assert!(!parsed.playbar_decor_shapes);
 
         // Legacy `"backdrop_preset": "clean"` migrates cleanly to `Minimal`, and
         // `"flow"` + `"sculpted-wave"` round-trip accurately.

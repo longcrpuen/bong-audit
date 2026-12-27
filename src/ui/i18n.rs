@@ -1,7 +1,7 @@
 //! Lightweight app-wide Vietnamese (default) / English localization helpers.
 
 pub use bong::config::{
-    AppLanguage, CloseAction, M3eBackdropDashMode, M3eBackdropPreset, M3eColorPreset,
+    AppLanguage, CloseAction, M3eBackdropPreset, M3eColorPreset,
     M3eColorScheme, M3eContrast, M3eFontPairing, M3eMotionPreset, M3ePlayerBarStyle,
     M3eSeedSource, UiFamily, localize_soundcloud_shelf_title,
 };
@@ -194,14 +194,6 @@ pub fn m3e_player_bar_style_label(lang: AppLanguage, style: M3ePlayerBarStyle) -
         M3ePlayerBarStyle::FloatingPill => tr(lang, "Viên thuốc nổi", "Floating Pill"),
         M3ePlayerBarStyle::CleanDocked => tr(lang, "Phẳng gọn", "Clean Docked"),
         M3ePlayerBarStyle::SculptedWave => tr(lang, "Sóng uốn", "Sculpted Wave"),
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn m3e_backdrop_dash_mode_label(lang: AppLanguage, mode: M3eBackdropDashMode) -> &'static str {
-    match mode {
-        M3eBackdropDashMode::OuterHalo => tr(lang, "Vòng ngoài 1.07×", "Outer Halo 1.07×"),
-        M3eBackdropDashMode::ExactContour => tr(lang, "Viền sát 1.0×", "Exact Contour 1.0×"),
     }
 }
 
@@ -787,11 +779,6 @@ mod tests {
                 let s = m3e_player_bar_style_label(lang, style);
                 assert!(!s.trim().is_empty(), "{lang:?} {style:?} empty");
                 assert!(!contains_emoji(s), "{lang:?} {style:?} contains emoji: {s:?}");
-            }
-            for mode in M3eBackdropDashMode::ALL {
-                let s = m3e_backdrop_dash_mode_label(lang, mode);
-                assert!(!s.trim().is_empty(), "{lang:?} {mode:?} empty");
-                assert!(!contains_emoji(s), "{lang:?} {mode:?} contains emoji: {s:?}");
             }
             for pairing in M3eFontPairing::ALL {
                 let s = m3e_font_pairing_label(lang, pairing);

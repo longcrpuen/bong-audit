@@ -57,6 +57,7 @@ pub struct FocusViewState {
     pub up_next_open: bool,
     pub panel_tab: FocusPanelTab,
     pub bg_popover_open: bool,
+    backdrop_cache: super::backdrop_cache::M3eBackdropCache,
 }
 
 impl Default for FocusViewState {
@@ -69,6 +70,7 @@ impl Default for FocusViewState {
             up_next_open: true,
             panel_tab: FocusPanelTab::UpNext,
             bg_popover_open: false,
+            backdrop_cache: super::backdrop_cache::M3eBackdropCache::default(),
         }
     }
 }
@@ -417,6 +419,7 @@ fn render_m3e_related_panel_body(
     lang: AppLanguage,
     outer_radius: f32,
     outer_pad: f32,
+    bottom_inset: f32,
     panel_alpha: f32,
     active_track: Option<&Track>,
     input: &mut ClassicFrameInput<'_>,
@@ -499,9 +502,10 @@ fn render_m3e_related_panel_body(
     }
 
     let avail_rect = ui.available_rect_before_wrap();
-    let bottom_corner_inset =
-        (outer_radius - outer_pad).max(0.0).min((avail_rect.height() - 40.0).max(0.0));
-    let scroll_h = (avail_rect.height() - bottom_corner_inset).max(40.0);
+    let scroll_h = (avail_rect.height() - bottom_inset).max(0.0);
+    if scroll_h <= 0.0 {
+        return;
+    }
     let scroll_w = avail_rect.width().max(60.0);
     let scroll_bounds = Rect::from_min_size(avail_rect.min, vec2(scroll_w, scroll_h));
 
@@ -686,30 +690,8 @@ fn render_focus_top_bar_strip(
         },
     );
 
-    // Top-right action island: `[Up Next | Related] [Studio] | [Fullscreen] [Min] [Max] [Close]`.
-    let tab_font = font_medium(ui.ctx(), 12.5);
-    let up_label = i18n::tr(lang, "Tiếp theo", "Up Next");
-    let rel_label = i18n::tr(lang, "Liên quan", "Related");
-    let up_galley = ui
-        .painter()
-        .layout_no_wrap(up_label.to_owned(), tab_font.clone(), Color32::PLACEHOLDER);
-    let rel_galley = ui
-        .painter()
-        .layout_no_wrap(rel_label.to_owned(), tab_font, Color32::PLACEHOLDER);
-    let chip_h = 30.0_f32;
-    let chip_pad_x = 11.0_f32;
-    let up_w = (up_galley.size().x.ceil() + chip_pad_x * 2.0).max(66.0);
-    let rel_w = (rel_galley.size().x.ceil() + chip_pad_x * 2.0).max(66.0);
-    let switcher_gap = 4.0_f32;
-    let switcher_pad = 3.0_f32;
-    let switcher_w = up_w + switcher_gap + rel_w + switcher_pad * 2.0;
-    let base_right_w = 242.0_f32;
-    let show_switcher = top_bar_rect.width() >= (side_pad * 2.0 + 38.0 + 14.0 + base_right_w + switcher_w + 6.0);
-    let right_island_w = if show_switcher {
-        base_right_w + switcher_w + 6.0
-    } else {
-        base_right_w
-    };
+    // Top-right action island (Option A): `[Studio] [Mini Player] [Fullscreen] | [Min] [Max] [Close]`.
+    let right_island_w = 247.0_f32;
     let right_rect = Rect::from_min_size(
         pos2(
             (top_bar_rect.right() - side_pad - right_island_w).max(collapse_rect.right() + 10.0),
@@ -869,99 +851,19 @@ fn render_focus_top_bar_strip(
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
 
-                            if show_switcher {
-                                let (sw_rect, _) = ui.allocate_exact_size(
-                                    vec2(switcher_w, 36.0),
-                                    Sense::hover(),
-                                );
-                                if ctrl_alpha > 0.01 {
-                                    ui.painter().rect_filled(
-                                        sw_rect,
-                                        CornerRadius::same(18),
-                                        unorm_tint(palette.surface_container_high, 0.85 * ctrl_alpha),
-                                    );
-                                }
-                                let chip_top = sw_rect.center().y - chip_h * 0.5;
-                                let up_rect = Rect::from_min_size(
-                                    pos2(sw_rect.left() + switcher_pad, chip_top),
-                                    vec2(up_w, chip_h),
-                                );
-                                let rel_rect = Rect::from_min_size(
-                                    pos2(up_rect.right() + switcher_gap, chip_top),
-                                    vec2(rel_w, chip_h),
-                                );
-                                let chips = [
-                                    (FocusPanelTab::UpNext, up_rect, up_galley, "up_next"),
-                                    (FocusPanelTab::Related, rel_rect, rel_galley, "related"),
-                                ];
-                                for (target, chip_rect, galley, salt) in chips {
-                                    let selected =
-                                        focus_state.up_next_open && focus_state.panel_tab == target;
-                                    let resp = ui.interact(
-                                        chip_rect,
-                                        ui.id().with(("m3e_focus_mode_chip", salt)),
-                                        if ctrl_alpha > 0.05 {
-                                            Sense::click()
-                                        } else {
-                                            Sense::hover()
-                                        },
-                                    );
-                                    let resp = if ctrl_alpha > 0.05 {
-                                        resp.on_hover_cursor(CursorIcon::PointingHand)
-                                    } else {
-                                        resp
-                                    };
-                                    if ctrl_alpha > 0.01 {
-                                        let bg = if selected {
-                                            unorm_tint(palette.primary_container, ctrl_alpha)
-                                        } else if resp.hovered() && ctrl_alpha > 0.05 {
-                                            unorm_tint(palette.on_surface, 0.08 * ctrl_alpha)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        if bg != Color32::TRANSPARENT {
-                                            ui.painter().rect_filled(
-                                                chip_rect,
-                                                CornerRadius::same(15),
-                                                bg,
-                                            );
-                                        }
-                                        let fg = unorm_tint(
-                                            if selected {
-                                                palette.on_primary_container
-                                            } else if resp.hovered() && ctrl_alpha > 0.05 {
-                                                palette.on_surface
-                                            } else {
-                                                palette.on_surface_variant
-                                            },
-                                            ctrl_alpha,
-                                        );
-                                        let g_pos = pos2(
-                                            chip_rect.center().x - galley.size().x * 0.5,
-                                            chip_rect.center().y - galley.size().y * 0.5,
-                                        );
-                                        ui.painter().galley(g_pos, galley, fg);
-                                    }
-                                    if ctrl_alpha > 0.05 && resp.clicked() {
-                                        if focus_state.up_next_open
-                                            && focus_state.panel_tab == target
-                                        {
-                                            focus_state.up_next_open = false;
-                                        } else {
-                                            focus_state.panel_tab = target;
-                                            focus_state.up_next_open = true;
-                                        }
-                                        focus_out.needs_repaint = true;
-                                    }
-                                }
-                            }
-
+                            let studio_tip = format!(
+                                "{} ({})",
+                                i18n::m3e_text(lang, M3eTextKey::M3eSettings),
+                                crate::ui::hotkeys::format_action_hotkey(
+                                    &m3e_cfg.hotkeys,
+                                    bong::config::HotkeyAction::ToggleM3eStudio,
+                                )
+                            );
                             let (st_r, st_resp) =
                                 ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                             let mut st_resp = st_resp.on_hover_cursor(CursorIcon::PointingHand);
                             if !settings_open && !st_resp.clicked() {
-                                st_resp = st_resp
-                                    .on_hover_text(i18n::m3e_text(lang, M3eTextKey::M3eSettings));
+                                st_resp = st_resp.on_hover_text(studio_tip);
                             }
                             let st_state = m3e_state_layer_alpha(&st_resp);
                             if settings_open {
@@ -1026,8 +928,7 @@ fn render_focus_top_bar_strip(
                                 out.win_actions.toggle_mini_player = true;
                             }
 
-                            ui.add_space(6.0);
-
+                            ui.add_space(2.0);
                             render_window_ctrl_button(
                                 ui,
                                 palette,
@@ -1035,6 +936,14 @@ fn render_focus_top_bar_strip(
                                 input.window_maximized,
                                 input.window_fullscreen,
                                 &mut out.win_actions,
+                            );
+                            let (div_r, _) = ui.allocate_exact_size(vec2(5.0, 20.0), Sense::empty());
+                            ui.painter().line_segment(
+                                [
+                                    pos2(div_r.center().x, div_r.top() + 2.0),
+                                    pos2(div_r.center().x, div_r.bottom() - 2.0),
+                                ],
+                                Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.55 * ctrl_alpha)),
                             );
                             render_window_ctrl_button(
                                 ui,
@@ -1087,7 +996,6 @@ pub(super) fn render_focus_sheet_overlay(
     ctx: &egui::Context,
     palette: &M3ePalette,
     album_art_palette: Option<&M3ePalette>,
-    cached_backdrop_tex: Option<egui::TextureId>,
     lang: AppLanguage,
     is_dark: bool,
     classic: &ClassicShell,
@@ -1148,50 +1056,23 @@ pub(super) fn render_focus_sheet_overlay(
             ui.set_max_size(visible_sheet.size());
             ui.set_clip_rect(visible_sheet);
             let bg_painter = ui.painter().with_clip_rect(visible_sheet);
-            match bg_mode {
-                PlayerSurfaceBgMode::Theme => {
-                    bg_painter.rect_filled(
-                        visible_sheet,
-                        CornerRadius::ZERO,
-                        effective_palette.surface,
-                    );
-                }
-                PlayerSurfaceBgMode::AppBackdrop => {
-                    bg_painter.rect_filled(visible_sheet, CornerRadius::ZERO, palette.bg_base);
-                    if let Some(tex_id) = cached_backdrop_tex {
-                        bg_painter.image(
-                            tex_id,
-                            full_sheet_rect,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        shapes::paint_m3e_backdrop(
-                            &bg_painter,
-                            full_sheet_rect,
-                            palette,
-                            classic.appearance.m3e.backdrop_preset,
-                            classic.appearance.m3e.backdrop_dash_mode,
-                            classic.appearance.m3e.backdrop_seed,
-                        );
-                    }
-                    bg_painter.rect_filled(
-                        visible_sheet,
-                        CornerRadius::ZERO,
-                        unorm_tint(palette.surface, if is_dark { 0.30 } else { 0.24 }),
-                    );
-                }
-                PlayerSurfaceBgMode::AlbumArtTonal => {
-                    super::decor_system::paint_album_art_tonal_backdrop(
-                        &bg_painter,
-                        visible_sheet,
-                        CornerRadius::ZERO,
-                        effective_palette,
-                        is_dark,
-                        false,
-                    );
-                }
-            }
+            bg_painter.rect_filled(
+                visible_sheet,
+                CornerRadius::ZERO,
+                effective_palette.surface,
+            );
+            focus_out.needs_repaint |= focus_state.backdrop_cache.paint_focus_surface(
+                ctx,
+                &bg_painter,
+                full_sheet_rect,
+                visible_sheet,
+                effective_palette,
+                bg_mode,
+                classic.appearance.m3e.backdrop_preset,
+                classic.appearance.m3e.backdrop_seed,
+                is_dark,
+                dt,
+            );
             // Block pointer clicks only over the visible portion above the bottom player bar.
             let _ = ui.interact(
                 visible_sheet,
@@ -1515,57 +1396,171 @@ fn render_focus_stage(
                                 let card_inner_h = (right_rect.height() - 28.0).max(120.0);
                                 ui.set_min_size(vec2(card_inner_w, card_inner_h));
                                 ui.set_max_size(vec2(card_inner_w, card_inner_h));
+                                let rel_count = dedup_focus_related(
+                                    input.np_related_tracks,
+                                    &input.state.queue,
+                                )
+                                .len();
+                                let up_tab_label = format!(
+                                    "{} ({})",
+                                    i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
+                                    input.state.queue.len()
+                                );
+                                let rel_tab_label = format!(
+                                    "{} ({rel_count})",
+                                    i18n::tr(lang, "Liên quan", "Related")
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let tab_font = font_semibold(ui.ctx(), 12.5);
+                                    let up_g = ui.painter().layout_no_wrap(
+                                        up_tab_label,
+                                        tab_font.clone(),
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    let rel_g = ui.painter().layout_no_wrap(
+                                        rel_tab_label,
+                                        tab_font,
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    let chip_h = 28.0_f32;
+                                    let up_w = (up_g.size().x.ceil() + 20.0).max(76.0);
+                                    let rel_w = (rel_g.size().x.ceil() + 20.0).max(76.0);
+                                    let sw_pad = 3.0_f32;
+                                    let sw_gap = 2.0_f32;
+                                    let (sw_rect, _) = ui.allocate_exact_size(
+                                        vec2(up_w + rel_w + sw_pad * 2.0 + sw_gap, chip_h + sw_pad * 2.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        sw_rect,
+                                        CornerRadius::same(17),
+                                        unorm_tint(palette.surface_container_high, panel_alpha),
+                                    );
+                                    let up_r = Rect::from_min_size(
+                                        pos2(sw_rect.left() + sw_pad, sw_rect.top() + sw_pad),
+                                        vec2(up_w, chip_h),
+                                    );
+                                    let rel_r = Rect::from_min_size(
+                                        pos2(up_r.right() + sw_gap, sw_rect.top() + sw_pad),
+                                        vec2(rel_w, chip_h),
+                                    );
+                                    for (tab, chip_rect, galley, salt) in [
+                                        (FocusPanelTab::UpNext, up_r, up_g, "up_next"),
+                                        (FocusPanelTab::Related, rel_r, rel_g, "related"),
+                                    ] {
+                                        let selected = focus_state.panel_tab == tab;
+                                        let resp = ui
+                                            .interact(
+                                                chip_rect,
+                                                ui.id().with(("m3e_focus_card_tab", salt)),
+                                                if panel_interactive {
+                                                    Sense::click()
+                                                } else {
+                                                    Sense::hover()
+                                                },
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        let bg = if selected {
+                                            unorm_tint(palette.primary_container, panel_alpha)
+                                        } else if panel_interactive && resp.hovered() {
+                                            unorm_tint(palette.on_surface, 0.08 * panel_alpha)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if bg != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(
+                                                chip_rect,
+                                                CornerRadius::same(14),
+                                                bg,
+                                            );
+                                        }
+                                        let fg = unorm_tint(
+                                            if selected {
+                                                palette.on_primary_container
+                                            } else if panel_interactive && resp.hovered() {
+                                                palette.on_surface
+                                            } else {
+                                                palette.on_surface_variant
+                                            },
+                                            panel_alpha,
+                                        );
+                                        ui.painter().galley(
+                                            chip_rect.center() - galley.size() * 0.5,
+                                            galley,
+                                            fg,
+                                        );
+                                        if panel_interactive && resp.clicked() {
+                                            focus_state.panel_tab = tab;
+                                            focus_out.needs_repaint = true;
+                                        }
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (close_r, close_resp) = ui.allocate_exact_size(
+                                            vec2(28.0, 28.0),
+                                            if panel_interactive {
+                                                Sense::click()
+                                            } else {
+                                                Sense::hover()
+                                            },
+                                        );
+                                        let close_resp = close_resp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(i18n::tr(lang, "Đóng", "Close"));
+                                        if panel_interactive && close_resp.hovered() {
+                                            ui.painter().circle_filled(
+                                                close_r.center(),
+                                                14.0,
+                                                unorm_tint(palette.on_surface, 0.08 * panel_alpha),
+                                            );
+                                        }
+                                        vector::paint_icon(
+                                            ui.painter(),
+                                            IconKey::Close,
+                                            close_r.center(),
+                                            13.0,
+                                            unorm_tint(palette.on_surface_variant, panel_alpha),
+                                        );
+                                        if panel_interactive && close_resp.clicked() {
+                                            focus_state.up_next_open = false;
+                                            focus_out.needs_repaint = true;
+                                        }
+                                        if focus_state.panel_tab == FocusPanelTab::UpNext
+                                            && !input.state.queue.is_empty()
+                                            && m3e_pill_action_button(
+                                                ui,
+                                                i18n::m3e_text(lang, M3eTextKey::ClearQueue),
+                                                false,
+                                                unorm_tint(
+                                                    palette.secondary_container,
+                                                    panel_alpha,
+                                                ),
+                                                unorm_tint(
+                                                    palette.on_secondary_container,
+                                                    panel_alpha,
+                                                ),
+                                                unorm_tint(
+                                                    palette.surface_container_high,
+                                                    panel_alpha,
+                                                ),
+                                                unorm_tint(
+                                                    palette.on_surface_variant,
+                                                    panel_alpha,
+                                                ),
+                                                26.0,
+                                            )
+                                            .clicked()
+                                            && panel_interactive
+                                        {
+                                            out.view_actions.clear_queue = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
                                 match focus_state.panel_tab {
                                     FocusPanelTab::UpNext => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({})",
-                                                    i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
-                                                    input.state.queue.len()
-                                                ))
-                                                .font(font_semibold(ui.ctx(), 15.5))
-                                                .color(unorm_tint(palette.on_surface, panel_alpha)),
-                                            );
-                                            if !input.state.queue.is_empty() {
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if m3e_pill_action_button(
-                                                            ui,
-                                                            i18n::m3e_text(
-                                                                lang,
-                                                                M3eTextKey::ClearQueue,
-                                                            ),
-                                                            false,
-                                                            unorm_tint(
-                                                                palette.secondary_container,
-                                                                panel_alpha,
-                                                            ),
-                                                            unorm_tint(
-                                                                palette.on_secondary_container,
-                                                                panel_alpha,
-                                                            ),
-                                                            unorm_tint(
-                                                                palette.surface_container_high,
-                                                                panel_alpha,
-                                                            ),
-                                                            unorm_tint(
-                                                                palette.on_surface_variant,
-                                                                panel_alpha,
-                                                            ),
-                                                            26.0,
-                                                        )
-                                                        .clicked()
-                                                            && panel_interactive
-                                                        {
-                                                            out.view_actions.clear_queue = true;
-                                                        }
-                                                    },
-                                                );
-                                            }
-                                        });
-                                        ui.add_space(6.0);
                                         focus_out.needs_repaint |= render_m3e_queue_panel_body(
                                             ui,
                                             Id::new("m3e_focus_up_next_list"),
@@ -1588,36 +1583,13 @@ fn render_focus_stage(
                                         );
                                     }
                                     FocusPanelTab::Related => {
-                                        let rel_count = dedup_focus_related(
-                                            input.np_related_tracks,
-                                            &input.state.queue,
-                                        )
-                                        .len();
-                                        let header_title = if rel_count > 0 {
-                                            format!(
-                                                "{} ({rel_count})",
-                                                i18n::tr(lang, "Liên quan", "Related")
-                                            )
-                                        } else {
-                                            i18n::tr(lang, "Liên quan", "Related").to_owned()
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(header_title)
-                                                    .font(font_semibold(ui.ctx(), 15.5))
-                                                    .color(unorm_tint(
-                                                        palette.on_surface,
-                                                        panel_alpha,
-                                                    )),
-                                            );
-                                        });
-                                        ui.add_space(6.0);
                                         render_m3e_related_panel_body(
                                             ui,
                                             palette,
                                             lang,
                                             outer_r_px,
                                             14.0,
+                                            4.0,
                                             panel_alpha,
                                             track,
                                             input,
@@ -1858,7 +1830,6 @@ mod tests {
                         ctx,
                         &app_pal,
                         Some(&art_pal),
-                        None,
                         AppLanguage::En,
                         true,
                         &classic,
@@ -2057,67 +2028,15 @@ mod tests {
         };
 
         let (frame, _) = render_top(&mut h, Vec::new(), 0.016);
-        let up_pt = find_text(&frame.shapes, "Up Next").expect("Up Next chip");
-        let rel_pt = find_text(&frame.shapes, "Related").expect("Related chip");
+        assert!(
+            find_text(&frame.shapes, "Up Next").is_none()
+                && find_text(&frame.shapes, "Related").is_none(),
+            "Option A: top-right island must not contain Up Next | Related tabs"
+        );
 
-        // Second click on active Up Next toggles panel closed.
-        assert!(h.up_next_open && h.panel_tab == FocusPanelTab::UpNext);
+        // Mini Player icon button sits in the symmetric Option A top-right island.
         for (i, pressed) in [true, false].into_iter().enumerate() {
-            let _ = render_top(
-                &mut h,
-                vec![
-                    egui::Event::PointerMoved(up_pt),
-                    egui::Event::PointerButton {
-                        pos: up_pt,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                0.032 + i as f64 * 0.016,
-            );
-        }
-        assert!(!h.up_next_open, "clicking active Up Next tab must close the right panel");
-
-        // Clicking Related opens panel and switches to Related.
-        for (i, pressed) in [true, false].into_iter().enumerate() {
-            let _ = render_top(
-                &mut h,
-                vec![
-                    egui::Event::PointerMoved(rel_pt),
-                    egui::Event::PointerButton {
-                        pos: rel_pt,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                0.064 + i as f64 * 0.016,
-            );
-        }
-        assert!(h.up_next_open && h.panel_tab == FocusPanelTab::Related);
-
-        // Second click on active Related closes panel.
-        for (i, pressed) in [true, false].into_iter().enumerate() {
-            let _ = render_top(
-                &mut h,
-                vec![
-                    egui::Event::PointerMoved(rel_pt),
-                    egui::Event::PointerButton {
-                        pos: rel_pt,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                0.096 + i as f64 * 0.016,
-            );
-        }
-        assert!(!h.up_next_open, "clicking active Related tab must close the right panel");
-
-        // Mini Player icon button sits 42px left of the window controls block.
-        for (i, pressed) in [true, false].into_iter().enumerate() {
-            let pt = pos2(1280.0 - 14.0 - 10.0 - (4.0 * 28.0 + 3.0 * 6.0) - 6.0 - 18.0, TOP_BAR_H * 0.5);
+            let pt = pos2(1280.0 - 14.0 - 247.0 + 10.0 + 36.0 + 6.0 + 18.0, TOP_BAR_H * 0.5);
             let (_, win_out) = render_top(
                 &mut h,
                 vec![
@@ -2288,5 +2207,192 @@ mod tests {
         let mesh = fade_mesh.expect("Focus queue must paint edge fade when 0 < panel_alpha < 1");
         assert_eq!(mesh.vertices[0].color, expected_fade);
         assert_eq!(mesh.vertices[3].color, Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn focus_option_a_card_header_switches_tabs_closes_and_uses_unified_related_list() {
+        let ctx = egui::Context::default();
+        let palette = super::super::color::generate_palette(
+            [185, 216, 156],
+            bong::config::M3eColorScheme::Expressive,
+            bong::config::M3eContrast::Standard,
+            true,
+        );
+        let classic = ClassicShell::new(None);
+        let mk_track = |id, title: &str| Track {
+            id,
+            title: title.into(),
+            artist: "Artist".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: String::new(),
+            transcodings: Vec::new(),
+        };
+        let queue_tracks = vec![mk_track(1, "Q Track 1"), mk_track(2, "Q Track 2")];
+        let related_tracks = vec![mk_track(10, "Rel Track A"), mk_track(11, "Rel Track B")];
+        let audio = bong::audio::AudioState {
+            is_playing: false,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: queue_tracks.first().cloned(),
+            loading_track: None,
+            queue: queue_tracks.into(),
+            queue_index: Some(0),
+            crossfade_ms: 0,
+            crossfade_style: bong::audio::CrossfadeStyle::AutoDj,
+            repeat_mode: bong::models::RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: false,
+            instant_pause: false,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 1,
+            active_stream_preset: None,
+            last_error: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let liked_ids = std::collections::HashSet::new();
+        let history = Vec::new();
+        let explore_state = crate::ui::state::ExploreState::default();
+        let search_state = crate::ui::state::SearchState::default();
+        let feed_state = crate::ui::state::FeedState::default();
+        let home_feed = crate::ui::state::HomeFeedState::default();
+        let mut downloads = crate::ui::state::DownloadsUiState::default();
+        let mut account = crate::ui::state::AccountUiState::default();
+        let mut row_drag = None;
+        let mut seek_wheel = crate::ui::seek_wheel::SeekWheel::default();
+        let mut volume_wheel = crate::ui::volume_wheel::VolumeWheel::default();
+        let mut cache_storage = crate::cache::Storage::default();
+        let mut wp_backdrop = crate::ui::wallpaper::WallpaperBackdrop::default();
+        let mut focus_state = FocusViewState::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut out = ClassicFrameOutput::default();
+
+        let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Pos2> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match s {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        };
+
+        let mut step = |focus_state: &mut FocusViewState, events: Vec<egui::Event>, time: f64| {
+            let mut input = ClassicFrameInput {
+                state: &audio,
+                account: &mut account,
+                liked_ids: &liked_ids,
+                liked_tracks: &[],
+                history: &history,
+                home_feed: &home_feed,
+                feed_state: &feed_state,
+                audio_level: 0.0,
+                np_related_tracks: &related_tracks,
+                np_artist_tracks: &[],
+                np_related_loading: false,
+                explore_state: &explore_state,
+                search_state: &search_state,
+                artist_page: None,
+                playlist_page: None,
+                is_searching: false,
+                status_msg: "",
+                error_msg: None,
+                has_dismissable_error: false,
+                ram: Default::default(),
+                gpu_adapter_name: "",
+                window_maximized: false,
+                window_fullscreen: false,
+                window_visible: true,
+                window_minimized: false,
+                theme_preset: crate::ui::classic::theme::ThemePreset::M3eTonal,
+                wallpaper_path: None,
+                wallpaper_backdrop: &mut wp_backdrop,
+                artwork: &mut artwork,
+                row_drag: &mut row_drag,
+                volume_wheel: &mut volume_wheel,
+                seek_wheel: &mut seek_wheel,
+                cache_storage: &mut cache_storage,
+                data_dir: std::path::Path::new("."),
+                downloads: &mut downloads,
+            };
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = render_focus_sheet_overlay(
+                        ctx,
+                        &palette,
+                        None,
+                        AppLanguage::En,
+                        true,
+                        &classic,
+                        0.016,
+                        1.0,
+                        84.0,
+                        false,
+                        focus_state,
+                        &mut input,
+                        &mut out,
+                    );
+                },
+            )
+        };
+
+        let frame = step(&mut focus_state, Vec::new(), 0.1);
+        let up_pt = find_text(&frame.shapes, "Up Next (2)").expect("Up Next (2) card tab");
+        let rel_pt = find_text(&frame.shapes, "Related (2)").expect("Related (2) card tab");
+        assert!(up_pt.y > TOP_BAR_H, "Up Next tab must sit inside right card header, not top bar");
+        assert!(rel_pt.y > TOP_BAR_H, "Related tab must sit inside right card header, not top bar");
+
+        // Switch to Related and verify unified row renders inside right card.
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let _ = step(
+                &mut focus_state,
+                vec![
+                    egui::Event::PointerMoved(rel_pt),
+                    egui::Event::PointerButton {
+                        pos: rel_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                0.15 + i as f64 * 0.016,
+            );
+        }
+        assert_eq!(focus_state.panel_tab, FocusPanelTab::Related);
+        let rel_frame = step(&mut focus_state, Vec::new(), 0.2);
+        assert!(find_text(&rel_frame.shapes, "Rel Track A").is_some());
+
+        // Close button inside right card header closes panel.
+        let close_pt = pos2(screen.right() - 28.0 - 14.0 - 14.0, rel_pt.y);
+        let _ = step(&mut focus_state, vec![egui::Event::PointerMoved(close_pt)], 0.25);
+        for (i, pressed) in [true, false].into_iter().enumerate() {
+            let _ = step(
+                &mut focus_state,
+                vec![egui::Event::PointerButton {
+                    pos: close_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                0.28 + i as f64 * 0.016,
+            );
+        }
+        assert!(!focus_state.up_next_open, "card header close button must close right panel");
     }
 }

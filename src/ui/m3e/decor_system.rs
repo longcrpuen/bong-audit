@@ -17,8 +17,9 @@ use crate::ui::i18n::tr;
 use crate::ui::m3e::art_geometry::{AA_FEATHER_PX, PathSegment, Polygon, rounded_rect, sample_path};
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio, extract_dominant_seed};
 use crate::ui::m3e::shapes::{
-    paint_opaque_hct_backdrop, paint_rounded_clipped_shape_rotated, M3eShapeKind,
-    OFFICIAL_M3E_SHAPES, SHAPE_POINTS, polygon_lod_points,
+    paint_opaque_hct_backdrop, paint_rounded_clipped_polygon_rotated,
+    paint_rounded_clipped_shape_rotated, M3eShapeKind, OFFICIAL_M3E_SHAPES, SHAPE_POINTS,
+    ShapePolygon, polygon_lod_points,
 };
 
 /// Seeded anchor positions for oversized decorative shapes.
@@ -182,42 +183,47 @@ pub fn paint_resolved_block_decor(
     );
 }
 
-/// Resolves the 2 clipped playbar decor meshes (right-side ghost cookie removed so
-/// right-side playbar buttons stay completely unobstructed), preserving palette tint roles
-/// (`primary 0.065`, `secondary 0.05`).
-pub fn resolve_playbar_decor_specs(
-    left_host: Rect,
-    right_host: Rect,
-    seed: u64,
-    palette: &M3ePalette,
-) -> [(M3eShapeKind, Rect, f32, Color32, Rect); 2] {
-    let specs = [
-        ("playbar_0", left_host, 92.0_f32, unorm_tint(palette.primary, 0.065)),
-        ("playbar_2", right_host, 70.0_f32, unorm_tint(palette.secondary, 0.05)),
-    ];
-    specs.map(|(block_id, host, size, color)| {
-        let mut rng = fnv1a_block_seed(block_id, seed);
-        let shape = OFFICIAL_M3E_SHAPES
-            [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
-        let anchor =
-            BlockDecorAnchor::ALL[(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
-        let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
-        let (nx, ny) = anchor.normalized_center(flip_edge_left);
-        let rot = (splitmix_f32(&mut rng) - 0.5) * 1.1;
-        // Both specs may share one host. Leave its right half free for controls.
-        let max_offset_x = (host.width() * 0.42).max(28.0);
-        let center = pos2(
-            host.left() + egui::lerp(28.0..=max_offset_x, nx),
-            host.top() + host.height() * ny,
-        );
-        (
-            shape,
-            Rect::from_center_size(center, vec2(size, size)),
-            rot,
-            color,
-            host,
-        )
-    })
+/// Morphs a block decor shape, position, size, and rotation from `from` to `to` using `ShapePolygon::lerp`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_morphed_block_decor(
+    painter: &Painter,
+    card_rect: Rect,
+    card_r: CornerRadius,
+    from: ResolvedBlockDecor,
+    to: ResolvedBlockDecor,
+    t: f32,
+    ink: Color32,
+    base_alpha: f32,
+) {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 0.999 || from == to {
+        paint_resolved_block_decor(painter, card_rect, card_r, to, ink, base_alpha);
+        return;
+    }
+    let alpha_scale = egui::lerp(from.alpha_scale..=to.alpha_scale, t);
+    let alpha = (base_alpha * alpha_scale).clamp(0.0, 0.14);
+    if alpha <= 0.005 {
+        return;
+    }
+    let center = pos2(
+        egui::lerp(from.rect.center().x..=to.rect.center().x, t),
+        egui::lerp(from.rect.center().y..=to.rect.center().y, t),
+    );
+    let size = vec2(
+        egui::lerp(from.rect.width()..=to.rect.width(), t),
+        egui::lerp(from.rect.height()..=to.rect.height(), t),
+    );
+    let rot = egui::lerp(from.rotation_rad..=to.rotation_rad, t);
+    let poly = ShapePolygon::lerp(from.shape, to.shape, t);
+    paint_rounded_clipped_polygon_rotated(
+        painter,
+        Rect::from_center_size(center, size),
+        &poly,
+        rot,
+        card_rect,
+        card_r,
+        unorm_tint(ink, alpha),
+    );
 }
 
 /// Picks a subtle tonal backdrop decor fill that strictly preserves `>= 4.5:1` contrast under `tile_fg`.
@@ -373,41 +379,28 @@ pub fn paint_stats_tile_decor(
             painter.add(Shape::mesh(mesh));
         }
         BlockDecorMode::Random => {
-            const STATS_SAFE_ANCHORS: [BlockDecorAnchor; 2] = [
-                BlockDecorAnchor::TopRight,
-                BlockDecorAnchor::BottomRight,
-            ];
-            let mut rng = fnv1a_block_seed(stat.block_id(), seed);
-            let kind = stats_random_shape(seed, stat);
-            let anchor = STATS_SAFE_ANCHORS
-                [(splitmix_next(&mut rng) as usize) % STATS_SAFE_ANCHORS.len()];
-            let rot = (splitmix_f32(&mut rng) - 0.5) * 0.9;
-            let (nx, ny) = anchor.normalized_center(false);
-
+            let (kind, rect, rot) = stats_random_pose(tile_rect, budget, stat, seed);
             static POLYGONS: [[OnceLock<Polygon>; M3eShapeKind::ALL.len()]; 3] =
                 [const { [const { OnceLock::new() }; M3eShapeKind::ALL.len()] }; 3];
             let stride = SHAPE_POINTS / polygon_lod_points(budget.max_elem());
-            let points = || kind.polygon().points.iter().step_by(stride).map(|&[x, y]| pos2(x, y));
-            let poly = POLYGONS[stride.trailing_zeros() as usize][kind as usize]
-                .get_or_init(|| Polygon::new(points().collect()));
-            let (sin_r, cos_r) = rot.sin_cos();
-            let rotate = |p: Pos2| pos2(p.x * cos_r - p.y * sin_r, p.x * sin_r + p.y * cos_r);
-            let bounds = points().map(rotate).fold(Rect::NOTHING, |mut bounds, p| {
-                bounds.extend_with(p);
-                bounds
+            let poly = POLYGONS[stride.trailing_zeros() as usize][kind as usize].get_or_init(|| {
+                Polygon::new(
+                    kind.polygon()
+                        .points
+                        .iter()
+                        .step_by(stride)
+                        .map(|&[x, y]| pos2(x, y))
+                        .collect(),
+                )
             });
-            let scale = (budget / bounds.size()).min_elem();
-            let center = bounds.center();
-            let safe_left = tile_rect.left() + tile_rect.width() * 0.56 + AA_FEATHER_PX;
-            let half_size = bounds.size() * (scale * 0.5);
-            let anchor_pos = pos2(
-                (tile_rect.left() + tile_rect.width() * nx).max(safe_left + half_size.x),
-                (tile_rect.top() + tile_rect.height() * ny).clamp(
-                    tile_rect.top() + half_size.y * 0.8,
-                    tile_rect.bottom() - half_size.y * 0.8,
-                ),
+            let (sin_r, cos_r) = rot.sin_cos();
+            let scale = rect.width() * 0.5;
+            let origin = rect.center();
+            let mesh = poly.mesh(
+                |p| origin + vec2(p.x * cos_r - p.y * sin_r, p.x * sin_r + p.y * cos_r) * scale,
+                &clip,
+                fill,
             );
-            let mesh = poly.mesh(|p| anchor_pos + (rotate(p) - center) * scale, &clip, fill);
             painter.add(Shape::mesh(mesh));
         }
     }
@@ -432,8 +425,95 @@ pub fn extract_cover_seed_from_artwork(artwork: &ArtworkCache, cover_url: &str) 
         .map(|c| [c.r(), c.g(), c.b()])
 }
 
+fn stats_random_pose(tile_rect: Rect, budget: Vec2, stat: StatsDecorKind, seed: u64) -> (M3eShapeKind, Rect, f32) {
+    const STATS_SAFE_ANCHORS: [BlockDecorAnchor; 2] = [
+        BlockDecorAnchor::TopRight,
+        BlockDecorAnchor::BottomRight,
+    ];
+    let mut rng = fnv1a_block_seed(stat.block_id(), seed);
+    let kind = stats_random_shape(seed, stat);
+    let anchor = STATS_SAFE_ANCHORS
+        [(splitmix_next(&mut rng) as usize) % STATS_SAFE_ANCHORS.len()];
+    let rot = (splitmix_f32(&mut rng) - 0.5) * 0.9;
+    let (nx, ny) = anchor.normalized_center(false);
+
+    let (sin_r, cos_r) = rot.sin_cos();
+    let rotate = |p: Pos2| pos2(p.x * cos_r - p.y * sin_r, p.x * sin_r + p.y * cos_r);
+    let stride = SHAPE_POINTS / polygon_lod_points(budget.max_elem());
+    let bounds = kind
+        .polygon()
+        .points
+        .iter()
+        .step_by(stride)
+        .map(|&[x, y]| rotate(pos2(x, y)))
+        .fold(Rect::NOTHING, |mut bounds, p| {
+            bounds.extend_with(p);
+            bounds
+        });
+    let scale = (budget / bounds.size()).min_elem();
+    let half_size = bounds.size() * (scale * 0.5);
+    let safe_left = tile_rect.left() + tile_rect.width() * 0.56 + AA_FEATHER_PX;
+    let anchor_pos = pos2(
+        (tile_rect.left() + tile_rect.width() * nx).max(safe_left + half_size.x),
+        (tile_rect.top() + tile_rect.height() * ny).clamp(
+            tile_rect.top() + half_size.y * 0.8,
+            tile_rect.bottom() - half_size.y * 0.8,
+        ),
+    );
+    let origin = anchor_pos - bounds.center().to_vec2() * scale;
+    (kind, Rect::from_center_size(origin, Vec2::splat(scale * 2.0)), rot)
+}
+
+/// Morphs a Listening Stats tile's Random-mode decor between `prev_seed` and `seed` using `ShapePolygon::lerp`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_stats_tile_decor_morphed(
+    painter: &Painter,
+    tile_rect: Rect,
+    tile_r: CornerRadius,
+    stat: StatsDecorKind,
+    [tile_bg, tile_fg]: [Color32; 2],
+    is_dark: bool,
+    mode: BlockDecorMode,
+    prev_seed: Option<u64>,
+    seed: u64,
+    t: f32,
+) {
+    let t = t.clamp(0.0, 1.0);
+    if mode == BlockDecorMode::Random {
+        if let Some(ps) = prev_seed.filter(|&ps| ps != seed && t < 0.999) {
+            let budget = stats_decor_budget(tile_rect);
+            if budget.x >= 8.0 && tile_rect.height() >= 24.0 {
+                let (old_kind, old_rect, old_rot) = stats_random_pose(tile_rect, budget, stat, ps);
+                let (new_kind, new_rect, new_rot) = stats_random_pose(tile_rect, budget, stat, seed);
+                let center = pos2(
+                    egui::lerp(old_rect.center().x..=new_rect.center().x, t),
+                    egui::lerp(old_rect.center().y..=new_rect.center().y, t),
+                );
+                let size = vec2(
+                    egui::lerp(old_rect.width()..=new_rect.width(), t),
+                    egui::lerp(old_rect.height()..=new_rect.height(), t),
+                );
+                let rot = egui::lerp(old_rot..=new_rot, t);
+                let poly = ShapePolygon::lerp(old_kind, new_kind, t);
+                let fill = stats_tile_decor_fill(tile_bg, tile_fg, is_dark);
+                paint_rounded_clipped_polygon_rotated(
+                    painter,
+                    Rect::from_center_size(center, size),
+                    &poly,
+                    rot,
+                    tile_rect,
+                    tile_r,
+                    fill,
+                );
+                return;
+            }
+        }
+    }
+    paint_stats_tile_decor(painter, tile_rect, tile_r, stat, [tile_bg, tile_fg], is_dark, mode, seed);
+}
+
 /// Deterministic seed from `(primary, secondary, tertiary, horizontal)` for opaque HCT album art backdrop.
-fn album_art_backdrop_seed(art_palette: &M3ePalette, horizontal: bool) -> u64 {
+pub fn album_art_backdrop_seed(art_palette: &M3ePalette, horizontal: bool) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325_u64;
     for c in [art_palette.primary, art_palette.secondary, art_palette.tertiary] {
         for b in c.to_array() {
@@ -711,22 +791,37 @@ mod tests {
     }
 
     #[test]
-    fn playbar_decor_specs_preserve_colors_and_vary_in_random_mode() {
+    fn morphed_block_and_stats_decor_emit_valid_clipped_meshes() {
+        let ctx = egui::Context::default();
         let pal = sample_palette(true);
-        let left = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 74.0));
-        let right = Rect::from_min_size(pos2(440.0, 0.0), vec2(620.0, 74.0));
-        let mut seen = HashSet::new();
-        for seed in 1..20_u64 {
-            let r = resolve_playbar_decor_specs(left, right, seed, &pal);
-            assert_eq!(r[0].3, unorm_tint(pal.primary, 0.065));
-            assert_eq!(r[1].3, unorm_tint(pal.secondary, 0.05));
-            assert!(
-                r[1].1.center().x <= right.left() + right.width() * 0.42 + 0.5,
-                "random playbar decor must stay clear of right-side playbar buttons"
-            );
-            seen.insert((r[0].0, r[0].1.center().x.round() as i32));
+        let card = Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 140.0));
+        let card_r = CornerRadius::same(24);
+        let from = resolve_block_decor(card, "test_block", 1);
+        let to = resolve_block_decor(card, "test_block", 2);
+        for t in [0.0_f32, 0.5, 1.0] {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                paint_morphed_block_decor(&p, card, card_r, from, to, t, pal.primary, 0.10);
+                paint_stats_tile_decor_morphed(
+                    &p,
+                    card,
+                    card_r,
+                    StatsDecorKind::Today,
+                    [pal.primary_container, pal.on_primary_container],
+                    true,
+                    BlockDecorMode::Random,
+                    Some(1),
+                    2,
+                    t,
+                );
+            });
+            let mesh_count = out
+                .shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, Shape::Mesh(m) if !m.indices.is_empty()))
+                .count();
+            assert_eq!(mesh_count, 2, "t={t}: expected 2 morphed decor meshes");
         }
-        assert!(seen.len() >= 8);
     }
 
     #[test]

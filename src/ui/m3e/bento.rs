@@ -49,8 +49,8 @@ use crate::ui::m3e::shapes::{
     TimeOfDay, paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
 };
 use super::decor_system::{
-    StatsDecorKind, paint_resolved_block_decor, paint_stats_tile_decor,
-    resolve_block_decor,
+    StatsDecorKind, paint_morphed_block_decor, paint_resolved_block_decor,
+    paint_stats_tile_decor_morphed, resolve_block_decor,
 };
 use super::shell::{
     font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
@@ -1528,8 +1528,6 @@ pub fn reset_layout_to_preset(config: &mut M3eConfig, preset_id: &str) {
     config.show_stats_widget = false;
     config.show_clock_widget = false;
     config.show_note_widget = false;
-    config.swap_columns = false;
-    config.right_column_reversed = false;
 }
 
 /// Responsive bento grid gutter across compact (`< 960`), default, and ultra-wide (`>= 1680`) canvases.
@@ -1625,6 +1623,9 @@ pub struct BentoState {
     pub(super) up_next_focus_requested: bool,
     edit_drag: Option<EditDrag>,
     prev_queue_drawer_open: bool,
+    decor_prev_seed: Option<u64>,
+    decor_curr_seed: Option<u64>,
+    decor_morph_spring: Spring1D,
 }
 
 impl Default for BentoState {
@@ -1660,6 +1661,9 @@ impl Default for BentoState {
             up_next_focus_requested: false,
             edit_drag: None,
             prev_queue_drawer_open: false,
+            decor_prev_seed: None,
+            decor_curr_seed: None,
+            decor_morph_spring: Spring1D::new(1.0, SpringSpec::new(240.0, 0.90)),
         }
     }
 }
@@ -1793,7 +1797,9 @@ fn paint_seeded_block_decor(
     card_r: CornerRadius,
     level: M3eBlockDecorLevel,
     widget_id: &str,
+    prev_seed: Option<u64>,
     seed: u64,
+    morph_t: f32,
     ink: Color32,
     base_alpha: f32,
 ) {
@@ -1804,7 +1810,12 @@ fn paint_seeded_block_decor(
         return;
     }
     let resolved = resolve_block_decor(card_rect, widget_id, seed);
-    paint_resolved_block_decor(painter, card_rect, card_r, resolved, ink, alpha);
+    if let Some(ps) = prev_seed.filter(|&ps| ps != seed && morph_t < 0.999) {
+        let from = resolve_block_decor(card_rect, widget_id, ps);
+        paint_morphed_block_decor(painter, card_rect, card_r, from, resolved, morph_t, ink, alpha);
+    } else {
+        paint_resolved_block_decor(painter, card_rect, card_r, resolved, ink, alpha);
+    }
 }
 
 #[inline]
@@ -1844,6 +1855,20 @@ pub fn render_bento_canvas(
     let dt = ui.input(|i| i.stable_dt);
     if bento.up_next_flash.step(dt) {
         out.needs_repaint = true;
+    }
+    if bento.decor_curr_seed != Some(config.block_decor_seed) {
+        if let Some(prev) = bento.decor_curr_seed {
+            bento.decor_prev_seed = Some(prev);
+            bento.decor_morph_spring.snap(0.0);
+            bento.decor_morph_spring.set_target(1.0);
+            out.needs_repaint = true;
+        }
+        bento.decor_curr_seed = Some(config.block_decor_seed);
+    }
+    if bento.decor_morph_spring.step(dt) {
+        out.needs_repaint = true;
+    } else if bento.decor_morph_spring.value >= 0.999 {
+        bento.decor_prev_seed = None;
     }
     if !bento.edit_mode {
         bento.edit_drag = None;
@@ -2002,6 +2027,7 @@ pub fn render_bento_canvas(
                                     cell_rect,
                                     config,
                                     bento.edit_mode,
+                                    bento.decor_prev_seed.map(|ps| (ps, bento.decor_morph_spring.value)),
                                     &input,
                                     card_r,
                                     role,
@@ -2011,6 +2037,7 @@ pub fn render_bento_canvas(
                                     cell_rect,
                                     config,
                                     bento.edit_mode,
+                                    bento.decor_prev_seed.map(|ps| (ps, bento.decor_morph_spring.value)),
                                     &input,
                                     card_r,
                                     role,
@@ -2549,27 +2576,12 @@ fn render_player_card(
         card_r,
         config.block_decor_level,
         WIDGET_PLAYER_CONTROLS,
+        bento.decor_prev_seed,
         config.block_decor_seed,
+        bento.decor_morph_spring.value,
         palette.primary,
         0.075,
     );
-    let wave_alpha = block_decor_alpha(config.block_decor_level, 0.11);
-    if wave_alpha > 0.005 && card_rect.width() >= 240.0 {
-        let clipped = ui.painter().with_clip_rect(card_rect.shrink(4.0));
-        let wave_w = (card_rect.width() * 0.42).clamp(90.0, 220.0);
-        let y0 = card_rect.bottom() - 20.0;
-        let x0 = card_rect.right() - wave_w - 18.0;
-        let pts: Vec<Pos2> = (0..=24)
-            .map(|i| {
-                let u = i as f32 / 24.0;
-                pos2(x0 + u * wave_w, y0 + (u * std::f32::consts::TAU * 2.0).sin() * 3.5)
-            })
-            .collect();
-        clipped.add(egui::Shape::line(
-            pts,
-            Stroke::new(1.6_f32, unorm_tint(palette.tertiary, wave_alpha)),
-        ));
-    }
 
     let bg_focus_resp = if !bento.edit_mode {
         Some(
@@ -3572,7 +3584,9 @@ fn render_recent_recommended_card(
         card_r,
         config.block_decor_level,
         WIDGET_QUICK_PICKS,
+        bento.decor_prev_seed,
         config.block_decor_seed,
+        bento.decor_morph_spring.value,
         palette.secondary,
         0.065,
     );
@@ -4266,11 +4280,13 @@ fn paint_heatmap_header(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
     config: &M3eConfig,
     edit_mode: bool,
+    decor_morph: Option<(u64, f32)>,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
     role: BentoSurfaceRole,
@@ -4279,9 +4295,18 @@ fn render_heatmap_widget(
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     if config.block_decor_level != M3eBlockDecorLevel::Off {
-        let alpha = block_decor_alpha(config.block_decor_level, 0.08);
-        let resolved = resolve_block_decor(card_rect, WIDGET_HEATMAP, config.block_decor_seed);
-        paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, card_fg, alpha);
+        paint_seeded_block_decor(
+            ui.painter(),
+            card_rect,
+            card_r,
+            config.block_decor_level,
+            WIDGET_HEATMAP,
+            decor_morph.map(|(ps, _)| ps),
+            config.block_decor_seed,
+            decor_morph.map_or(1.0, |(_, t)| t),
+            card_fg,
+            0.08,
+        );
     }
     let radius = f32::from(card_r.nw);
     let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
@@ -4516,7 +4541,7 @@ fn paint_stats_tile_organic_decor(
     tile_colors: [Color32; 2],
     is_dark: bool,
 ) {
-    paint_stats_tile_decor(
+    paint_stats_tile_decor_morphed(
         painter,
         tile_rect,
         tile_r,
@@ -4524,7 +4549,9 @@ fn paint_stats_tile_organic_decor(
         tile_colors,
         is_dark,
         bong::config::BlockDecorMode::Default,
+        None,
         0,
+        1.0,
     );
 }
 
@@ -4548,6 +4575,7 @@ fn render_stats_widget(
     card_rect: Rect,
     config: &M3eConfig,
     edit_mode: bool,
+    decor_morph: Option<(u64, f32)>,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
     role: BentoSurfaceRole,
@@ -4696,7 +4724,7 @@ fn render_stats_widget(
                             (pair_galleys, pair_w, val_h) = build_pair_galleys(fit_size);
                         }
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
-                            paint_stats_tile_decor(
+                            paint_stats_tile_decor_morphed(
                                 ui.painter(),
                                 tile_rect,
                                 tile_r,
@@ -4704,7 +4732,9 @@ fn render_stats_widget(
                                 [tile_bg, tile_fg],
                                 input.is_dark,
                                 config.block_decor_mode,
+                                decor_morph.map(|(ps, _)| ps),
                                 config.block_decor_seed,
+                                decor_morph.map_or(1.0, |(_, t)| t),
                             );
                         }
                         let total_txt_h = (lbl_g.size().y + 1.0 + val_h).min(text_budget_h);
@@ -5352,10 +5382,19 @@ fn render_note_widget(
         AppLanguage::Vi => format!("{chars} ký tự"),
         AppLanguage::En => format!("{chars} chars"),
     };
-    let wash = block_decor_alpha(config.block_decor_level, 0.11);
-    if wash > 0.0 {
-        let resolved = resolve_block_decor(card_rect, WIDGET_NOTE, config.block_decor_seed);
-        paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, card_fg, wash);
+    if config.block_decor_level != M3eBlockDecorLevel::Off {
+        paint_seeded_block_decor(
+            ui.painter(),
+            card_rect,
+            card_r,
+            config.block_decor_level,
+            WIDGET_NOTE,
+            bento.decor_prev_seed,
+            config.block_decor_seed,
+            bento.decor_morph_spring.value,
+            card_fg,
+            0.11,
+        );
     }
     let accent = [
         palette.tertiary,
@@ -8009,6 +8048,7 @@ mod tests {
                         card,
                         &config,
                         false,
+                        None,
                         &BentoRenderInput {
                             audio: &sample_audio(false, false),
                             dsp: &AudioDspConfig::default(),

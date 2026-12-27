@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::sync::OnceLock;
 
-use bong::config::{M3eBackdropDashMode, M3eBackdropPreset, M3eMotionPreset};
+#[cfg(test)]
+use bong::config::M3eBackdropPreset;
+use bong::config::M3eMotionPreset;
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
@@ -644,7 +646,7 @@ impl M3eShapeKind {
         }
     }
 
-    /// Canonical snake_case identifier persisted in `M3eConfig::album_shape`.
+    /// Canonical snake_case identifier for persisted shape selection.
     #[cfg(test)]
     #[inline]
     pub const fn id(self) -> &'static str {
@@ -770,6 +772,11 @@ pub struct ShapePolygon {
 }
 
 impl ShapePolygon {
+    /// Phase-aligned vertex morph between two M3E shape kinds.
+    pub fn lerp(from: M3eShapeKind, to: M3eShapeKind, t: f32) -> ShapePolygon {
+        morph_shapes(from.polygon(), to.polygon(), t)
+    }
+
     /// Signed shoelace area (`> 0` for clockwise screen-space winding where `+y` is down).
     #[cfg(test)]
     pub fn signed_area(&self) -> f32 {
@@ -1760,15 +1767,15 @@ pub fn paint_opaque_hct_backdrop(
 }
 
 /// Paints the locked Bản 1 (`100% Opaque HCT`) app backdrop over `viewport_rect`.
+#[cfg(test)]
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
     palette: &M3ePalette,
     preset: M3eBackdropPreset,
-    dash_mode: M3eBackdropDashMode,
     seed: u64,
 ) {
-    let _ = (preset, dash_mode);
+    let _ = preset;
     paint_opaque_hct_backdrop(painter, viewport_rect, CornerRadius::ZERO, palette, seed);
 }
 
@@ -2454,10 +2461,10 @@ fn emit_cached_clipped_mesh(
     painter.add(Shape::mesh(mesh));
 }
 
-fn build_clipped_mesh_geometry(
+fn build_clipped_mesh_geometry_from_polygon(
     clip_rect: Rect,
     shape_rect: Rect,
-    kind: M3eShapeKind,
+    poly: &ShapePolygon,
     rotation_rad: f32,
     corner_radius: CornerRadius,
 ) -> Mesh {
@@ -2469,7 +2476,7 @@ fn build_clipped_mesh_geometry(
     let (sin, cos) = rotation_rad.sin_cos();
     let lod = polygon_lod_points(shape_rect.width().max(shape_rect.height()));
     let stride = (SHAPE_POINTS / lod).max(1);
-    let boundary = kind.polygon()
+    let boundary = poly
         .points
         .iter()
         .step_by(stride)
@@ -2495,6 +2502,59 @@ fn build_clipped_mesh_geometry(
         }
     }
     mesh
+}
+
+fn build_clipped_mesh_geometry(
+    clip_rect: Rect,
+    shape_rect: Rect,
+    kind: M3eShapeKind,
+    rotation_rad: f32,
+    corner_radius: CornerRadius,
+) -> Mesh {
+    build_clipped_mesh_geometry_from_polygon(
+        clip_rect,
+        shape_rect,
+        kind.polygon(),
+        rotation_rad,
+        corner_radius,
+    )
+}
+
+/// Paints any rotated `ShapePolygon` (including live morphed shapes) clipped strictly inside
+/// `(card_rect, corner_radius)`.
+pub fn paint_rounded_clipped_polygon_rotated(
+    painter: &Painter,
+    shape_rect: Rect,
+    poly: &ShapePolygon,
+    rotation_rad: f32,
+    card_rect: Rect,
+    corner_radius: CornerRadius,
+    fill: Color32,
+) {
+    let clip_rect = card_rect.shrink(0.5);
+    if !clip_rect.is_positive()
+        || shape_rect.width() <= 1.0
+        || shape_rect.height() <= 1.0
+        || fill == Color32::TRANSPARENT
+    {
+        return;
+    }
+    let rot_norm = if rotation_rad.is_finite() {
+        rotation_rad.rem_euclid(TAU)
+    } else {
+        0.0
+    };
+    let mut mesh =
+        build_clipped_mesh_geometry_from_polygon(clip_rect, shape_rect, poly, rot_norm, corner_radius);
+    if !mesh.indices.is_empty() {
+        mesh.translate(clip_rect.min.to_vec2());
+        for vertex in &mut mesh.vertices {
+            if vertex.color == Color32::WHITE {
+                vertex.color = fill;
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+    }
 }
 
 /// Paints a rotated, filled M3E `MaterialShape` clipped strictly inside `(card_rect, corner_radius)`
@@ -3678,7 +3738,6 @@ mod tests {
                     rect,
                     &palette,
                     M3eBackdropPreset::Editorial,
-                    M3eBackdropDashMode::OuterHalo,
                     0,
                 );
             });
@@ -3796,7 +3855,6 @@ mod tests {
                     viewport,
                     &palette,
                     M3eBackdropPreset::Editorial,
-                    M3eBackdropDashMode::OuterHalo,
                     0,
                 );
             });
@@ -4265,7 +4323,6 @@ mod tests {
                     viewport,
                     &palette,
                     M3eBackdropPreset::Editorial,
-                    M3eBackdropDashMode::OuterHalo,
                     7,
                 );
                 paint_filled_shape(ui.painter(), shape_rect, M3eShapeKind::Heart, palette.primary);
@@ -4309,7 +4366,6 @@ mod tests {
                     viewport,
                     &palette,
                     M3eBackdropPreset::Editorial,
-                    M3eBackdropDashMode::OuterHalo,
                     7,
                 );
                 paint_filled_shape(ui.painter(), scrolled_shape, M3eShapeKind::Heart, palette.primary);
@@ -4577,7 +4633,6 @@ mod tests {
                             vp,
                             &palette,
                             M3eBackdropPreset::Gallery,
-                            M3eBackdropDashMode::OuterHalo,
                             seed,
                         );
                     });

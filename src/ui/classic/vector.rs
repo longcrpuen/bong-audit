@@ -55,6 +55,14 @@ pub enum IconKey {
     Folder,
     MiniPlayer,
     RestoreWindow,
+    NavVibeOutline,
+    NavVibeFilled,
+    NavHomeOutline,
+    NavHomeFilled,
+    NavExploreOutline,
+    NavExploreFilled,
+    NavLibraryOutline,
+    NavLibraryFilled,
 }
 
 #[cfg(test)]
@@ -314,6 +322,47 @@ const ICON_RESTORE_WINDOW: [VectorIcon; 2] = [
     stroke24("M 18.2 5.8 L 5.8 18.2", 2.0),
 ];
 
+// Material 3 Expressive Nav Tab Icons: bold rounded outlines (inactive) and solid silhouettes (active).
+const ICON_NAV_VIBE_OUTLINE: [VectorIcon; 3] = [
+    stroke24("M 10 16.5 L 10 6.2 Q 10 5.1 11.1 4.9 L 18 3.6 Q 19 3.4 19 4.5 L 19 14.5", 2.05),
+    stroke24("M 7.5 19.8 A 2.8 2.8 0 1 1 7.5 14.2 A 2.8 2.8 0 1 1 7.5 19.8 Z", 2.0),
+    stroke24("M 16.2 17.8 A 2.8 2.8 0 1 1 16.2 12.2 A 2.8 2.8 0 1 1 16.2 17.8 Z", 2.0),
+];
+
+const ICON_NAV_VIBE_FILLED: [VectorIcon; 3] = [
+    fill24("M 9.4 5.2 Q 9.4 4.1 10.5 3.9 L 18.8 2.4 Q 20 2.2 20 3.4 L 20 14.6 H 17.6 V 7.2 L 11.8 8.3 V 17 H 9.4 Z"),
+    fill24("M 7.4 20.6 A 3.4 3.4 0 1 1 7.4 13.8 A 3.4 3.4 0 1 1 7.4 20.6 Z"),
+    fill24("M 16.6 18.6 A 3.4 3.4 0 1 1 16.6 11.8 A 3.4 3.4 0 1 1 16.6 18.6 Z"),
+];
+
+const ICON_NAV_HOME_OUTLINE: [VectorIcon; 1] = [stroke24(
+    "M 4 10.2 L 12 3.8 L 20 10.2 V 18.6 Q 20 20 18.6 20 H 14.5 V 14.2 Q 14.5 13 13.3 13 H 10.7 Q 9.5 13 9.5 14.2 V 20 H 5.4 Q 4 20 4 18.6 Z",
+    2.05,
+)];
+
+const ICON_NAV_HOME_FILLED: [VectorIcon; 1] = [fill24(
+    "M 3.2 10.2 L 11.2 3.4 Q 12 2.7 12.8 3.4 L 20.8 10.2 Q 21.3 10.7 20.6 11.1 H 19.6 V 18.8 Q 19.6 20.4 18 20.4 H 14.3 V 14.5 Q 14.3 13.3 13.1 13.3 H 10.9 Q 9.7 13.3 9.7 14.5 V 20.4 H 6 Q 4.4 20.4 4.4 18.8 V 11.1 H 3.4 Q 2.7 10.7 3.2 10.2 Z",
+)];
+
+const ICON_NAV_EXPLORE_OUTLINE: [VectorIcon; 2] = [
+    stroke24("M 12 3.4 A 8.6 8.6 0 1 1 12 20.6 A 8.6 8.6 0 1 1 12 3.4 Z", 2.05),
+    fill24("M 16.4 7.6 L 13.7 13.7 L 7.6 16.4 L 10.3 10.3 Z"),
+];
+
+const ICON_NAV_EXPLORE_FILLED: [VectorIcon; 1] = [fill24(
+    "M 12 2.6 A 9.4 9.4 0 1 1 12 21.4 A 9.4 9.4 0 1 1 12 2.6 Z M 16.6 7.4 L 10.1 10.1 L 7.4 16.6 L 13.9 13.9 Z",
+)];
+
+const ICON_NAV_LIBRARY_OUTLINE: [VectorIcon; 2] = [
+    stroke24("M 4.4 6 Q 4.4 4.6 5.8 4.6 H 8.6 Q 10 4.6 10 6 V 18.2 Q 10 19.6 8.6 19.6 H 5.8 Q 4.4 19.6 4.4 18.2 Z", 2.0),
+    stroke24("M 13.4 5.5 L 15.8 4.8 Q 17 4.4 17.4 5.6 L 20.4 17.4 Q 20.8 18.6 19.6 19 L 17.2 19.7 Q 16 20.1 15.6 18.9 L 12.6 7.1 Q 12.2 5.9 13.4 5.5 Z", 2.0),
+];
+
+const ICON_NAV_LIBRARY_FILLED: [VectorIcon; 2] = [
+    fill24("M 3.6 5.4 Q 3.6 3.8 5.2 3.8 H 9 Q 10.6 3.8 10.6 5.4 V 18.8 Q 10.6 20.4 9 20.4 H 5.2 Q 3.6 20.4 3.6 18.8 Z"),
+    fill24("M 13.1 4.6 L 16.2 3.8 Q 17.7 3.4 18.1 4.9 L 21.2 17.8 Q 21.6 19.3 20.1 19.7 L 17 20.5 Q 15.5 20.9 15.1 19.4 L 12 6.5 Q 11.6 5 13.1 4.6 Z"),
+];
+
 fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
         IconKey::Gear => &ICON_GEAR,
@@ -358,6 +407,14 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Folder => &ICON_FOLDER,
         IconKey::MiniPlayer => &ICON_MINI_PLAYER,
         IconKey::RestoreWindow => &ICON_RESTORE_WINDOW,
+        IconKey::NavVibeOutline => &ICON_NAV_VIBE_OUTLINE,
+        IconKey::NavVibeFilled => &ICON_NAV_VIBE_FILLED,
+        IconKey::NavHomeOutline => &ICON_NAV_HOME_OUTLINE,
+        IconKey::NavHomeFilled => &ICON_NAV_HOME_FILLED,
+        IconKey::NavExploreOutline => &ICON_NAV_EXPLORE_OUTLINE,
+        IconKey::NavExploreFilled => &ICON_NAV_EXPLORE_FILLED,
+        IconKey::NavLibraryOutline => &ICON_NAV_LIBRARY_OUTLINE,
+        IconKey::NavLibraryFilled => &ICON_NAV_LIBRARY_FILLED,
     }
 }
 
@@ -1474,5 +1531,28 @@ mod tests {
                 .any(|cs| matches!(&cs.shape, egui::Shape::Mesh(_))),
             "rebuilt IconAtlas must emit textured icon mesh on restore"
         );
+    }
+
+    #[test]
+    fn m3e_nav_filled_icons_have_more_ink_than_bold_outlines() {
+        let pairs = [
+            (IconKey::NavVibeOutline, IconKey::NavVibeFilled),
+            (IconKey::NavHomeOutline, IconKey::NavHomeFilled),
+            (IconKey::NavExploreOutline, IconKey::NavExploreFilled),
+            (IconKey::NavLibraryOutline, IconKey::NavLibraryFilled),
+        ];
+        for (outline, filled) in pairs {
+            let ink = |key| -> u64 {
+                rasterize_icon_for_preset(PresetId::Fluent, key, 32)
+                    .pixels
+                    .iter()
+                    .map(|p| u64::from(p.a()))
+                    .sum()
+            };
+            let o = ink(outline);
+            let f = ink(filled);
+            assert!(o > 0, "{outline:?} must rasterize non-zero ink");
+            assert!(f > o, "{filled:?} ({f}) must be heavier than {outline:?} ({o})");
+        }
     }
 }

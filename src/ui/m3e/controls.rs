@@ -1876,11 +1876,66 @@ pub fn m3e_nav_pill_tab_width(ctx: &egui::Context, label: &str, t_active: f32) -
     egui::lerp(COLLAPSED_W..=expanded_w, t)
 }
 
+/// Computes an upward-placed tooltip rect strictly clamped inside `screen_rect.shrink(8.0)`.
+pub fn upward_tooltip_rect(screen_rect: Rect, anchor_rect: Rect, pill_size: Vec2) -> Rect {
+    let bounds = screen_rect.shrink(8.0);
+    let safe_w = pill_size.x.min(bounds.width().max(1.0));
+    let safe_h = pill_size.y.min(bounds.height().max(1.0));
+    let x = (anchor_rect.center().x - safe_w * 0.5)
+        .clamp(bounds.left(), (bounds.right() - safe_w).max(bounds.left()));
+    let y = (anchor_rect.top() - 8.0 - safe_h)
+        .clamp(bounds.top(), (bounds.bottom() - safe_h).max(bounds.top()));
+    Rect::from_min_size(pos2(x, y), vec2(safe_w, safe_h))
+}
+
+/// Paints a crisp M3E tooltip bubble above `anchor_rect` on `M3eLayer::TooltipBubble`.
+pub fn m3e_upward_tooltip_styled(
+    ctx: &egui::Context,
+    anchor_rect: Rect,
+    text: &str,
+    palette: &M3ePalette,
+    mono: bool,
+) -> Rect {
+    let painter = M3eLayer::TooltipBubble.painter(ctx);
+    let font = if mono {
+        font_mono_bold(ctx, 11.5)
+    } else {
+        font_medium(ctx, 12.0)
+    };
+    let fg = palette.inverse_on_surface;
+    let bg = palette.inverse_surface;
+    let galley = painter.layout_no_wrap(text.to_string(), font, fg);
+    let pad_x = if mono { 10.0 } else { 12.0 };
+    let pill_h = if mono { 24.0 } else { 28.0 };
+    let pill_size = vec2((galley.size().x + pad_x * 2.0).ceil(), pill_h);
+    let rect = upward_tooltip_rect(ctx.screen_rect(), anchor_rect, pill_size);
+    let radius = if mono {
+        corner_u8(pill_h * 0.5)
+    } else {
+        CornerRadius::same(8)
+    };
+    painter.rect_filled(rect, radius, bg);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
+    rect
+}
+
+pub fn m3e_upward_tooltip(
+    ctx: &egui::Context,
+    anchor_rect: Rect,
+    text: &str,
+    palette: &M3ePalette,
+) -> Rect {
+    m3e_upward_tooltip_styled(ctx, anchor_rect, text, palette, false)
+}
+
 /// Active-expanded pill navigation tab: icon-only when collapsed, `[icon + label]` when active.
+#[allow(clippy::too_many_arguments)]
 pub fn m3e_nav_pill_tab_label(
     ui: &mut Ui,
-    icon: IconKey,
+    inactive_icon: IconKey,
+    active_icon: IconKey,
     label: &str,
+    tooltip: Option<&str>,
     active: bool,
     t_active: f32,
     palette: &M3ePalette,
@@ -1895,7 +1950,7 @@ pub fn m3e_nav_pill_tab_label(
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if !active || t_col < 0.5 {
-        resp = resp.on_hover_text(label);
+        resp = resp.on_hover_text(tooltip.unwrap_or(label));
     }
 
     if ui.is_rect_visible(rect) {
@@ -1906,7 +1961,12 @@ pub fn m3e_nav_pill_tab_label(
             painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
         }
         let icon_x = egui::lerp(rect.center().x..=(rect.left() + 19.5), t_col);
-        paint_icon(painter, icon, pos2(icon_x, rect.center().y), 15.0, fg);
+        let icon_key = if active || t_col >= 0.5 {
+            active_icon
+        } else {
+            inactive_icon
+        };
+        paint_icon(painter, icon_key, pos2(icon_x, rect.center().y), 16.5, fg);
         if t_col > 0.15 {
             let label_alpha = ((t_col - 0.15) / 0.85).clamp(0.0, 1.0);
             let text_left = rect.left() + 33.0;
@@ -2303,9 +2363,10 @@ fn render_volume_slider_inner(
     let pct_text = format!("{:.0}%", vol * 100.0);
     let pct_galley = ui
         .painter()
-        .layout_no_wrap(pct_text, pct_font, palette.on_surface_variant);
+        .layout_no_wrap(pct_text.clone(), pct_font, palette.on_surface_variant);
     let gap = 6.0;
     let mut full_rect = Rect::NOTHING;
+    let mut hovered_or_dragged = false;
 
     let inner = ui.allocate_ui_with_layout(
         vec2(layout.total_w, 36.0),
@@ -2322,6 +2383,7 @@ fn render_volume_slider_inner(
             };
             let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
             sp_resp = sp_resp.on_hover_cursor(CursorIcon::PointingHand);
+            hovered_or_dragged |= sp_resp.hovered();
             if ui.is_rect_visible(sp_rect) {
                 let sp_alpha = m3e_state_layer_alpha(&sp_resp);
                 if sp_alpha > 0.0 {
@@ -2348,6 +2410,7 @@ fn render_volume_slider_inner(
                 let (track_hit, mut track_resp) =
                     ui.allocate_exact_size(vec2(layout.bar_w, 22.0), Sense::click_and_drag());
                 track_resp = track_resp.on_hover_cursor(CursorIcon::PointingHand);
+                hovered_or_dragged |= track_resp.hovered() || track_resp.dragged();
                 if (track_resp.dragged() || track_resp.clicked()) && track_hit.width() > 1.0 {
                     if let Some(pos) = track_resp.interact_pointer_pos() {
                         next_volume =
@@ -2399,6 +2462,25 @@ fn render_volume_slider_inner(
         },
     );
     let allocated = full_rect.union(inner.response.rect);
+    let now = ui.input(|i| i.time);
+    let badge_id = egui::Id::new(("m3e_vol_pct_badge", ui.id()));
+    let (last_vol, mut wheel_until) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, f64)>(badge_id))
+        .unwrap_or((vol, f64::NEG_INFINITY));
+    let pointer_inside = ui.rect_contains_pointer(allocated);
+    if (vol - last_vol).abs() > 0.001 && (pointer_inside || hovered_or_dragged) {
+        wheel_until = now + 0.9;
+    }
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(badge_id, (vol, wheel_until)));
+    if !layout.show_pct && (hovered_or_dragged || now < wheel_until) {
+        m3e_upward_tooltip_styled(ui.ctx(), allocated, &pct_text, palette, true);
+        if now < wheel_until && !hovered_or_dragged {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64((wheel_until - now).max(0.016)));
+        }
+    }
     if let Some(vw) = volume_wheel {
         vw.rect_target(ui, allocated);
     }
@@ -2907,8 +2989,10 @@ mod tests {
                 let rep = tab.step(true, M3eMotionPreset::Expressive, 1.0 / 60.0);
                 let _r = m3e_nav_pill_tab_label(
                     ui,
-                    IconKey::Home,
+                    IconKey::NavHomeOutline,
+                    IconKey::NavHomeFilled,
                     "Đang phát",
+                    None,
                     true,
                     tab.active_spring.value,
                     &palette,
@@ -2919,6 +3003,46 @@ mod tests {
         });
         assert!(picked_radius.is_none());
         assert!((tab.active_spring.value - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn upward_tooltip_rect_stays_above_anchor_and_clamped_inside_screen_rect() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let anchor = Rect::from_min_size(pos2(1228.0, 740.0), vec2(40.0, 40.0));
+        let tip = upward_tooltip_rect(screen, anchor, vec2(140.0, 28.0));
+        assert!(tip.bottom() <= anchor.top() - 7.5);
+        assert!(screen.shrink(8.0).contains_rect(tip), "tip {tip:?} leaked outside screen");
+    }
+
+    #[test]
+    fn volume_slider_shows_floating_pct_badge_when_narrow_and_hovered() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let run = |events| {
+            let mut r = Rect::NOTHING;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_space(200.0);
+                        let (_, rect) = m3e_pill_volume_slider_fit(ui, 0.72, &palette, 92.0, None);
+                        r = rect;
+                    });
+                },
+            );
+            (out, r)
+        };
+        let (_, vol_rect) = run(Vec::new());
+        let (out, _) = run(vec![egui::Event::PointerMoved(vol_rect.center())]);
+        let has_badge = out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, Shape::Text(t) if t.galley.text() == "72%" && t.pos.y < vol_rect.top())
+        });
+        assert!(has_badge, "narrow hovered volume slider must render 72% floating badge above slider");
     }
 
     #[test]

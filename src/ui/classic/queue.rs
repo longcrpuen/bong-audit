@@ -95,15 +95,46 @@ pub(crate) fn paint_scroll_edge_fades(
     can_scroll_up: bool,
     can_scroll_down: bool,
 ) {
+    paint_scroll_edge_fades_rounded(
+        painter,
+        clip_rect,
+        card_bg,
+        fade_h,
+        can_scroll_up,
+        can_scroll_down,
+        egui::CornerRadius::ZERO,
+    );
+}
+
+/// Same as `paint_scroll_edge_fades`, rounding the bottom seal cap to stay inside rounded drawers/cards.
+pub(crate) fn paint_scroll_edge_fades_rounded(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_h: f32,
+    can_scroll_up: bool,
+    can_scroll_down: bool,
+    bottom_rounding: egui::CornerRadius,
+) {
     const CAP: f32 = 2.0;
     const OUTWARD_SEAL: f32 = 1.5;
     if clip_rect.height() < 2.0 * CAP || !clip_rect.is_positive() || card_bg.a() == 0 {
         return;
     }
     let fade_h = fade_h.min(clip_rect.height() * 0.5);
-    for (active, edge, direction) in [
-        (can_scroll_up, clip_rect.top(), 1.0),
-        (can_scroll_down, clip_rect.bottom(), -1.0),
+    for (active, edge, direction, cap_rounding) in [
+        (can_scroll_up, clip_rect.top(), 1.0, egui::CornerRadius::ZERO),
+        (
+            can_scroll_down,
+            clip_rect.bottom(),
+            -1.0,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: bottom_rounding.sw,
+                se: bottom_rounding.se,
+            },
+        ),
     ] {
         if !active {
             continue;
@@ -113,7 +144,9 @@ pub(crate) fn paint_scroll_edge_fades(
             pos2(clip_rect.left(), edge - OUTWARD_SEAL * direction),
             pos2(clip_rect.right(), cap_end),
         );
-        painter.add(egui::epaint::RectShape::filled(cap, 0, card_bg).with_round_to_pixels(false));
+        painter.add(
+            egui::epaint::RectShape::filled(cap, cap_rounding, card_bg).with_round_to_pixels(false),
+        );
         if fade_h > CAP {
             let mut mesh = egui::Mesh::default();
             let fade_end = edge + fade_h * direction;

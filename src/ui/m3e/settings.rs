@@ -69,7 +69,7 @@ fn group_inner_corner_radius() -> CornerRadius {
     concentric_corner_radius(group_outer_radius_px(), GROUP_PAD_PX)
 }
 
-/// Active tab inside the 4-tab M3E Full Settings view.
+/// Active tab inside the 5-tab M3E Full Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum M3eSettingsTab {
     #[default]
@@ -77,6 +77,7 @@ pub enum M3eSettingsTab {
     Audio,
     Equalizer,
     System,
+    Shortcuts,
 }
 
 /// Persistent UI state for the spring-animated `M3E Studio` Inspector panel.
@@ -101,9 +102,15 @@ pub struct M3eSettingsDrawerState {
     note_widget_switch: ExpressiveSwitchState,
     edit_mode_switch: ExpressiveSwitchState,
     wallpaper_switch: ExpressiveSwitchState,
-    expressive_decor_type_switch: ExpressiveSwitchState,
-    playbar_decor_shapes_switch: ExpressiveSwitchState,
     settings_tab_group: DynamicButtonGroupState,
+    pub arrive_epoch: u64,
+    pub reset_scroll_next_frame: bool,
+    pub recording_hotkey: Option<bong::config::HotkeyAction>,
+    hotkey_conflict_notice: Option<(
+        bong::config::HotkeyAction,
+        bong::config::HotkeyAction,
+        bong::config::HotkeyBinding,
+    )>,
     ui_family_group: DynamicButtonGroupState,
     contrast_group: DynamicButtonGroupState,
     motion_group: DynamicButtonGroupState,
@@ -148,9 +155,11 @@ impl Default for M3eSettingsDrawerState {
             note_widget_switch: ExpressiveSwitchState::default(),
             edit_mode_switch: ExpressiveSwitchState::default(),
             wallpaper_switch: ExpressiveSwitchState::default(),
-            expressive_decor_type_switch: ExpressiveSwitchState::default(),
-            playbar_decor_shapes_switch: ExpressiveSwitchState::default(),
             settings_tab_group: DynamicButtonGroupState::default(),
+            arrive_epoch: 0,
+            reset_scroll_next_frame: false,
+            recording_hotkey: None,
+            hotkey_conflict_notice: None,
             ui_family_group: DynamicButtonGroupState::default(),
             contrast_group: DynamicButtonGroupState::default(),
             motion_group: DynamicButtonGroupState::default(),
@@ -521,9 +530,9 @@ pub fn render_m3e_settings_drawer(
                     se: 0,
                 })
                 .stroke(Stroke::NONE)
-                .inner_margin(Margin { bottom: 12, ..Margin::ZERO })
+                .inner_margin(Margin { bottom: 28, ..Margin::ZERO })
                 .show(ui, |ui| {
-                    let body_size = vec2(sheet_w, (sheet_rect.height() - 12.0).max(0.0));
+                    let body_size = vec2(sheet_w, (sheet_rect.height() - 28.0).max(0.0));
                     ui.set_min_size(body_size);
                     ui.set_max_size(body_size);
 
@@ -619,13 +628,22 @@ pub fn render_m3e_settings_drawer(
                             });
                     });
                     ui.visuals_mut().clip_rect_margin = clip_margin;
-                    crate::ui::classic::queue::paint_scroll_edge_fades(
+                    let can_up = scroll.state.offset.y > 1.0;
+                    let can_down =
+                        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0;
+                    crate::ui::classic::queue::paint_scroll_edge_fades_rounded(
                         ui.painter(),
                         scroll.inner_rect,
                         input.palette.surface_container_low,
                         20.0,
-                        scroll.state.offset.y > 1.0,
-                        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
+                        can_up,
+                        can_down,
+                        CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 0,
+                            se: 0,
+                        },
                     );
                 });
         });
@@ -663,7 +681,48 @@ pub fn render_m3e_full_settings_view(
     let safe_pad_x = controls::optical_safe_pad_x(card_r_px).ceil() as i8;
     let safe_pad_y = controls::optical_safe_pad_y(card_r_px).ceil().max(16.0) as i8;
     let hdr_card_r = controls::corner_u8(card_r_px);
-    let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
+    if drawer_state.active_tab != M3eSettingsTab::Shortcuts {
+        drawer_state.recording_hotkey = None;
+    }
+    let is_recording = drawer_state.recording_hotkey.is_some();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            Id::new(crate::ui::hotkeys::HOTKEY_RECORDING_KEY),
+            is_recording,
+        );
+    });
+    if let Some(target) = drawer_state.recording_hotkey {
+        match crate::ui::hotkeys::capture_binding_from_input(ui.ctx()) {
+            crate::ui::hotkeys::CaptureResult::Cancelled => {
+                drawer_state.recording_hotkey = None;
+                out.needs_repaint = true;
+            }
+            crate::ui::hotkeys::CaptureResult::Captured(binding) => {
+                let swapped = crate::ui::hotkeys::rebind_or_swap(
+                    &mut appearance.m3e.hotkeys,
+                    target,
+                    binding.clone(),
+                );
+                drawer_state.hotkey_conflict_notice =
+                    swapped.map(|other| (target, other, binding));
+                drawer_state.recording_hotkey = None;
+                out.config_changed = true;
+                out.needs_repaint = true;
+            }
+            crate::ui::hotkeys::CaptureResult::None => {}
+        }
+    }
+    // Always stamp arrive group BEFORE ScrollArea so Frame 1 visibility probe never returns None.
+    let arrive_since = crate::ui::arrive::group(
+        ui,
+        (
+            "m3e_full_settings",
+            drawer_state.active_tab,
+            drawer_state.arrive_epoch,
+        ),
+    );
+    let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
+    let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
         Frame::new()
             .inner_margin(Margin {
                 left: 22,
@@ -676,8 +735,6 @@ pub fn render_m3e_full_settings_view(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 14.0;
-                let arrive_since =
-                    crate::ui::arrive::group(ui, ("m3e_full_settings", drawer_state.active_tab));
 
                 crate::ui::arrive::item(ui, arrive_since, 0, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
@@ -700,8 +757,8 @@ pub fn render_m3e_full_settings_view(
                                     egui::Label::new(
                                         RichText::new(tr(
                                             lang,
-                                            "Tùy chỉnh giao diện Bento, âm thanh, equalizer 10 băng tần và hệ thống",
-                                            "Customize Bento studio, audio playback, 10-band equalizer & system",
+                                            "Tùy chỉnh giao diện Bento, âm thanh, equalizer 10 băng tần, hệ thống và phím tắt",
+                                            "Customize Bento studio, audio playback, 10-band equalizer, system & hotkeys",
                                         ))
                                         .font(font_body(ui.ctx(), 13.5))
                                         .color(p.on_surface_variant),
@@ -716,6 +773,7 @@ pub fn render_m3e_full_settings_view(
                             (M3eSettingsTab::Audio, tr(lang, "Âm thanh", "Audio")),
                             (M3eSettingsTab::Equalizer, "Equalizer"),
                             (M3eSettingsTab::System, tr(lang, "Hệ thống", "System")),
+                            (M3eSettingsTab::Shortcuts, tr(lang, "Phím tắt", "Shortcuts")),
                         ];
                         let (picked_tab, tab_rep) = m3e_connected_button_group(
                             ui,
@@ -731,7 +789,14 @@ pub fn render_m3e_full_settings_view(
                         if let Some(next_tab) = picked_tab {
                             if next_tab != drawer_state.active_tab {
                                 drawer_state.active_tab = next_tab;
-                                crate::ui::arrive::page(ui.ctx(), ui.input(|i| i.time));
+                                drawer_state.arrive_epoch =
+                                    drawer_state.arrive_epoch.wrapping_add(1);
+                                drawer_state.reset_scroll_next_frame = true;
+                                crate::ui::arrive::page(
+                                    ui.ctx(),
+                                    ui.input(|i| i.time)
+                                        + drawer_state.arrive_epoch as f64 * 1e-6,
+                                );
                             }
                         }
                     });
@@ -787,7 +852,7 @@ pub fn render_m3e_full_settings_view(
                                         ui.set_width(col_w);
                                         ui.spacing_mut().item_spacing.y = 12.0;
                                         crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
-                                            render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
+                                            render_group_player_and_typography(ui, appearance, &input, &mut out);
                                         });
                                         crate::ui::arrive::item(ui, arrive_since, 2, crate::ui::arrive::RISE, |ui| {
                                             render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
@@ -816,7 +881,7 @@ pub fn render_m3e_full_settings_view(
                                 render_group_color_scheme(ui, appearance, drawer_state, &input, &mut out);
                             });
                             crate::ui::arrive::item(ui, arrive_since, 3, crate::ui::arrive::RISE, |ui| {
-                                render_group_player_and_typography(ui, appearance, drawer_state, &input, &mut out);
+                                render_group_player_and_typography(ui, appearance, &input, &mut out);
                             });
                             crate::ui::arrive::item(ui, arrive_since, 4, crate::ui::arrive::RISE, |ui| {
                                 render_group_bento_color_strategy(ui, appearance, drawer_state, &input, &mut out);
@@ -895,6 +960,16 @@ pub fn render_m3e_full_settings_view(
                                 &mut out,
                             );
                         });
+                    }
+                    M3eSettingsTab::Shortcuts => {
+                        render_settings_shortcuts_tab(
+                            ui,
+                            arrive_since,
+                            appearance,
+                            drawer_state,
+                            &input,
+                            &mut out,
+                        );
                     }
                 }
                 if floating_clearance > 0.0 {
@@ -2200,13 +2275,11 @@ fn render_group_block_decor(
 fn render_group_player_and_typography(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
-    drawer_state: &mut M3eSettingsDrawerState,
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
     let p = input.palette;
     let lang = input.lang;
-    let motion = appearance.m3e.motion_preset;
     inspector_group(ui, p, |ui| {
         group_title(ui, p, tr(lang, "Thanh phát nhạc & Kiểu chữ", "Player Bar & Typography"));
         let gap = 6.0_f32;
@@ -2262,34 +2335,112 @@ fn render_group_player_and_typography(
                 }
             });
         }
-
-        if switch_row(
-            ui,
-            p,
-            tr(lang, "Hình trang trí thanh phát", "Playbar Decor Shapes"),
-            appearance.m3e.playbar_decor_shapes,
-            motion,
-            &mut drawer_state.playbar_decor_shapes_switch,
-            &mut out.needs_repaint,
-        ) {
-            appearance.m3e.playbar_decor_shapes = !appearance.m3e.playbar_decor_shapes;
-            out.config_changed = true;
-        }
-
-        if switch_row(
-            ui,
-            p,
-            tr(lang, "Số vector nghệ thuật (Clock)", "Expressive Decor Type"),
-            appearance.m3e.expressive_decor_type,
-            motion,
-            &mut drawer_state.expressive_decor_type_switch,
-            &mut out.needs_repaint,
-        ) {
-            appearance.m3e.expressive_decor_type = !appearance.m3e.expressive_decor_type;
-            out.config_changed = true;
-        }
     });
     render_group_font_pairing(ui, appearance, input, out);
+}
+
+fn render_settings_shortcuts_tab(
+    ui: &mut Ui,
+    arrive_since: Option<f64>,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    out: &mut M3eSettingsOutput,
+) {
+    use crate::ui::hotkeys::{self, HotkeyCategory};
+
+    let p = input.palette;
+    let lang = input.lang;
+
+    crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
+        inspector_group(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                group_title(ui, p, tr(lang, "Phím tắt bàn phím", "Keyboard Shortcuts"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if tonal_pill_button(
+                        ui,
+                        tr(lang, "Đặt lại mặc định", "Reset to Defaults"),
+                        true,
+                        p.secondary_container,
+                        p.on_secondary_container,
+                        vec2(148.0, 32.0),
+                    ) {
+                        appearance.m3e.hotkeys = bong::config::HotkeyConfig::default();
+                        drawer_state.recording_hotkey = None;
+                        drawer_state.hotkey_conflict_notice = None;
+                        out.config_changed = true;
+                        out.needs_repaint = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "Nhấn vào ô phím để ghi phím mới. Nhấn Esc để hủy. Phím trùng sẽ tự động hoán đổi.",
+                    "Click a keycap to record a new shortcut. Press Esc to cancel. Conflicts swap automatically.",
+                ))
+                .font(font_body(ui.ctx(), 12.5))
+                .color(p.on_surface_variant),
+            );
+            if let Some((target, swapped, ref binding)) = drawer_state.hotkey_conflict_notice {
+                let key_str = hotkeys::format_binding(binding);
+                let msg = format!(
+                    "{}: {} -> {} ({} ↔ {})",
+                    tr(lang, "Đã hoán đổi phím trùng", "Swapped conflicting key"),
+                    key_str,
+                    hotkeys::action_label(lang, target),
+                    hotkeys::action_label(lang, target),
+                    hotkeys::action_label(lang, swapped),
+                );
+                Frame::new()
+                    .fill(p.tertiary_container)
+                    .corner_radius(group_inner_corner_radius())
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(msg)
+                                .font(font_medium(ui.ctx(), 12.0))
+                                .color(p.on_tertiary_container),
+                        );
+                    });
+            }
+        });
+    });
+
+    for (cat_idx, &cat) in HotkeyCategory::ALL.iter().enumerate() {
+        crate::ui::arrive::item(ui, arrive_since, cat_idx + 2, crate::ui::arrive::RISE, |ui| {
+            inspector_group(ui, p, |ui| {
+                group_title(ui, p, cat.label(lang));
+                for &action in hotkeys::actions_in_category(cat) {
+                    let is_rec = drawer_state.recording_hotkey == Some(action);
+                    let key_label = if is_rec {
+                        tr(lang, "Nhấn phím...", "Press keys...").to_string()
+                    } else {
+                        hotkeys::format_action_hotkey(&appearance.m3e.hotkeys, action)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(hotkeys::action_label(lang, action))
+                                .font(font_medium(ui.ctx(), 13.0))
+                                .color(p.on_surface),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (bg, fg) = if is_rec {
+                                (p.primary, p.on_primary)
+                            } else {
+                                (p.surface_container_high, p.on_surface)
+                            };
+                            if tonal_pill_button(ui, &key_label, true, bg, fg, vec2(118.0, 30.0)) {
+                                drawer_state.recording_hotkey =
+                                    if is_rec { None } else { Some(action) };
+                                out.needs_repaint = true;
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
 }
 
 const EQ_BAND_LABELS: [&str; 10] = [
@@ -5244,5 +5395,143 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn studio_drawer_scroll_fade_stays_above_rounded_bottom_left_corner() {
+        let ctx = egui::Context::default();
+        fonts::install_m3e_fonts(&ctx, false, M3eFontPairing::default());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig::default();
+        let mut drawer_state = M3eSettingsDrawerState::default();
+        let mut drawer_rect = Rect::NOTHING;
+        let mut last_frame = egui::FullOutput::default();
+        for i in 0..80 {
+            last_frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(i as f64 * 0.016),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let out = render_m3e_settings_drawer(
+                        ctx,
+                        true,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: 52.0,
+                            bottom_inset: 96.0,
+                            crossfade_ms: 2000,
+                            crossfade_style: CrossfadeStyle::Smooth,
+                            instant_pause: false,
+                        },
+                    );
+                    drawer_rect = out.drawer_rect.unwrap_or(Rect::NOTHING);
+                },
+            );
+        }
+        let fade_bottom = last_frame
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Rect(rs)
+                    if rs.fill == palette.surface_container_low
+                        && rs.rect.left() >= drawer_rect.left() - 0.5
+                        && rs.rect.bottom() > drawer_rect.center().y
+                        && rs.rect.height() <= 6.0 =>
+                {
+                    Some(rs.rect.bottom())
+                }
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        if fade_bottom.is_finite() {
+            assert!(
+                fade_bottom <= drawer_rect.bottom() - 26.0 + 0.5,
+                "bottom scroll cap {fade_bottom} leaked into sw=26 corner of {drawer_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcuts_tab_records_rebinds_swaps_and_resets_defaults() {
+        let ctx = egui::Context::default();
+        fonts::install_m3e_fonts(&ctx, false, M3eFontPairing::default());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let mut appearance = AppearanceConfig::default();
+        let mut drawer_state = M3eSettingsDrawerState {
+            active_tab: M3eSettingsTab::Shortcuts,
+            recording_hotkey: Some(bong::config::HotkeyAction::ToggleM3eStudio),
+            ..Default::default()
+        };
+        let mut changed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = render_m3e_full_settings_view(
+                        ui,
+                        &mut appearance,
+                        &mut drawer_state,
+                        M3eSettingsInput {
+                            palette: &palette,
+                            seed: DEFAULT_M3E_SEED,
+                            lang: AppLanguage::En,
+                            is_dark: true,
+                            edit_mode: false,
+                            wallpaper_loading: false,
+                            wallpaper_error: None,
+                            top_inset: 52.0,
+                            bottom_inset: 96.0,
+                            crossfade_ms: 2000,
+                            crossfade_style: CrossfadeStyle::Smooth,
+                            instant_pause: false,
+                        },
+                        None,
+                    );
+                    changed = out.config_changed;
+                });
+            },
+        );
+        assert!(changed);
+        assert!(drawer_state.recording_hotkey.is_none());
+        assert_eq!(
+            appearance.m3e.hotkeys.binding_for(bong::config::HotkeyAction::ToggleM3eStudio),
+            bong::config::HotkeyBinding::plain("V")
+        );
+        assert_eq!(
+            appearance.m3e.hotkeys.binding_for(bong::config::HotkeyAction::JumpToVibe),
+            bong::config::HotkeyBinding::plain("E")
+        );
     }
 }

@@ -70,8 +70,14 @@ pub(super) fn label(style: ClockStyle) -> &'static str {
     }
 }
 
-pub(super) const fn is_frameless(_style: ClockStyle) -> bool {
-    true
+pub(super) const fn is_frameless(style: ClockStyle) -> bool {
+    matches!(
+        style,
+        ClockStyle::TiltedPill
+            | ClockStyle::LeafCookie12
+            | ClockStyle::KineticWedge
+            | ClockStyle::OrbitalBead
+    )
 }
 
 #[inline]
@@ -377,28 +383,87 @@ fn dual_chamber_tones(palette: &M3ePalette, role: BentoSurfaceRole) -> (Color32,
     light_and_dark(a, b)
 }
 
-/// Returns high-contrast tonal pill inks for frameless clocks rendered directly over the backdrop.
-///
-/// Emits ZERO outer rectangular card fills for any `ClockStyle`.
+/// Paints the full-bleed card surface for card-based clocks (`Pixel2x2`, `CondensedSplit`,
+/// `ChronoEq`, `DualChamber`) directly into `card_rect` with `card_r`.
+/// Frameless clocks paint no outer rectangular box and return high-contrast AA pill inks.
 pub(super) fn paint_card_surface(
-    _painter: &Painter,
-    _card_rect: Rect,
-    _card_r: CornerRadius,
-    _style: ClockStyle,
+    painter: &Painter,
+    card_rect: Rect,
+    card_r: CornerRadius,
+    style: ClockStyle,
     palette: &M3ePalette,
-    _role: BentoSurfaceRole,
+    role: BentoSurfaceRole,
 ) -> CardChromeInks {
-    let pill_bg = unorm_tint(palette.surface_container_high, 0.88);
-    let ink = strong_aa(
-        palette.surface_container_high,
-        palette.on_surface,
-        palette.on_primary_container,
-    );
-    CardChromeInks {
-        date_fg: ink,
-        date_pill_bg: Some(pill_bg),
-        greeting_fg: ink,
-        greeting_pill_bg: Some(pill_bg),
+    match style {
+        ClockStyle::TiltedPill
+        | ClockStyle::LeafCookie12
+        | ClockStyle::KineticWedge
+        | ClockStyle::OrbitalBead => {
+            let pill_bg = unorm_tint(palette.surface_container_high, 0.88);
+            let ink = strong_aa(
+                palette.surface_container_high,
+                palette.on_surface,
+                palette.on_primary_container,
+            );
+            CardChromeInks {
+                date_fg: ink,
+                date_pill_bg: Some(pill_bg),
+                greeting_fg: ink,
+                greeting_pill_bg: Some(pill_bg),
+            }
+        }
+        ClockStyle::Pixel2x2 | ClockStyle::ChronoEq => {
+            let (fill, ink) = if style == ClockStyle::ChronoEq {
+                (palette.surface_container_high, palette.on_surface)
+            } else {
+                let (fill, ink, _) = clock_role_colors(palette, role, false);
+                (fill, ink)
+            };
+            painter.rect_filled(card_rect, card_r, fill);
+            let pill = mix_rgb(fill, ink, 0.10);
+            CardChromeInks {
+                date_fg: ink,
+                date_pill_bg: Some(pill),
+                greeting_fg: ink,
+                greeting_pill_bg: None,
+            }
+        }
+        ClockStyle::CondensedSplit => {
+            let (fill, ink, _) = clock_role_colors(palette, role, true);
+            painter.rect_filled(card_rect, card_r, fill);
+            let pill = mix_rgb(fill, ink, 0.10);
+            CardChromeInks {
+                date_fg: ink,
+                date_pill_bg: Some(pill),
+                greeting_fg: ink,
+                greeting_pill_bg: None,
+            }
+        }
+        ClockStyle::DualChamber => {
+            let (light, dark) = dual_chamber_tones(palette, role);
+            let radii = [
+                f32::from(card_r.nw),
+                f32::from(card_r.ne),
+                f32::from(card_r.se),
+                f32::from(card_r.sw),
+            ];
+            painter.rect_filled(card_rect, card_r, dark);
+            let sx = card_rect.width() / 200.0;
+            let sy = card_rect.height() / 188.0;
+            let clipped =
+                painter.with_clip_rect(card_rect.expand(0.5).intersect(painter.clip_rect()));
+            clipped.add(Shape::mesh(dual_chamber_silhouette().mesh(
+                |p| pos2(card_rect.left() + p.x * sx, card_rect.top() + p.y * sy),
+                &rounded_rect(card_rect, radii),
+                light,
+            )));
+            CardChromeInks {
+                date_fg: dark,
+                date_pill_bg: Some(unorm_tint(light, 0.90)),
+                greeting_fg: light,
+                greeting_pill_bg: Some(unorm_tint(dark, 0.86)),
+            }
+        }
     }
 }
 
@@ -408,10 +473,9 @@ fn pixel(
     aspect: f32,
     time: LocalDateTime,
     palette: &M3ePalette,
-    _role: BentoSurfaceRole,
+    role: BentoSurfaceRole,
 ) {
-    let ink = strong_aa(palette.bg_base, palette.on_surface, palette.on_primary_container);
-    let accent = strong_aa(palette.bg_base, palette.primary, ink);
+    let (_, ink, accent) = clock_role_colors(palette, role, false);
     let hours = format!("{:02}", time.hour);
     let minutes = format!("{:02}", time.minute);
 
@@ -502,10 +566,9 @@ fn condensed_split(
     aspect: f32,
     time: LocalDateTime,
     palette: &M3ePalette,
-    _role: BentoSurfaceRole,
+    role: BentoSurfaceRole,
 ) {
-    let ink = strong_aa(palette.bg_base, palette.on_surface, palette.on_primary_container);
-    let accent = strong_aa(palette.bg_base, palette.primary, ink);
+    let (_, ink, accent) = clock_role_colors(palette, role, true);
     let hour = (time.hour + 11) % 12 + 1;
     let hours = format!("{hour:02}");
     let minutes = format!("{:02}", time.minute);
@@ -942,21 +1005,7 @@ pub(super) fn paint_dual_chamber(
     role: BentoSurfaceRole,
 ) {
     let (light, dark) = dual_chamber_tones(palette, role);
-    let chamber_rect = card;
-    let r = (chamber_rect.width().min(chamber_rect.height()) * 0.32).clamp(12.0, 48.0);
-    let clip = rounded_rect(chamber_rect, [r; 4]);
-    let clipped = painter.with_clip_rect(chamber_rect.expand(0.5).intersect(painter.clip_rect()));
-    clipped.add(Shape::mesh(
-        Polygon::fan(clip.clone(), chamber_rect.center()).mesh(|p| p, &clip, dark),
-    ));
-    let sx = chamber_rect.width() / 200.0;
-    let sy = chamber_rect.height() / 188.0;
-    clipped.add(Shape::mesh(dual_chamber_silhouette().mesh(
-        |p| pos2(chamber_rect.left() + p.x * sx, chamber_rect.top() + p.y * sy),
-        &clip,
-        light,
-    )));
-    let [hours, minutes] = dual_chamber_digit_bounds(bounds.intersect(chamber_rect), chamber_rect);
+    let [hours, minutes] = dual_chamber_digit_bounds(bounds, card);
     if hours.is_positive() && minutes.is_positive() {
         let digits = [(hours, time.hour, dark), (minutes, time.minute, light)];
         let fitted = digits.map(|(rect, value, ink)| {
@@ -1765,7 +1814,7 @@ mod tests {
     }
 
     #[test]
-    fn all_clock_styles_are_frameless_with_aa_chrome_pills() {
+    fn card_and_frameless_clock_styles_match_spec() {
         let ctx = egui::Context::default();
         let palette = super::super::color::generate_palette(
             [185, 216, 156],
@@ -1775,7 +1824,14 @@ mod tests {
         );
         let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 180.0));
         for style in STYLES {
-            assert!(is_frameless(style), "{style:?} must be frameless");
+            let expected_frameless = matches!(
+                style,
+                ClockStyle::TiltedPill
+                    | ClockStyle::LeafCookie12
+                    | ClockStyle::KineticWedge
+                    | ClockStyle::OrbitalBead
+            );
+            assert_eq!(is_frameless(style), expected_frameless, "{style:?}");
             let mut inks = None;
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
@@ -1793,12 +1849,16 @@ mod tests {
                 .iter()
                 .filter(|cs| matches!(cs.shape, Shape::Rect(_)))
                 .count();
-            assert_eq!(rect_count, 0, "{style:?} must emit 0 outer card rects");
-            let inks = inks.unwrap();
-            assert!(inks.date_pill_bg.is_some());
-            assert!(inks.greeting_pill_bg.is_some());
-            assert!(contrast_ratio(palette.surface_container_high, inks.date_fg) >= 4.5);
-            assert!(contrast_ratio(palette.surface_container_high, inks.greeting_fg) >= 4.5);
+            if expected_frameless {
+                assert_eq!(rect_count, 0, "{style:?} must emit 0 outer card rects");
+                let inks = inks.unwrap();
+                assert!(inks.date_pill_bg.is_some());
+                assert!(inks.greeting_pill_bg.is_some());
+                assert!(contrast_ratio(palette.surface_container_high, inks.date_fg) >= 4.5);
+                assert!(contrast_ratio(palette.surface_container_high, inks.greeting_fg) >= 4.5);
+            } else {
+                assert_eq!(rect_count, 1, "{style:?} must paint full-block card surface");
+            }
         }
     }
 }

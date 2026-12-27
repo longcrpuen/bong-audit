@@ -90,6 +90,7 @@ enum SmtcPlaybackStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
+    JumpToVibe,
     TogglePause,
     SeekBackward,
     SeekForward,
@@ -5158,9 +5159,14 @@ impl BongApp {
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, state: &AudioState) {
         let m3e_active = self.is_m3e_active();
+        let hotkey_recording = ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::new(crate::ui::hotkeys::HOTKEY_RECORDING_KEY))
+                .unwrap_or(false)
+        });
         let search_owns_keyboard = self.shell.classic().search_bar.focus_requested
             || (m3e_active && self.m3e_shell.search_pill_had_focus_last_frame());
-        if !search_owns_keyboard
+        if !hotkey_recording
+            && !search_owns_keyboard
             && !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -5192,8 +5198,30 @@ impl BongApp {
             }
         }
 
-        for (action, repeat) in consume_shortcut_actions_with_repeat(ctx, search_owns_keyboard) {
+        let active_hotkeys = self.shell.classic().appearance.m3e.hotkeys.clone();
+        for (action, repeat) in consume_shortcut_actions_with_config(
+            ctx,
+            &active_hotkeys,
+            search_owns_keyboard,
+            hotkey_recording,
+        ) {
             match action {
+                ShortcutAction::JumpToVibe => {
+                    if m3e_active && !repeat {
+                        self.m3e_shell.jump_to_vibe();
+                        self.pending_toggle_fullscreen |= self.window_fullscreen;
+                        self.apply_views_actions(
+                            ctx,
+                            state,
+                            ViewsActions {
+                                close_playlist_page: self.playlist_page.is_some(),
+                                close_artist_page: self.artist_page.is_some(),
+                                ..Default::default()
+                            },
+                        );
+                        ctx.request_repaint();
+                    }
+                }
                 ShortcutAction::ToggleM3eStudio => {
                     if m3e_active && !repeat {
                         self.m3e_shell.toggle_settings();
@@ -6347,8 +6375,8 @@ pub fn build_play_next_queue(
     (out, cur)
 }
 
-/// Consumes in-app transport & search keyboard shortcuts (`Ctrl+K` always available;
-/// Space/Arrow shortcuts suppressed whenever a `TextEdit` holds keyboard focus).
+/// Consumes in-app transport & search keyboard shortcuts (`Ctrl+K` / `F11` always available;
+/// unmodified shortcuts suppressed whenever a `TextEdit` holds keyboard focus or recording is active).
 #[cfg(test)]
 pub fn consume_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
     consume_shortcut_actions_with_repeat(ctx, false)
@@ -6357,44 +6385,52 @@ pub fn consume_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
         .collect()
 }
 
+#[cfg(test)]
 fn consume_shortcut_actions_with_repeat(
     ctx: &egui::Context,
     search_owns_keyboard: bool,
 ) -> Vec<(ShortcutAction, bool)> {
+    consume_shortcut_actions_with_config(
+        ctx,
+        &bong::config::HotkeyConfig::default(),
+        search_owns_keyboard,
+        false,
+    )
+}
+
+fn map_hotkey_action(action: bong::config::HotkeyAction) -> ShortcutAction {
+    use bong::config::HotkeyAction as H;
+    match action {
+        H::JumpToVibe => ShortcutAction::JumpToVibe,
+        H::FocusSearch => ShortcutAction::FocusSearch,
+        H::ToggleFocusView => ShortcutAction::ToggleFocusView,
+        H::ToggleFullscreen => ShortcutAction::ToggleFullscreen,
+        H::ToggleMiniPlayer => ShortcutAction::ToggleMiniPlayer,
+        H::TogglePause => ShortcutAction::TogglePause,
+        H::SeekBackward => ShortcutAction::SeekBackward,
+        H::SeekForward => ShortcutAction::SeekForward,
+        H::PreviousTrack => ShortcutAction::PreviousTrack,
+        H::NextTrack => ShortcutAction::NextTrack,
+        H::VolumeUp => ShortcutAction::VolumeUp,
+        H::VolumeDown => ShortcutAction::VolumeDown,
+        H::ToggleMute => ShortcutAction::ToggleMute,
+        H::ToggleM3eStudio => ShortcutAction::ToggleM3eStudio,
+        H::OpenFullSettings => ShortcutAction::OpenFullSettings,
+        H::ToggleQueue => ShortcutAction::ToggleQueue,
+    }
+}
+
+fn consume_shortcut_actions_with_config(
+    ctx: &egui::Context,
+    hotkeys: &bong::config::HotkeyConfig,
+    search_owns_keyboard: bool,
+    recording: bool,
+) -> Vec<(ShortcutAction, bool)> {
+    if recording {
+        return Vec::new();
+    }
     let mut actions = Vec::new();
-    let wants_kb = ctx.wants_keyboard_input();
-
     ctx.input_mut(|i| {
-        let arrow_left_repeat = i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: egui::Key::ArrowLeft,
-                    pressed: true,
-                    repeat: true,
-                    ..
-                }
-            )
-        });
-        let arrow_right_repeat = i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: egui::Key::ArrowRight,
-                    pressed: true,
-                    repeat: true,
-                    ..
-                }
-            )
-        });
-
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::F11) {
-            actions.push((ShortcutAction::ToggleFullscreen, false));
-        }
-        let focus_search = i.consume_key(egui::Modifiers::CTRL, egui::Key::K);
-        if focus_search {
-            actions.push((ShortcutAction::FocusSearch, false));
-        }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals)
             || i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
         {
@@ -6406,56 +6442,12 @@ fn consume_shortcut_actions_with_repeat(
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
             actions.push((ShortcutAction::ZoomReset, false));
         }
-        if wants_kb || search_owns_keyboard || focus_search {
-            return;
-        }
-        for (key, action) in [
-            (egui::Key::E, ShortcutAction::ToggleM3eStudio),
-            (egui::Key::Comma, ShortcutAction::OpenFullSettings),
-        ] {
-            let first_press = i.events.iter().any(|event| matches!(
-                event,
-                egui::Event::Key { key: pressed_key, pressed: true, repeat: false, modifiers, .. }
-                    if *pressed_key == key && modifiers.matches_logically(egui::Modifiers::CTRL)
-            ));
-            if i.consume_key(egui::Modifiers::CTRL, key) {
-                actions.push((action, !first_press));
-            }
-        }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::M) {
-            actions.push((ShortcutAction::ToggleMiniPlayer, false));
-        }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowLeft) {
-            actions.push((ShortcutAction::PreviousTrack, false));
-        }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowRight) {
-            actions.push((ShortcutAction::NextTrack, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-            actions.push((ShortcutAction::TogglePause, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
-            actions.push((ShortcutAction::SeekBackward, arrow_left_repeat));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
-            actions.push((ShortcutAction::SeekForward, arrow_right_repeat));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-            actions.push((ShortcutAction::VolumeUp, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-            actions.push((ShortcutAction::VolumeDown, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::M) {
-            actions.push((ShortcutAction::ToggleMute, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::Q) {
-            actions.push((ShortcutAction::ToggleQueue, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::F) {
-            actions.push((ShortcutAction::ToggleFocusView, false));
-        }
     });
+    for (hk, repeat) in
+        crate::ui::hotkeys::consume_hotkey_actions(ctx, hotkeys, search_owns_keyboard, recording)
+    {
+        actions.push((map_hotkey_action(hk), repeat));
+    }
     actions
 }
 
@@ -6786,9 +6778,10 @@ mod tests {
     #[test]
     fn studio_and_settings_shortcuts_respect_keyboard_focus_and_ignore_auto_repeat() {
         let ctx = egui::Context::default();
-        for (key, action) in [
-            (egui::Key::E, ShortcutAction::ToggleM3eStudio),
-            (egui::Key::Comma, ShortcutAction::OpenFullSettings),
+        for (key, modifiers, action) in [
+            (egui::Key::E, egui::Modifiers::NONE, ShortcutAction::ToggleM3eStudio),
+            (egui::Key::Backtick, egui::Modifiers::CTRL, ShortcutAction::OpenFullSettings),
+            (egui::Key::V, egui::Modifiers::NONE, ShortcutAction::JumpToVibe),
         ] {
             for (repeat, search_owns_keyboard, text_focus) in [
                 (false, false, false),
@@ -6799,7 +6792,7 @@ mod tests {
                 let raw = egui::RawInput {
                     events: vec![egui::Event::Key {
                         key, physical_key: None, pressed: true, repeat,
-                        modifiers: egui::Modifiers::CTRL,
+                        modifiers,
                     }],
                     ..Default::default()
                 };
@@ -6819,7 +6812,6 @@ mod tests {
                             assert!(actions.is_empty());
                             assert!(ctx.input(|input| input.key_pressed(key)));
                         } else {
-                            // egui infers repeat from its held-key state.
                             assert_eq!(actions, [(action, repeat)]);
                         }
                     });
@@ -6962,9 +6954,9 @@ mod tests {
         assert_eq!(
             mqf_unfocused,
             vec![
+                ShortcutAction::ToggleFocusView,
                 ShortcutAction::ToggleMute,
                 ShortcutAction::ToggleQueue,
-                ShortcutAction::ToggleFocusView,
             ]
         );
 

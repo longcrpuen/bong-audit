@@ -3,6 +3,7 @@ pub mod artwork;
 pub mod classic;
 pub mod color;
 pub mod fonts;
+pub mod hotkeys;
 pub mod i18n;
 pub mod m3e;
 pub mod row_drag;
