@@ -535,7 +535,7 @@ pub fn render_m3e_settings_drawer(
 
                     render_drawer_header(ui, input.palette, input.lang, &mut out);
 
-                    let scroll = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                    let _ = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
                         let right_pad =
                             (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
@@ -627,22 +627,6 @@ pub fn render_m3e_settings_drawer(
                                 }
                             });
                     });
-                    let mut fade_bounds = scroll.inner_rect;
-                    fade_bounds.max.x -= DRAWER_SCROLLBAR_GUTTER_PX;
-                    fade_bounds = fade_bounds.intersect(ui.clip_rect());
-                    if fade_bounds.is_positive() {
-                        let offset = scroll.state.offset.y;
-                        let show_top = offset > 1.0;
-                        let show_bottom = scroll.content_size.y > offset + fade_bounds.height() + 1.0;
-                        controls::paint_scroll_edge_fades_for_state(
-                            &ui.painter().with_clip_rect(fade_bounds),
-                            fade_bounds,
-                            input.palette.surface_container_low,
-                            20.0,
-                            show_top,
-                            show_bottom,
-                        );
-                    }
                 });
         });
 
@@ -679,7 +663,7 @@ pub fn render_m3e_full_settings_view(
     let safe_pad_x = controls::optical_safe_pad_x(card_r_px).ceil() as i8;
     let safe_pad_y = controls::optical_safe_pad_y(card_r_px).ceil().max(16.0) as i8;
     let hdr_card_r = controls::corner_u8(card_r_px);
-    let scroll = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
+    let _ = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", false, |ui| {
         Frame::new()
             .inner_margin(Margin {
                 left: 22,
@@ -975,22 +959,6 @@ pub fn render_m3e_full_settings_view(
                 }
             });
     });
-    let mut fade_bounds = scroll.inner_rect;
-    fade_bounds.max.x -= 12.0;
-    fade_bounds = fade_bounds.intersect(ui.clip_rect());
-    if fade_bounds.is_positive() {
-        let offset = scroll.state.offset.y;
-        let show_top = offset > 1.0;
-        let show_bottom = scroll.content_size.y > offset + fade_bounds.height() + 1.0;
-        controls::paint_scroll_edge_fades_for_state(
-            &ui.painter().with_clip_rect(fade_bounds),
-            fade_bounds,
-            p.bg_base,
-            22.0,
-            show_top,
-            show_bottom,
-        );
-    }
 
     out
 }
@@ -1959,7 +1927,7 @@ fn render_group_color_scheme(
                     let active = appearance.m3e.color_scheme == scheme;
                     let name = m3e_scheme_label(input.lang, scheme);
                     let (rect, response) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand);
                     if ui.is_rect_visible(rect) {
                         let tones = swatches[idx];
                         let (label_pos, galley) = swatch_label(ui.painter(), rect, name, false);
@@ -2008,7 +1976,7 @@ fn render_group_clock_styles(
                     let selected = appearance.m3e.clock_style == style;
                     let name = clock::label(style);
                     let (rect, response) = ui.allocate_exact_size(vec2(width, 112.0), Sense::click());
-                    let response = response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(name);
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand);
                     if ui.is_rect_visible(rect) {
                         let rounding = CornerRadius::same(20);
                         ui.painter().rect_filled(rect, rounding, palette.surface_container_low);

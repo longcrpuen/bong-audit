@@ -14,12 +14,14 @@ use std::sync::OnceLock;
 use bong::config::{AppLanguage, BlockDecorMode, M3eConfig, PlayerSurfaceBgMode};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, pos2, vec2};
 
-use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
+use crate::ui::artwork::ArtworkCache;
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::i18n::tr;
 use crate::ui::m3e::art_geometry::{AA_FEATHER_PX, PathSegment, Polygon, rounded_rect, sample_path};
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio, extract_dominant_seed};
-use crate::ui::m3e::shapes::{M3eShapeKind, paint_rounded_clipped_shape_rotated};
+use crate::ui::m3e::shapes::{
+    M3eShapeKind, paint_opaque_hct_backdrop, paint_rounded_clipped_shape_rotated,
+};
 
 /// Curated smooth cubic `MaterialShape` pool used in `BlockDecorMode::Random`.
 pub const BLOCK_DECOR_SHAPE_POOL: [M3eShapeKind; 16] = [
@@ -230,15 +232,16 @@ pub fn paint_resolved_block_decor(
     );
 }
 
-/// Resolves the 3 clipped playbar decor meshes, preserving exact palette tint roles
-/// (`primary 0.065`, `tertiary 0.055`, `secondary 0.05`).
+/// Resolves the 2 clipped playbar decor meshes (right-side ghost cookie removed so
+/// right-side playbar buttons stay completely unobstructed), preserving palette tint roles
+/// (`primary 0.065`, `secondary 0.05`).
 pub fn resolve_playbar_decor_specs(
     left_host: Rect,
     right_host: Rect,
     mode: BlockDecorMode,
     seed: u64,
     palette: &M3ePalette,
-) -> [(M3eShapeKind, Rect, f32, Color32, Rect); 3] {
+) -> [(M3eShapeKind, Rect, f32, Color32, Rect); 2] {
     let canonical = [
         (
             M3eShapeKind::SoftBurst,
@@ -249,16 +252,6 @@ pub fn resolve_playbar_decor_specs(
             0.22_f32,
             unorm_tint(palette.primary, 0.065),
             left_host,
-        ),
-        (
-            M3eShapeKind::Cookie9,
-            Rect::from_center_size(
-                pos2(right_host.right() - 62.0, right_host.top() + 10.0),
-                vec2(88.0, 88.0),
-            ),
-            -0.31_f32,
-            unorm_tint(palette.tertiary, 0.055),
-            right_host,
         ),
         (
             M3eShapeKind::Clover4,
@@ -277,12 +270,11 @@ pub fn resolve_playbar_decor_specs(
     }
 
     let specs = [
-        ("playbar_0", left_host, 92.0_f32, canonical[0].3),
-        ("playbar_1", right_host, 88.0_f32, canonical[1].3),
-        ("playbar_2", right_host, 70.0_f32, canonical[2].3),
+        ("playbar_0", left_host, 92.0_f32, canonical[0].3, false),
+        ("playbar_2", right_host, 70.0_f32, canonical[1].3, true),
     ];
 
-    specs.map(|(block_id, host, size, color)| {
+    specs.map(|(block_id, host, size, color, clamp_left_half)| {
         let mut rng = fnv1a_block_seed(block_id, seed);
         let shape = BLOCK_DECOR_SHAPE_POOL
             [(splitmix_next(&mut rng) as usize) % BLOCK_DECOR_SHAPE_POOL.len()];
@@ -291,8 +283,13 @@ pub fn resolve_playbar_decor_specs(
         let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
         let (nx, ny) = anchor.normalized_center(flip_edge_left);
         let rot = (splitmix_f32(&mut rng) - 0.5) * 1.1;
+        let max_offset_x = if clamp_left_half {
+            (host.width() * 0.42).max(28.0)
+        } else {
+            (host.width() - 28.0).max(28.0)
+        };
         let center = pos2(
-            host.left() + (host.width() * nx).clamp(28.0, (host.width() - 28.0).max(28.0)),
+            host.left() + (host.width() * nx).clamp(28.0, max_offset_x),
             host.top() + host.height() * ny,
         );
         (
@@ -512,165 +509,33 @@ pub fn extract_cover_seed_from_artwork(artwork: &ArtworkCache, cover_url: &str) 
         .map(|c| [c.r(), c.g(), c.b()])
 }
 
-/// Returns `true` when `color` falls in a muddy skin-tone / desaturated brown range in OKLCH space.
-pub(crate) fn is_muddy_brown_tone(color: Color32) -> bool {
-    let (l, c, h_raw) = rgb_to_oklch(color.r(), color.g(), color.b());
-    let h = h_raw.rem_euclid(360.0);
-    (20.0..=75.0).contains(&h) && ((c < 0.14 && l < 0.62) || c < 0.085)
+/// Deterministic seed from `(primary, secondary, tertiary, horizontal)` for opaque HCT album art backdrop.
+fn album_art_backdrop_seed(art_palette: &M3ePalette, horizontal: bool) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64;
+    for c in [art_palette.primary, art_palette.secondary, art_palette.tertiary] {
+        for b in c.to_array() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    if horizontal {
+        h ^= 0xA5A5_5A5A_1234_5678;
+    }
+    if h == 0 { 1 } else { h }
 }
 
-/// Filters out muddy brown / near-neutral album-art tones, shifting or falling back cleanly
-/// to a harmonious tonal container role while preserving zero-blur D3D11 UNORM safety.
-pub(crate) fn sanitize_album_wave_tone(
-    candidate: Color32,
-    fallback: Color32,
-    is_dark: bool,
-) -> Color32 {
-    let (l, c, h_raw) = rgb_to_oklch(candidate.r(), candidate.g(), candidate.b());
-    if !is_muddy_brown_tone(candidate) && c >= 0.025 {
-        return candidate;
-    }
-    let (fl, fc, fh_raw) = rgb_to_oklch(fallback.r(), fallback.g(), fallback.b());
-    if !is_muddy_brown_tone(fallback) && fc >= 0.03 {
-        let target_l = if is_dark { fl.clamp(0.28, 0.56) } else { fl.clamp(0.62, 0.86) };
-        return oklch_to_color(target_l, fc.max(0.08), fh_raw.rem_euclid(360.0));
-    }
-    // Shift away from the muddy warm-brown band into a crisp cool-violet/indigo tonal wave.
-    let base_h = if (20.0..=75.0).contains(&h_raw.rem_euclid(360.0)) {
-        265.0
-    } else {
-        fh_raw.rem_euclid(360.0)
-    };
-    let target_l = if is_dark {
-        l.clamp(0.32, 0.56)
-    } else {
-        l.clamp(0.64, 0.84)
-    };
-    oklch_to_color(target_l, c.clamp(0.09, 0.16), base_h)
-}
-
-/// Pure-tonal dynamic album-art backdrop built from layered M3E Expressive curved wave ribbons
-/// over an opaque `surface_container_low` base + readability scrim (zero blur, UNORM-safe).
-/// Supports both Focus View (`!horizontal`) and Mini Player (`horizontal`).
+/// 100% opaque HCT Bản 1 album-art backdrop shared by Focus View (`!horizontal`)
+/// and Mini Player (`horizontal`). Zero semi-transparent fills, zero scrim, zero blur.
 pub fn paint_album_art_tonal_backdrop(
     painter: &Painter,
     rect: Rect,
     rounding: CornerRadius,
     art_palette: &M3ePalette,
-    is_dark: bool,
+    _is_dark: bool,
     horizontal: bool,
 ) {
-    if !rect.is_positive() {
-        return;
-    }
-    let clipped = painter.with_clip_rect(rect);
-    clipped.rect_filled(rect, rounding, art_palette.surface_container_low);
-
-    let wave_primary = sanitize_album_wave_tone(
-        art_palette.primary_container,
-        art_palette.primary,
-        is_dark,
-    );
-    let wave_secondary = sanitize_album_wave_tone(
-        art_palette.secondary_container,
-        art_palette.primary_container,
-        is_dark,
-    );
-    let wave_accent = sanitize_album_wave_tone(
-        art_palette.primary,
-        art_palette.secondary_container,
-        is_dark,
-    );
-
-    let clip = rounded_rect(
-        rect,
-        [rounding.nw, rounding.ne, rounding.se, rounding.sw].map(f32::from),
-    );
-    let w = rect.width();
-    let h = rect.height();
-    let pt = |nx: f32, ny: f32| [rect.left() + nx * w, rect.top() + ny * h];
-    use PathSegment::{Cubic, Line};
-
-    let (waves, alphas): ([Polygon; 3], [f32; 3]) = if horizontal {
-        (
-            [
-                // Upper sweeping ribbon
-                Polygon::new(sample_path(
-                    pt(-0.04, 0.36),
-                    &[
-                        Cubic(pt(0.24, 0.08), pt(0.56, 0.56), pt(1.04, 0.16)),
-                        Line(pt(1.04, -0.04)),
-                        Line(pt(-0.04, -0.04)),
-                    ],
-                )),
-                // Mid flowing aurora band
-                Polygon::new(sample_path(
-                    pt(-0.04, 0.68),
-                    &[
-                        Cubic(pt(0.28, 0.34), pt(0.62, 0.86), pt(1.04, 0.44)),
-                        Line(pt(1.04, 1.04)),
-                        Line(pt(-0.04, 1.04)),
-                    ],
-                )),
-                // Lower soft crest wave
-                Polygon::new(sample_path(
-                    pt(0.18, 1.04),
-                    &[
-                        Cubic(pt(0.42, 0.66), pt(0.76, 0.92), pt(1.04, 0.62)),
-                        Line(pt(1.04, 1.04)),
-                    ],
-                )),
-            ],
-            if is_dark { [0.34, 0.24, 0.18] } else { [0.28, 0.20, 0.15] },
-        )
-    } else {
-        (
-            [
-                // Upper-right sweeping organic aurora
-                Polygon::new(sample_path(
-                    pt(-0.04, 0.24),
-                    &[
-                        Cubic(pt(0.22, 0.46), pt(0.56, 0.06), pt(1.04, 0.34)),
-                        Line(pt(1.04, -0.04)),
-                        Line(pt(-0.04, -0.04)),
-                    ],
-                )),
-                // Mid-canvas flowing ribbon
-                Polygon::new(sample_path(
-                    pt(-0.04, 0.66),
-                    &[
-                        Cubic(pt(0.26, 0.34), pt(0.64, 0.78), pt(1.04, 0.48)),
-                        Line(pt(1.04, 1.04)),
-                        Line(pt(-0.04, 1.04)),
-                    ],
-                )),
-                // Lower grounded tonal hill wave
-                Polygon::new(sample_path(
-                    pt(-0.04, 0.84),
-                    &[
-                        Cubic(pt(0.32, 0.56), pt(0.68, 0.98), pt(1.04, 0.70)),
-                        Line(pt(1.04, 1.04)),
-                        Line(pt(-0.04, 1.04)),
-                    ],
-                )),
-            ],
-            if is_dark { [0.36, 0.24, 0.18] } else { [0.30, 0.20, 0.14] },
-        )
-    };
-
-    let colors = [wave_primary, wave_secondary, wave_accent];
-    for ((poly, col), alpha) in waves.into_iter().zip(colors).zip(alphas) {
-        let mesh = poly.mesh(|p| p, &clip, unorm_tint(col, alpha));
-        clipped.add(Shape::mesh(mesh));
-    }
-
-    // Subtle tonal readability scrim so text stays >= 4.5:1 and controls >= 3:1.
-    let scrim_alpha = if is_dark { 0.20 } else { 0.14 };
-    clipped.rect_filled(
-        rect,
-        rounding,
-        unorm_tint(art_palette.surface_container_low, scrim_alpha),
-    );
+    let seed = album_art_backdrop_seed(art_palette, horizontal);
+    paint_opaque_hct_backdrop(painter, rect, rounding, art_palette, seed);
 }
 
 /// Short localized label for `PlayerSurfaceBgMode` pills and segmented buttons.
@@ -893,18 +758,23 @@ mod tests {
         let right = Rect::from_min_size(pos2(440.0, 0.0), vec2(620.0, 74.0));
         let def = resolve_playbar_decor_specs(left, right, BlockDecorMode::Default, 0, &pal);
         assert_eq!(def[0].0, M3eShapeKind::SoftBurst);
-        assert_eq!(def[1].0, M3eShapeKind::Cookie9);
-        assert_eq!(def[2].0, M3eShapeKind::Clover4);
+        assert_eq!(def[1].0, M3eShapeKind::Clover4);
         assert_eq!(def[0].3, unorm_tint(pal.primary, 0.065));
-        assert_eq!(def[1].3, unorm_tint(pal.tertiary, 0.055));
-        assert_eq!(def[2].3, unorm_tint(pal.secondary, 0.05));
+        assert_eq!(def[1].3, unorm_tint(pal.secondary, 0.05));
+        assert!(
+            def[1].1.center().x <= right.left() + right.width() * 0.42 + 0.5,
+            "right-side playbar button zone must remain clear of ghost cookie"
+        );
 
         let mut seen = HashSet::new();
         for seed in 1..20_u64 {
             let r = resolve_playbar_decor_specs(left, right, BlockDecorMode::Random, seed, &pal);
             assert_eq!(r[0].3, def[0].3);
             assert_eq!(r[1].3, def[1].3);
-            assert_eq!(r[2].3, def[2].3);
+            assert!(
+                r[1].1.center().x <= right.left() + right.width() * 0.42 + 0.5,
+                "random playbar decor must stay clear of right-side playbar buttons"
+            );
             seen.insert((r[0].0, r[0].1.center().x.round() as i32));
         }
         assert!(seen.len() >= 8);
@@ -916,6 +786,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0));
         for is_dark in [true, false] {
             let pal = sample_palette(is_dark);
+            let expected_base = crate::ui::m3e::shapes::opaque_backdrop_base(&pal, is_dark);
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 paint_album_art_tonal_backdrop(
@@ -928,7 +799,7 @@ mod tests {
                 );
             });
             assert!(out.shapes.iter().any(|cs| {
-                matches!(&cs.shape, Shape::Rect(r) if r.fill == pal.surface_container_low && r.fill.a() == 255)
+                matches!(&cs.shape, Shape::Rect(r) if r.fill == expected_base && r.fill.a() == 255)
             }));
             let mesh_count = out
                 .shapes
@@ -936,28 +807,14 @@ mod tests {
                 .filter(|cs| matches!(&cs.shape, Shape::Mesh(_)))
                 .count();
             assert!(
-                mesh_count >= 3,
-                "expected >= 3 layered wave meshes, got {mesh_count}"
+                mesh_count >= 7,
+                "expected >= 7 opaque Bản 1 wave/shape meshes, got {mesh_count}"
             );
         }
     }
 
     #[test]
     fn album_art_tonal_filter_rejects_muddy_brown_and_keeps_layered_waves_clipped() {
-        let fallback = Color32::from_rgb(80, 110, 210);
-        for brown in [
-            Color32::from_rgb(0x7A, 0x55, 0x3B),
-            Color32::from_rgb(0x8C, 0x62, 0x48),
-            Color32::from_rgb(0x6E, 0x4D, 0x38),
-        ] {
-            assert!(is_muddy_brown_tone(brown), "{brown:?} should be detected as muddy brown");
-            let sanitized = sanitize_album_wave_tone(brown, fallback, true);
-            assert!(
-                !is_muddy_brown_tone(sanitized),
-                "sanitized tone {sanitized:?} must not stay muddy brown"
-            );
-        }
-
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(364.0, 116.0));
         let rounding = CornerRadius::same(24);
@@ -967,6 +824,10 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
+        let base = crate::ui::m3e::shapes::opaque_backdrop_base(&pal, true);
+        let (_, base_chroma, _) = crate::ui::artwork::rgb_to_oklch(base.r(), base.g(), base.b());
+        assert!(base_chroma <= 0.016, "brown seed must resolve to low-chroma base, got {base_chroma}");
+
         for horizontal in [false, true] {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
@@ -980,9 +841,14 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert!(meshes.len() >= 3, "horizontal={horizontal}: expected >= 3 wave meshes");
+            assert!(meshes.len() >= 7, "horizontal={horizontal}: expected >= 7 opaque meshes");
             for m in meshes {
                 for v in &m.vertices {
+                    assert!(
+                        v.color.a() == 255 || v.color == Color32::TRANSPARENT,
+                        "album art backdrop must be 100% opaque, got {:?}",
+                        v.color
+                    );
                     let sdf = rounded_rect_sdf_per_corner(rect, rounding, v.pos);
                     assert!(sdf <= 2.5, "wave vertex {:?} leaked past rounding (sdf={sdf})", v.pos);
                 }

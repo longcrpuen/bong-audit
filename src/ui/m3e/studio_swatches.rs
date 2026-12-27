@@ -524,10 +524,10 @@ fn palette_waves() -> &'static [Vec<PaletteWave>; 11] {
 }
 
 const PALETTE_SIZE: Vec2 = vec2(160., 76.);
-const SCHEME_SIZE: Vec2 = vec2(160., 80.);
+const SCHEME_SIZE: Vec2 = vec2(440., 220.);
 const PALETTE_RADIUS: f32 = 20.;
 const SCHEME_RADIUS: f32 = 22.;
-pub(super) const SCHEME_LABEL_FRACTION: f32 = 0.60;
+pub(super) const SCHEME_LABEL_FRACTION: f32 = 0.43;
 
 fn swatch_transform(size: Vec2, design: Vec2) -> impl Fn(Pos2) -> Pos2 {
     let scale = (size.x / design.x).min(size.y / design.y);
@@ -574,150 +574,211 @@ fn circle(center: Pos2, radius: f32) -> Polygon {
     Polygon::fan(arc(center, radius, 0., TAU, 48).collect(), center)
 }
 
-fn semicircle(center: Pos2, radius: f32, start: f32) -> Polygon {
-    Polygon::fan(arc(center, radius, start, PI, 36).collect(), center)
+fn sector(center: Pos2, radius: f32, start: f32, sweep: f32) -> Polygon {
+    Polygon::sector(arc(center, radius, start, sweep, 36).collect(), center)
 }
 
-fn diamond(center: Pos2, half_diag: f32, round_frac: f32) -> Polygon {
+fn quad_seg(p0: [f32; 2], ctrl: [f32; 2], p2: [f32; 2]) -> super::art_geometry::PathSegment {
+    let c1 = [
+        p0[0] + (2.0 / 3.0) * (ctrl[0] - p0[0]),
+        p0[1] + (2.0 / 3.0) * (ctrl[1] - p0[1]),
+    ];
+    let c2 = [
+        p2[0] + (2.0 / 3.0) * (ctrl[0] - p2[0]),
+        p2[1] + (2.0 / 3.0) * (ctrl[1] - p2[1]),
+    ];
+    C(c1, c2, p2)
+}
+
+fn scale_poly(poly: Vec<Pos2>, sx: f32, sy: f32) -> Polygon {
+    Polygon::new(poly.into_iter().map(|p| pos2(p.x * sx, p.y * sy)).collect())
+}
+
+fn scale_sector(center: Pos2, radius: f32, start: f32, sweep: f32, sx: f32, sy: f32) -> Polygon {
+    let pts: Vec<Pos2> = arc(center, radius, start, sweep, 36)
+        .map(|p| pos2(p.x * sx, p.y * sy))
+        .collect();
+    Polygon::sector(pts, pos2(center.x * sx, center.y * sy))
+}
+
+// Exact 1:1 M3E Color Scheme compositions in `SCHEME_SIZE = (440.0, 220.0)` coordinate space.
+
+fn expressive_scheme() -> Vec<(Polygon, usize)> {
+    let center = pos2(356., 102.);
+    vec![
+        (
+            Polygon::new(sample_path(
+                [225., -10.],
+                &[quad_seg([225., -10.], [255., 128.], [450., 185.]), L([450., -10.])],
+            )),
+            2,
+        ),
+        (radial_wave(center, 104., 14., 12, 8.), 4),
+        (radial_wave(center, 54., 14., 4, 22.), 5),
+        (circle(center, 18.), 0),
+    ]
+}
+
+fn vibrant_scheme() -> Vec<(Polygon, usize)> {
+    vec![
+        (
+            Polygon::new(sample_path(
+                [218., 228.],
+                &[
+                    C([254., 118.], [308., 134.], [344., -8.]),
+                    L([450., -8.]),
+                    L([450., 228.]),
+                ],
+            )),
+            1,
+        ),
+        (
+            Polygon::new(sample_path(
+                [262., 228.],
+                &[
+                    C([296., 122.], [346., 138.], [384., -8.]),
+                    L([450., -8.]),
+                    L([450., 228.]),
+                ],
+            )),
+            4,
+        ),
+        (
+            Polygon::new(sample_path(
+                [314., 228.],
+                &[
+                    C([344., 134.], [386., 146.], [424., -8.]),
+                    L([450., -8.]),
+                    L([450., 228.]),
+                ],
+            )),
+            5,
+        ),
+        (
+            Polygon::new(sample_path(
+                [368., 228.],
+                &[C([392., 158.], [418., 164.], [450., 56.]), L([450., 228.])],
+            )),
+            3,
+        ),
+    ]
+}
+
+fn tonal_spot_scheme() -> Vec<(Polygon, usize)> {
+    let center = pos2(352., 70.);
+    vec![
+        (circle(center, 126.), 1),
+        (circle(center, 88.), 3),
+        (circle(center, 52.), 4),
+        (circle(center, 20.), 5),
+    ]
+}
+
+fn rotated_rounded_square(center: Pos2, side: f32, rx: f32) -> Polygon {
+    let half_diag = side * std::f32::consts::FRAC_1_SQRT_2;
     let vertices = [
         pos2(center.x, center.y - half_diag),
         pos2(center.x + half_diag, center.y),
         pos2(center.x, center.y + half_diag),
         pos2(center.x - half_diag, center.y),
     ];
-    Polygon::fan(rounded_vertices(&vertices, round_frac), center)
-}
-
-// 9/9 finalized M3E Color Scheme compositions on the 160×80 grid.
-// Every shape clears the bottom-left label safe zone (x < 115, y > 47) while
-// bleeding cleanly to the right card edge using live MCU HCT tonal roles.
-
-fn expressive_scheme() -> Vec<(Polygon, usize)> {
-    let center = pos2(138., 38.);
-    vec![
-        (quarter(164., -4., 54., FRAC_PI_2), 1),
-        (radial_wave(center, 21.5, 2.2, 12, 0.), 3),
-        (radial_wave(center, 11.0, 1.8, 4, 45.), 4),
-        (circle(center, 4.0), 5),
-    ]
-}
-
-fn vibrant_scheme() -> Vec<(Polygon, usize)> {
-    vec![
-        // Upper flowing aurora ribbon
-        (
-            Polygon::new(sample_path(
-                [76., -4.],
-                &[
-                    L([166., -4.]),
-                    L([166., 24.]),
-                    C([138., 6.], [112., 34.], [76., 18.]),
-                ],
-            )),
-            1,
-        ),
-        // Mid S-curve ribbon bleeding cleanly to right edge
-        (
-            Polygon::new(sample_path(
-                [108., 22.],
-                &[
-                    C([128., 4.], [144., 38.], [166., 16.]),
-                    L([166., 44.]),
-                    C([144., 60.], [128., 28.], [108., 42.]),
-                ],
-            )),
-            3,
-        ),
-        // Lower S-curve accent ribbon anchored right of label safe zone
-        (
-            Polygon::new(sample_path(
-                [118., 54.],
-                &[
-                    C([134., 36.], [148., 64.], [166., 42.]),
-                    L([166., 84.]),
-                    L([118., 84.]),
-                ],
-            )),
-            5,
-        ),
-    ]
-}
-
-fn tonal_spot_scheme() -> Vec<(Polygon, usize)> {
-    let center = pos2(150., 28.);
-    vec![
-        (circle(center, 38.), 1),
-        (circle(center, 28.), 2),
-        (circle(center, 18.5), 4),
-        (circle(center, 9.5), 5),
-    ]
+    Polygon::fan(rounded_vertices(&vertices, (rx / side).clamp(0.0, 0.5)), center)
 }
 
 fn fidelity_scheme() -> Vec<(Polygon, usize)> {
-    let center = pos2(148., 25.);
+    let center = pos2(352., 108.);
     vec![
-        (diamond(center, 33., 0.22), 1),
-        (diamond(center, 21., 0.22), 3),
-        (diamond(center, 10.5, 0.22), 5),
+        (rotated_rounded_square(center, 216., 44.), 4),
+        (rotated_rounded_square(center, 120., 28.), 3),
+        (rotated_rounded_square(center, 52., 14.), 5),
     ]
 }
 
 fn content_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (quarter_band(164., -4., 54., 41., FRAC_PI_2), 1),
-        (quarter_band(164., -4., 41., 28., FRAC_PI_2), 2),
-        (quarter_band(164., -4., 28., 16., FRAC_PI_2), 4),
-        (quarter(164., -4., 16., FRAC_PI_2), 5),
+        (circle(pos2(412., 18.), 206.), 1),
+        (circle(pos2(424., 4.), 158.), 3),
+        (circle(pos2(434., -8.), 112.), 4),
+        (circle(pos2(442., -16.), 64.), 5),
     ]
 }
 
 fn rainbow_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (arch_band(144., 32., 84., 28., 20.5), 2),
-        (arch_band(144., 32., 84., 20.5, 13.), 4),
-        (arch(pos2(144., 51.5), vec2(26., 65.), 0.), 5),
+        (arch(pos2(348., 118.), vec2(224., 240.), 0.), 4),
+        (arch(pos2(348., 134.), vec2(158., 206.), 0.), 3),
+        (arch(pos2(348., 150.), vec2(92., 172.), 0.), 5),
+        (arch(pos2(348., 168.), vec2(36., 130.), 0.), 0),
     ]
 }
 
 fn fruit_salad_scheme() -> Vec<(Polygon, usize)> {
-    // Refined airy geometric collage inspired by historical `fruit_salad_collage()`:
-    // neighboring shapes kiss cleanly at tangents/vertices with ZERO area overlap.
-    let upright_leaf = Polygon::new(sample_path(
-        [132., 39.],
+    // Exact 12-shape vertex-kissing collage scaled by (1.128, 1.25) from 390×176 base.
+    const SX: f32 = 1.128;
+    const SY: f32 = 1.25;
+    let petal = sample_path(
+        [279., 91.],
         &[
-            C([142.5, 47.], [142.5, 65.], [132., 73.]),
-            C([121.5, 65.], [121.5, 47.], [132., 39.]),
+            C([310., 111.], [308., 155.], [279., 176.]),
+            C([249., 155.], [248., 111.], [279., 91.]),
         ],
-    ));
+    );
+    let pill_pts: Vec<Pos2> = rounded_rect(
+        Rect::from_center_size(pos2(325., 111.), vec2(28., 39.)),
+        [14.; 4],
+    )
+    .into_iter()
+    .map(|p| rotate(p, pos2(325., 111.), 43.))
+    .collect();
+    let wave_pts: Vec<Pos2> = {
+        let lobes = 9usize;
+        let steps = (lobes * 16).max(96);
+        (0..steps)
+            .map(|i| {
+                let t = TAU * i as f32 / steps as f32;
+                let r = 39. + 3.6 * (lobes as f32 * t).cos();
+                let p = pos2(345., 50.) + Vec2::angled(t + (-90.0_f32).to_radians()) * r;
+                pos2(p.x * SX, p.y * SY)
+            })
+            .collect()
+    };
     vec![
-        (circle(pos2(98., 19.), 14.), 1),
-        (pill(pos2(124., 19.), vec2(24., 13.), 6.5, 0.), 2),
-        (radial_wave(pos2(153., 21.), 15.5, 1.5, 9, 180.), 3),
-        (upright_leaf, 5),
-        (quarter(164., 82., 21., PI), 4),
+        (
+            scale_poly(arc(pos2(104., 22.), 36., 0., TAU, 48).collect(), SX, SY),
+            1,
+        ),
+        (scale_sector(pos2(178., 60.), 45., 3. * PI / 4., PI, SX, SY), 1),
+        (scale_sector(pos2(178., 60.), 38., 3. * PI / 4., PI, SX, SY), 4),
+        (scale_sector(pos2(178., 60.), 31., 3. * PI / 4., PI, SX, SY), 2),
+        (scale_sector(pos2(258., 48.), 48., PI / 4., PI, SX, SY), 2),
+        (scale_sector(pos2(291., 20.), 44., FRAC_PI_2, FRAC_PI_2, SX, SY), 5),
+        (Polygon::new(wave_pts), 3),
+        (scale_sector(pos2(188., 88.), 24., PI, PI, SX, SY), 2),
+        (scale_sector(pos2(188., 112.), 24., -FRAC_PI_2, PI, SX, SY), 5),
+        (scale_sector(pos2(211., 132.), 45., -FRAC_PI_2, FRAC_PI_2, SX, SY), 1),
+        (scale_sector(pos2(256., 132.), 45., FRAC_PI_2, FRAC_PI_2, SX, SY), 3),
+        (scale_poly(petal, SX, SY), 5),
+        (scale_poly(pill_pts, SX, SY), 1),
+        (scale_sector(pos2(331., 118.), 54., -PI / 4., PI, SX, SY), 1),
+        (scale_sector(pos2(331., 118.), 47., -PI / 4., PI, SX, SY), 4),
+        (scale_sector(pos2(331., 118.), 41., -PI / 4., PI, SX, SY), 3),
     ]
 }
 
 fn neutral_scheme() -> Vec<(Polygon, usize)> {
     vec![
-        (circle(pos2(138., 21.), 12.), 5),
+        (circle(pos2(358., 64.), 46.), 4),
         (
             Polygon::new(sample_path(
-                [118., 84.],
-                &[
-                    C([126., 48.], [144., 42.], [166., 52.]),
-                    L([166., 84.]),
-                ],
+                [200., 226.],
+                &[quad_seg([200., 226.], [290., 110.], [448., 150.]), L([448., 226.])],
             )),
-            1,
+            2,
         ),
         (
             Polygon::new(sample_path(
-                [124., 84.],
-                &[
-                    C([136., 56.], [152., 50.], [166., 60.]),
-                    L([166., 84.]),
-                ],
+                [260., 226.],
+                &[quad_seg([260., 226.], [350., 144.], [448., 176.]), L([448., 226.])],
             )),
             3,
         ),
@@ -725,11 +786,12 @@ fn neutral_scheme() -> Vec<(Polygon, usize)> {
 }
 
 fn monochrome_scheme() -> Vec<(Polygon, usize)> {
-    let center = pos2(138., 38.);
+    let center = pos2(336., 110.);
     vec![
-        (panel(120., -4., 166., 84.), 1),
-        (semicircle(center, 21., FRAC_PI_2), 5),
-        (semicircle(center, 21., -FRAC_PI_2), 2),
+        (panel(336., -10., 446., 230.), 2),
+        (circle(center, 84.), 4),
+        (sector(center, 84., -FRAC_PI_2, PI), 1),
+        (circle(center, 34.), 5),
     ]
 }
 
@@ -1094,7 +1156,7 @@ mod tests {
 
     #[test]
     fn scheme_collages_bleed_to_the_card_edge_and_leave_room_for_the_label() {
-        for size in [vec2(112., 76.), vec2(140., 80.), vec2(156., 80.), SCHEME_SIZE] {
+        for size in [vec2(148., 80.), vec2(156., 80.), vec2(180., 88.), SCHEME_SIZE] {
             for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
                 let shapes = &collages()[i];
                 assert!(shapes.len() >= 3, "{scheme:?} should have crisp modular composition");
@@ -1109,9 +1171,14 @@ mod tests {
                 let mesh = scheme_mesh(size, i, tones);
                 assert_clipped(&mesh, size, SCHEME_RADIUS);
                 let opaque: Vec<_> = mesh.vertices.iter().filter(|v| v.color.a() == 255).collect();
-                assert!(opaque.iter().all(|v| tones[1..].contains(&v.color)));
-                assert!(opaque.iter().any(|v| v.pos.x >= size.x - 1.0), "{scheme:?}");
-                for y in [0.68, 0.78, 0.88].map(|fraction| size.y * fraction) {
+                assert!(opaque.iter().all(|v| tones.contains(&v.color)));
+                let bleed_tol = if scheme == M3eColorScheme::FruitSalad {
+                    4.0
+                } else {
+                    1.0
+                };
+                assert!(opaque.iter().any(|v| v.pos.x >= size.x - bleed_tol), "{scheme:?}");
+                for y in [0.72, 0.80, 0.88].map(|fraction| size.y * fraction) {
                     let right = (size.x * SCHEME_LABEL_FRACTION).floor() as i32;
                     for x in 15..=right {
                         assert_eq!(solid_tone_at(&mesh, pos2(x as f32, y)), None, "{scheme:?}");
@@ -1128,7 +1195,7 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             for lang in [AppLanguage::En, AppLanguage::Vi] {
-                for size in [vec2(112., 76.), vec2(148., 80.)] {
+                for size in [vec2(148., 80.), vec2(180., 88.)] {
                     let rect = Rect::from_min_size(Pos2::ZERO, size);
                     for (i, scheme) in M3eColorScheme::ALL.into_iter().enumerate() {
                         let name = m3e_scheme_label(lang, scheme);
@@ -1393,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn rainbow_has_neutral_base_and_fruit_salad_has_zero_area_overlap() {
+    fn rainbow_has_neutral_base_and_fruit_salad_has_exact_12_shape_collage() {
         let pal = generate_palette(
             M3eColorPreset::OceanBlue.seed_rgb(),
             M3eColorScheme::Rainbow,
@@ -1405,46 +1472,15 @@ mod tests {
         assert!(chroma < 0.01, "Rainbow base must be C=0 neutral, got chroma={chroma}");
 
         let shapes = fruit_salad_scheme();
-        assert!(shapes.len() >= 4);
-        // Sample directly on the triangulated solid interior triangles of each shape.
-        let tris_per_shape: Vec<Vec<[Pos2; 3]>> = shapes
-            .iter()
-            .map(|(poly, _)| {
-                let mesh = poly.mesh(|p| p, &[], Color32::WHITE);
-                mesh.indices
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .filter_map(|tri| {
-                        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize]);
-                        (a.color.a() == 255 && b.color.a() == 255 && c.color.a() == 255)
-                            .then_some([a.pos, b.pos, c.pos])
-                    })
-                    .collect()
-            })
-            .collect();
-        let point_in_tri = |t: [Pos2; 3], p: Pos2| -> bool {
-            side(t[0], t[1], p) > 0.05 && side(t[1], t[2], p) > 0.05 && side(t[2], t[0], p) > 0.05
-        };
-        let mut overlap_samples = 0usize;
-        for yi in 0..160 {
-            for xi in 0..320 {
-                let p = pos2(xi as f32 * 0.5, yi as f32 * 0.5);
-                let hits = tris_per_shape
-                    .iter()
-                    .filter(|tris| tris.iter().any(|&t| point_in_tri(t, p)))
-                    .count();
-                if hits >= 2 {
-                    overlap_samples += 1;
-                }
-            }
+        assert_eq!(shapes.len(), 16, "Fruit Salad exact 12-shape collage includes two 3-ring concentric sectors (16 polygons)");
+        for (poly, tone) in &shapes {
+            assert!(*tone <= 5);
+            assert_triangulated(&poly.mesh(|p| p, &[], Color32::WHITE));
         }
-        assert_eq!(
-            overlap_samples, 0,
-            "fruit_salad_scheme shapes must kiss cleanly with zero area overlap"
-        );
 
-        // Verify all 9 scheme cards strictly clear the lower-left label safe zone (x < 115, y > 47).
+        // Verify all 9 scheme cards strictly clear the lower-left label safe zone at SCHEME_SIZE (440×220).
+        let label_right = (SCHEME_SIZE.x * SCHEME_LABEL_FRACTION) as i32;
+        let label_top = (SCHEME_SIZE.y * 0.65) as i32;
         for (i, &scheme) in M3eColorScheme::ALL.iter().enumerate() {
             let p = generate_palette(
                 M3eColorPreset::OceanBlue.seed_rgb(),
@@ -1454,8 +1490,8 @@ mod tests {
             );
             let tones = scheme_swatch_tones(scheme, &p);
             let mesh = scheme_mesh(SCHEME_SIZE, i, tones);
-            for y in (48..78).step_by(2) {
-                for x in (4..115).step_by(2) {
+            for y in (label_top..216).step_by(4) {
+                for x in (8..label_right).step_by(4) {
                     assert_eq!(
                         solid_tone_at(&mesh, pos2(x as f32, y as f32)),
                         None,

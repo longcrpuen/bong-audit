@@ -46,7 +46,7 @@ use crate::ui::m3e::controls::{
     corner_u8, font_mono_bold, m3e_connected_button_group, m3e_morph_play_button,
     m3e_nav_pill_tab_label, m3e_pill_action_button, m3e_pill_volume_slider,
     m3e_seekbar_with_timestamps, m3e_squircle_icon_button, m3e_standard_button_group,
-    m3e_state_layer_alpha, m3e_vertical_scroll, paint_scroll_edge_fades_for_state,
+    m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::focus::{
     FocusViewState, focus_unified_y_offset, m3e_drag_theme, render_focus_sheet_overlay,
@@ -1309,9 +1309,15 @@ impl M3eShellState {
         }
 
         // 7) Right Slide-In `M3E Studio` Inspector & SoundCloud Account Popover.
-        let drawer_bottom_inset = self
+        const DRAWER_PLAYBAR_GAP_PX: f32 = 8.0;
+        let playbar_bottom_inset = self
             .last_mini_dock_rect
             .map_or(0.0, |bar_rect| (screen_rect.bottom() - bar_rect.top()).max(0.0));
+        let drawer_bottom_inset = if self.last_mini_dock_rect.is_some() {
+            playbar_bottom_inset + DRAWER_PLAYBAR_GAP_PX
+        } else {
+            0.0
+        };
         let wp_err_str = self.wallpaper_error.map(|k| i18n::m3e_text(lang, k));
         let settings_out = render_m3e_settings_drawer(
             ctx,
@@ -1363,7 +1369,7 @@ impl M3eShellState {
             ctx,
             &toast_theme,
             &mut classic.toast,
-            drawer_bottom_inset,
+            playbar_bottom_inset,
             now,
         );
 
@@ -4248,30 +4254,6 @@ pub(super) fn render_m3e_track_context_menu(
     true
 }
 
-fn paint_page_scroll_edge_fades(
-    ui: &egui::Ui,
-    scroll: &egui::scroll_area::ScrollAreaOutput<()>,
-    bg: Color32,
-) {
-    let mut bounds = scroll.inner_rect;
-    bounds.max.x -= 12.0;
-    bounds = bounds.intersect(ui.clip_rect());
-    if !bounds.is_positive() {
-        return;
-    }
-    let offset = scroll.state.offset.y;
-    let show_top = offset > 1.0;
-    let show_bottom = scroll.content_size.y > offset + bounds.height() + 1.0;
-    paint_scroll_edge_fades_for_state(
-        &ui.painter().with_clip_rect(bounds),
-        bounds,
-        bg,
-        22.0,
-        show_top,
-        show_bottom,
-    );
-}
-
 fn m3e_page_content_margin(
     ui: &mut egui::Ui,
     bottom_clearance: f32,
@@ -4504,7 +4486,7 @@ fn render_home_tab(
     }
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
-    let scroll = m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
+    let _ = m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 16.0;
 
@@ -5012,7 +4994,6 @@ fn render_home_tab(
             }
         });
     });
-    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
     (hover_repaint, coarse_clock)
 }
 
@@ -5572,7 +5553,7 @@ fn render_explore_tab(
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
-    let scroll = m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
+    let _ = m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -5925,7 +5906,6 @@ fn render_explore_tab(
             });
         });
     });
-    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
     needs_repaint
 }
 
@@ -6164,7 +6144,7 @@ fn render_search_tab(
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
-    let scroll = m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
+    let _ = m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6396,7 +6376,6 @@ fn render_search_tab(
             });
         });
     });
-    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6414,7 +6393,7 @@ fn render_library_tab(
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
-    let scroll = m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
+    let _ = m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6625,7 +6604,6 @@ fn render_library_tab(
                     });
         });
     });
-    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6645,7 +6623,7 @@ fn render_playlist_detail_view(
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
-    let scroll = m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
+    let _ = m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6759,7 +6737,6 @@ fn render_playlist_detail_view(
             });
         });
     });
-    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6779,7 +6756,7 @@ fn render_artist_detail_view(
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
-    let scroll = m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
+    let _ = m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
         m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6907,7 +6884,6 @@ fn render_artist_detail_view(
                 });
         });
     });
-    paint_page_scroll_edge_fades(ui, &scroll, palette.bg_base);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8889,6 +8865,14 @@ mod tests {
             .expect("settings drawer rect must be recorded");
         assert!(settings_rect.top() >= TOP_BAR_H - 0.5);
         assert!(settings_rect.bottom() <= screen.bottom() - SHARED_PLAYER_BAR_H + 0.5);
+        if let Some(bar_rect) = h.shell.last_mini_dock_rect() {
+            assert!(
+                bar_rect.top() - settings_rect.bottom() >= 7.5,
+                "M3E Studio drawer must leave 8px gap above Playbar (bar_top={}, drawer_bottom={})",
+                bar_rect.top(),
+                settings_rect.bottom()
+            );
+        }
 
         // Close & Minimize buttons in Top Bar remain 100% clickable while M3E Studio is open.
         let right_island = h.shell.last_right_island_rect();
@@ -12285,7 +12269,6 @@ mod tests {
             let pal = *h.shell.palette_cache.current();
             let decor_colors = [
                 unorm_tint(pal.primary, 0.065),
-                unorm_tint(pal.tertiary, 0.055),
                 unorm_tint(pal.secondary, 0.05),
             ];
             fn count_bar_meshes(
@@ -12293,24 +12276,29 @@ mod tests {
                 bar: Rect,
                 decor_colors: &[Color32],
                 decor_count: &mut usize,
+                right_cookie_count: &mut usize,
             ) {
                 match shape {
                     Shape::Mesh(m) if bar.contains(m.calc_bounds().center()) => {
                         if m.vertices.len() >= 32 && decor_colors.contains(&m.vertices[0].color) {
                             *decor_count += 1;
+                            if m.calc_bounds().center().x > bar.right() - 180.0 {
+                                *right_cookie_count += 1;
+                            }
                         }
                     }
                     Shape::Vec(v) => {
                         for s in v {
-                            count_bar_meshes(s, bar, decor_colors, decor_count);
+                            count_bar_meshes(s, bar, decor_colors, decor_count, right_cookie_count);
                         }
                     }
                     _ => {}
                 }
             }
             let mut decor_on = 0usize;
+            let mut right_cookie = 0usize;
             for cs in &out_on.shapes {
-                count_bar_meshes(&cs.shape, bar_rect, &decor_colors, &mut decor_on);
+                count_bar_meshes(&cs.shape, bar_rect, &decor_colors, &mut decor_on, &mut right_cookie);
             }
             if style == M3ePlayerBarStyle::SculptedWave {
                 assert_eq!(
@@ -12318,9 +12306,13 @@ mod tests {
                     "SculptedWave must emit 0 rectangular playbar_decor_shapes so nothing protrudes outside the Infinity Ribbon"
                 );
             } else {
-                assert!(
-                    decor_on >= 3,
-                    "playbar_decor_shapes=true must emit 3 clipped decor meshes on {style:?}"
+                assert_eq!(
+                    decor_on, 2,
+                    "playbar_decor_shapes=true must emit 2 clipped decor meshes on {style:?} (ghost cookie removed)"
+                );
+                assert_eq!(
+                    right_cookie, 0,
+                    "right-side Playbar buttons must have zero ghost cookie decor behind them on {style:?}"
                 );
             }
 
@@ -12419,8 +12411,9 @@ mod tests {
             t += 0.05;
             let (out_off, _) = h.step(&ctx, screen, t, Vec::new(), false);
             let mut decor_off = 0usize;
+            let mut right_cookie_off = 0usize;
             for cs in &out_off.shapes {
-                count_bar_meshes(&cs.shape, bar_rect, &decor_colors, &mut decor_off);
+                count_bar_meshes(&cs.shape, bar_rect, &decor_colors, &mut decor_off, &mut right_cookie_off);
             }
             assert_eq!(decor_off, 0, "playbar_decor_shapes=false must emit 0 decor meshes on {style:?}");
         }
@@ -12760,8 +12753,8 @@ mod tests {
                 .expect("M3E Studio drawer rect");
             let bar = h.shell.last_mini_dock_rect().expect("Playbar rect");
             assert!(
-                (drawer.bottom() - bar.top()).abs() <= 0.5,
-                "{style:?}: drawer bottom ({}) must align flush with playbar top ({})",
+                (bar.top() - drawer.bottom() - 8.0).abs() <= 0.5,
+                "{style:?}: drawer bottom ({}) must float 8px above playbar top ({})",
                 drawer.bottom(),
                 bar.top()
             );

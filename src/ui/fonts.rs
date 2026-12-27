@@ -70,6 +70,14 @@ static GSF_DISPLAY_LIGHT: &[u8] =
     include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayLight.ttf");
 static GSF_DISPLAY_SLANT_BOLD: &[u8] =
     include_bytes!("../../assets/fonts/GoogleSansFlex-DisplaySlantBold.ttf");
+static GSF_ALARM_HOURS: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmHours.ttf");
+static GSF_ALARM_MINUTES: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmMinutes.ttf");
+static GSF_ALARM_WIDE_HOURS: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmWideHours.ttf");
+static GSF_ALARM_WIDE_MINUTES: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmWideMinutes.ttf");
 static GSC_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Medium.ttf");
 static GSC_BOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Bold.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../assets/fonts/lucide.ttf");
@@ -247,6 +255,26 @@ pub fn font_display_light(ctx: &egui::Context, size: f32) -> FontId {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn font_display_slant_bold(ctx: &egui::Context, size: f32) -> FontId {
     resolve_m3e_display_axis(ctx, "m3e_display_slant_bold", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmHours` (`wdth=25, wght=440, opsz=144`) digit-subset helper.
+pub fn font_alarm_hours(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_hours", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmMinutes` (`wdth=25, wght=330, opsz=144`) digit-subset helper.
+pub fn font_alarm_minutes(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_minutes", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmWideHours` (`wdth=62, wght=460, opsz=144`) digit-subset helper.
+pub fn font_alarm_wide_hours(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_wide_hours", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmWideMinutes` (`wdth=62, wght=340, opsz=144`) digit-subset helper.
+pub fn font_alarm_wide_minutes(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_wide_minutes", size)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -594,6 +622,10 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
     let gsf_display_black_round = "gsf_display_black_round".to_owned();
     let gsf_display_light = "gsf_display_light".to_owned();
     let gsf_display_slant_bold = "gsf_display_slant_bold".to_owned();
+    let gsf_alarm_hours = "gsf_alarm_hours".to_owned();
+    let gsf_alarm_minutes = "gsf_alarm_minutes".to_owned();
+    let gsf_alarm_wide_hours = "gsf_alarm_wide_hours".to_owned();
+    let gsf_alarm_wide_minutes = "gsf_alarm_wide_minutes".to_owned();
     let gsc_medium = "gsc_medium".to_owned();
     let gsc_bold = "gsc_bold".to_owned();
 
@@ -611,6 +643,10 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
         (&gsf_display_black_round, GSF_DISPLAY_BLACK_ROUND),
         (&gsf_display_light, GSF_DISPLAY_LIGHT),
         (&gsf_display_slant_bold, GSF_DISPLAY_SLANT_BOLD),
+        (&gsf_alarm_hours, GSF_ALARM_HOURS),
+        (&gsf_alarm_minutes, GSF_ALARM_MINUTES),
+        (&gsf_alarm_wide_hours, GSF_ALARM_WIDE_HOURS),
+        (&gsf_alarm_wide_minutes, GSF_ALARM_WIDE_MINUTES),
         (&gsc_medium, GSC_MEDIUM),
         (&gsc_bold, GSC_BOLD),
     ] {
@@ -700,6 +736,38 @@ pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> Fo
         vec![
             gsf_display_slant_bold,
             "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_hours",
+        vec![
+            gsf_alarm_hours,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_minutes",
+        vec![
+            gsf_alarm_minutes,
+            "inter_light".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_wide_hours",
+        vec![
+            gsf_alarm_wide_hours,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_wide_minutes",
+        vec![
+            gsf_alarm_wide_minutes,
+            "inter_light".to_owned(),
             "inter_regular".to_owned(),
         ],
     );

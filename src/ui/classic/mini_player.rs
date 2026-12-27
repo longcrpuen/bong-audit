@@ -29,7 +29,8 @@ use crate::ui::state::{
 
 pub const MINI_PLAYER_W: f32 = 364.0;
 pub const MINI_PLAYER_H: f32 = 116.0;
-pub const MINI_OUTER_RADIUS_PX: u8 = 24;
+#[cfg(test)]
+pub const MINI_OUTER_RADIUS_PX: u8 = 8;
 pub const MINI_ART_PAD_PX: f32 = 8.0;
 pub const MINI_ART_RADIUS_PX: u8 = 16;
 pub const MINI_SEEK_INSET_X: f32 = 16.0;
@@ -103,7 +104,9 @@ pub fn render_mini_player_with_bg(
         .frame(Frame::NONE)
         .show(ctx, |ui| {
             let card_rect = ui.max_rect();
-            let card_rounding = CornerRadius::same(MINI_OUTER_RADIUS_PX);
+            // Fill edge-to-edge with CornerRadius::ZERO so native Win11 DWMWCP_ROUND (8px) clips
+            // cleanly with zero black corner triangles at any DPI scale.
+            let edge_rounding = CornerRadius::ZERO;
             if let Some(ref opts) = bg_opts {
                 let bg_painter = ui.painter().with_clip_rect(card_rect);
                 match bg_mode {
@@ -113,25 +116,15 @@ pub fn render_mini_player_with_bg(
                         } else {
                             opts.app_palette.surface_container_low
                         };
-                        bg_painter.rect_filled(card_rect, card_rounding, fill);
+                        bg_painter.rect_filled(card_rect, edge_rounding, fill);
                     }
                     PlayerSurfaceBgMode::AppBackdrop => {
-                        bg_painter.rect_filled(card_rect, card_rounding, opts.app_palette.bg_base);
-                        shapes::paint_m3e_backdrop(
+                        shapes::paint_opaque_hct_backdrop(
                             &bg_painter,
                             card_rect,
+                            edge_rounding,
                             opts.app_palette,
-                            opts.m3e_cfg.backdrop_preset,
-                            opts.m3e_cfg.backdrop_dash_mode,
                             opts.m3e_cfg.backdrop_seed,
-                        );
-                        bg_painter.rect_filled(
-                            card_rect,
-                            card_rounding,
-                            unorm_tint(
-                                opts.app_palette.surface_container_low,
-                                if opts.is_dark { 0.42 } else { 0.36 },
-                            ),
                         );
                     }
                     PlayerSurfaceBgMode::AlbumArtTonal => {
@@ -139,7 +132,7 @@ pub fn render_mini_player_with_bg(
                         paint_album_art_tonal_backdrop(
                             &bg_painter,
                             card_rect,
-                            card_rounding,
+                            edge_rounding,
                             art_pal,
                             opts.is_dark,
                             true,
@@ -152,10 +145,10 @@ pub fn render_mini_player_with_bg(
                 } else {
                     theme.surface_container
                 };
-                ui.painter().rect_filled(card_rect, card_rounding, base_fill);
+                ui.painter().rect_filled(card_rect, edge_rounding, base_fill);
                 ui.painter().rect_filled(
                     card_rect,
-                    card_rounding,
+                    edge_rounding,
                     unorm_tint(theme.primary, if theme.is_light { 0.03 } else { 0.05 }),
                 );
             }
@@ -860,7 +853,8 @@ mod tests {
     }
 
     #[test]
-    fn mini_player_uses_tonal_24px_card_16px_art_no_border_and_inset_seekbar() {
+    fn mini_player_matches_dwm_8px_corners_opaque_edge_fill_no_border_and_inset_seekbar() {
+        assert_eq!(MINI_OUTER_RADIUS_PX, 8);
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -898,14 +892,14 @@ mod tests {
                 );
             },
         );
-        let mut has_outer_24 = false;
+        let mut has_opaque_edge_fill = false;
         let mut has_outer_border = false;
         let mut has_concentric_art = false;
         let mut has_inset_lifted_seek = false;
         fn walk(
             s: &egui::Shape,
             card: Rect,
-            has_outer_24: &mut bool,
+            has_opaque_edge_fill: &mut bool,
             has_outer_border: &mut bool,
             has_concentric_art: &mut bool,
             has_inset_lifted_seek: &mut bool,
@@ -915,8 +909,8 @@ mod tests {
                     if (r.rect.width() - card.width()).abs() < 1.0
                         && (r.rect.height() - card.height()).abs() < 1.0
                     {
-                        if r.corner_radius == CornerRadius::same(24) && r.fill.a() == 255 {
-                            *has_outer_24 = true;
+                        if r.corner_radius == CornerRadius::ZERO && r.fill.a() == 255 {
+                            *has_opaque_edge_fill = true;
                         }
                         if r.stroke.width > 0.0 && r.stroke.color != Color32::TRANSPARENT {
                             *has_outer_border = true;
@@ -942,7 +936,7 @@ mod tests {
                     walk(
                         x,
                         card,
-                        has_outer_24,
+                        has_opaque_edge_fill,
                         has_outer_border,
                         has_concentric_art,
                         has_inset_lifted_seek,
@@ -955,13 +949,13 @@ mod tests {
             walk(
                 &cs.shape,
                 card,
-                &mut has_outer_24,
+                &mut has_opaque_edge_fill,
                 &mut has_outer_border,
                 &mut has_concentric_art,
                 &mut has_inset_lifted_seek,
             );
         }
-        assert!(has_outer_24, "Mini Player outer card must use CornerRadius::same(24)");
+        assert!(has_opaque_edge_fill, "Mini Player outer fill must be opaque edge-to-edge so Win11 DWM rounds corners cleanly");
         assert!(!has_outer_border, "Mini Player must have zero 1px hard outer border stroke");
         assert!(has_concentric_art, "Mini Player artwork must sit at 8px pad with 16px radius");
         assert!(has_inset_lifted_seek, "Mini Player seekbar must be inset >=12px X and lifted >=8px Y");

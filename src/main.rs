@@ -48,11 +48,12 @@ fn resolve_db_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn apply_win11_dwm_attributes(window: &Window) {
+fn apply_win11_dwm_attributes(window: &Window, borderless_mini: bool) {
     use core::ffi::c_void;
     use std::mem::size_of;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
     };
@@ -65,7 +66,7 @@ fn apply_win11_dwm_attributes(window: &Window) {
     };
     let hwnd = HWND(win32.hwnd.get() as *mut c_void);
 
-    // SAFETY: `hwnd` is a live top-level Win32 window and both attribute values are stack `i32`/`u32`s.
+    // SAFETY: `hwnd` is a live top-level Win32 window and all attribute values are stack `i32`/`u32`s.
     unsafe {
         let corner_pref = DWMWCP_ROUND.0;
         let _ = DwmSetWindowAttribute(
@@ -81,11 +82,22 @@ fn apply_win11_dwm_attributes(window: &Window) {
             (&raw const dark_mode).cast(),
             size_of::<i32>() as u32,
         );
+        let border_color: u32 = if borderless_mini {
+            DWMWA_COLOR_NONE
+        } else {
+            DWMWA_COLOR_DEFAULT
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_color).cast(),
+            size_of::<u32>() as u32,
+        );
     }
 }
 
 #[cfg(not(windows))]
-fn apply_win11_dwm_attributes(_window: &Window) {}
+fn apply_win11_dwm_attributes(_window: &Window, _borderless_mini: bool) {}
 
 struct InitDeps {
     rt: tokio::runtime::Runtime,
@@ -835,7 +847,7 @@ impl BongShellApp {
         #[cfg(windows)]
         restore_and_focus_hwnd(rt.hwnd_raw);
         rt.window.focus_window();
-        apply_win11_dwm_attributes(&rt.window);
+        apply_win11_dwm_attributes(&rt.window, self.mini_player);
         if self.mini_player {
             rt.window.set_window_level(WindowLevel::AlwaysOnTop);
         }
@@ -899,7 +911,7 @@ impl BongShellApp {
         let _ = rt.window.request_inner_size(mini_logical);
         rt.window
             .set_outer_position(PhysicalPosition::new(pos.0, pos.1));
-        apply_win11_dwm_attributes(&rt.window);
+        apply_win11_dwm_attributes(&rt.window, true);
 
         self.mini_player = true;
         rt.app.set_mini_player(true, &rt.egui_ctx);
@@ -968,7 +980,7 @@ impl BongShellApp {
         if geom.maximized {
             rt.window.set_maximized(true);
         }
-        apply_win11_dwm_attributes(&rt.window);
+        apply_win11_dwm_attributes(&rt.window, false);
 
         self.mini_player = false;
         rt.app.set_mini_player(false, &rt.egui_ctx);
@@ -1289,7 +1301,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             }
         };
 
-        apply_win11_dwm_attributes(&window);
+        apply_win11_dwm_attributes(&window, false);
 
         #[cfg(windows)]
         let (hwnd_raw, renderer, adapter_name, mem_c_renderer) = {

@@ -15,15 +15,13 @@ use bong::config::{M3eBackdropDashMode, M3eBackdropPreset, M3eMotionPreset};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
+use crate::ui::artwork::{oklch_to_color, rgb_to_oklch};
 use crate::ui::color::unorm_tint;
-use crate::ui::m3e::color::M3ePalette;
+use crate::ui::m3e::color::{M3ePalette, tone_to_oklch_l};
 use crate::ui::m3e::motion::{LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier};
 
 /// Fixed vertex count for every resampled M3E polygon (`>= 192` for smooth large morph discs).
 pub const SHAPE_POINTS: usize = 192;
-pub const BACKDROP_MIN_GAP_PX: f32 = 28.0;
-pub const DASH_OUTER_HALO_SCALE: f32 = 1.075;
-pub const DASH_EXACT_CONTOUR_SCALE: f32 = 1.0;
 
 #[cfg(test)]
 thread_local! {
@@ -1201,79 +1199,6 @@ pub fn paint_shape_shadow(
     );
 }
 
-/// Walks a closed world-space polyline and collects crisp dashed line segments.
-fn push_dashed_closed_loop_shapes(
-    out: &mut Vec<Shape>,
-    pts: &[Pos2],
-    dash_px: f32,
-    gap_px: f32,
-    stroke: Stroke,
-) {
-    let n = pts.len();
-    if n < 2 || dash_px <= 0.5 || gap_px <= 0.0 || stroke.width <= 0.0 {
-        return;
-    }
-    let period = dash_px + gap_px;
-    let mut dist = 0.0_f32;
-    let mut active_seg: Vec<Pos2> = Vec::with_capacity(16);
-
-    for i in 0..n {
-        let p0 = pts[i];
-        let p1 = pts[(i + 1) % n];
-        let edge = p1 - p0;
-        let len = edge.length();
-        if !len.is_finite() || len <= 1e-4 {
-            continue;
-        }
-        let mut s = 0.0_f32;
-        while s < len - 1e-4 {
-            let phase = (dist + s).rem_euclid(period);
-            if phase < dash_px {
-                let rem_dash = dash_px - phase;
-                let step = rem_dash.min(len - s);
-                let a = p0 + edge * (s / len);
-                let b = p0 + edge * ((s + step) / len);
-                if active_seg.is_empty() {
-                    active_seg.push(a);
-                }
-                active_seg.push(b);
-                s += step;
-                if (dist + s).rem_euclid(period) >= dash_px - 1e-3 {
-                    if active_seg.len() >= 2 {
-                        out.push(Shape::line(std::mem::take(&mut active_seg), stroke));
-                    } else {
-                        active_seg.clear();
-                    }
-                }
-            } else {
-                if active_seg.len() >= 2 {
-                    out.push(Shape::line(std::mem::take(&mut active_seg), stroke));
-                } else {
-                    active_seg.clear();
-                }
-                let rem_gap = period - phase;
-                let step = rem_gap.min(len - s);
-                s += step;
-            }
-        }
-        dist += len;
-    }
-    if active_seg.len() >= 2 {
-        out.push(Shape::line(active_seg, stroke));
-    }
-}
-
-/// A single deterministic shape placed in the M3E backdrop composition.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BackdropShapeInstance {
-    pub kind: M3eShapeKind,
-    pub center: Pos2,
-    pub radius: f32,
-    pub rotation_rad: f32,
-    pub tone_slot: u8,
-    pub dashed: bool,
-}
-
 #[derive(Clone, Copy)]
 struct SplitMix64(u64);
 
@@ -1299,199 +1224,13 @@ impl SplitMix64 {
     }
 }
 
-const BACKDROP_ORGANIC_SHAPES: [M3eShapeKind; 16] = [
-    M3eShapeKind::Arch,
-    M3eShapeKind::ClamShell,
-    M3eShapeKind::Puffy,
-    M3eShapeKind::Cookie6Sided,
-    M3eShapeKind::Cookie7,
-    M3eShapeKind::Cookie9,
-    M3eShapeKind::Cookie12,
-    M3eShapeKind::Clover4,
-    M3eShapeKind::Clover8,
-    M3eShapeKind::Flower,
-    M3eShapeKind::Squircle,
-    M3eShapeKind::Circle,
-    M3eShapeKind::Bun,
-    M3eShapeKind::Ghostish,
-    M3eShapeKind::SoftBoom,
-    M3eShapeKind::PuffyDiamond,
-];
-
-const BACKDROP_TENSION_SHAPES: [M3eShapeKind; 10] = [
-    M3eShapeKind::Slanted,
-    M3eShapeKind::Gem,
-    M3eShapeKind::Pentagon,
-    M3eShapeKind::Diamond,
-    M3eShapeKind::Pill,
-    M3eShapeKind::SoftBurst,
-    M3eShapeKind::VerySunny,
-    M3eShapeKind::Burst,
-    M3eShapeKind::Boom,
-    M3eShapeKind::Arrow,
-];
-
-/// Computes the exact world-space dashed polyline vertices for a backdrop shape from the
-/// exact same 160-point polygon vertices at either `1.0×` or `1.075×` scale.
-pub fn dashed_contour_vertices(
-    center: Pos2,
-    radius: f32,
-    poly: &ShapePolygon,
-    dash_mode: M3eBackdropDashMode,
-) -> [Pos2; SHAPE_POINTS] {
-    let scale = match dash_mode {
-        M3eBackdropDashMode::OuterHalo => DASH_OUTER_HALO_SCALE,
-        M3eBackdropDashMode::ExactContour => DASH_EXACT_CONTOUR_SCALE,
-    };
-    let r = radius.max(0.0) * scale;
-    let mut out = [Pos2::ZERO; SHAPE_POINTS];
-    for (i, &[px, py]) in poly.points.iter().enumerate() {
-        out[i] = pos2(center.x + px * r, center.y + py * r);
-    }
-    out
-}
-
-fn can_place_backdrop_shape(
-    placed: &[BackdropShapeInstance],
-    center: Pos2,
-    radius: f32,
-    dashed: bool,
-    enforce_zero_overlap: bool,
-) -> bool {
-    if !enforce_zero_overlap {
-        return true;
-    }
-    let eff_r = if dashed {
-        radius * DASH_OUTER_HALO_SCALE
-    } else {
-        radius
-    };
-    placed.iter().all(|other| {
-        let other_eff = if other.dashed {
-            other.radius * DASH_OUTER_HALO_SCALE
-        } else {
-            other.radius
-        };
-        let min_dist = eff_r + other_eff + BACKDROP_MIN_GAP_PX + 0.5;
-        center.distance(other.center) >= min_dist
-    })
-}
-
-/// Deterministically generates M3E backdrop anchor shapes with strict `BACKDROP_MIN_GAP_PX`
-/// zero-overlap spacing across all 5 presets, pairing cleanly with 35–65% sweeping wave ribbons.
-pub fn generate_backdrop_composition(
-    viewport_rect: Rect,
-    preset: M3eBackdropPreset,
-    seed: u64,
-) -> Vec<BackdropShapeInstance> {
-    if viewport_rect.width() <= 1.0 || viewport_rect.height() <= 1.0 {
-        return Vec::new();
-    }
-
-    let w = viewport_rect.width();
-    let h = viewport_rect.height();
-    let min_dim = w.min(h);
-    let enforce_zero_overlap = true;
-
-    let preset_salt: u64 = match preset {
-        M3eBackdropPreset::Editorial => 0x1111_2222_3333_4444,
-        M3eBackdropPreset::Tension => 0x5555_6666_7777_8888,
-        M3eBackdropPreset::Gallery => 0x9999_AAAA_BBBB_CCCC,
-        M3eBackdropPreset::Minimal => 0xDDDD_EEEE_FFFF_0000,
-        M3eBackdropPreset::Flow => 0x2468_ACE0_1357_9BDF,
-    };
-    let mut rng = SplitMix64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ preset_salt);
-
-    // Non-overlapping oversized perimeter anchors paired with sweeping 35–65% wave ribbons.
-    let anchor_specs: &[(f32, f32, f32, bool, u8)] = match preset {
-        M3eBackdropPreset::Editorial => &[
-            (0.02, 0.10, 0.28, false, 0),
-            (0.98, 0.12, 0.27, true, 1),
-            (0.95, 0.90, 0.29, false, 2),
-            (0.08, 0.90, 0.24, false, 0),
-        ],
-        M3eBackdropPreset::Tension => &[
-            (0.02, 0.11, 0.28, true, 1),
-            (0.98, 0.12, 0.27, false, 0),
-            (0.92, 0.92, 0.29, false, 2),
-            (0.07, 0.89, 0.25, false, 1),
-        ],
-        M3eBackdropPreset::Gallery => &[
-            (0.01, 0.12, 0.25, false, 0),
-            (0.99, 0.14, 0.25, true, 1),
-            (0.04, 0.92, 0.26, false, 2),
-            (0.96, 0.90, 0.25, false, 0),
-            (0.50, 0.02, 0.19, false, 1),
-        ],
-        M3eBackdropPreset::Minimal => &[
-            (0.00, 0.10, 0.30, false, 0),
-            (1.00, 0.92, 0.32, true, 1),
-        ],
-        M3eBackdropPreset::Flow => &[
-            (0.03, 0.12, 0.28, true, 0),
-            (0.96, 0.88, 0.30, false, 2),
-            (0.92, 0.10, 0.25, false, 1),
-        ],
-    };
-
-    let flip_x = seed > 0 && (seed & 1) == 1;
-    let flip_y = seed > 0 && (seed & 2) == 2;
-
-    let mut placed = Vec::with_capacity(anchor_specs.len());
-    for (slot_idx, &(raw_nx, raw_ny, r_frac, dashed, tone_slot)) in anchor_specs.iter().enumerate() {
-        let nx = if flip_x { 1.0 - raw_nx } else { raw_nx };
-        let ny = if flip_y { 1.0 - raw_ny } else { raw_ny };
-        let pick_tension = match preset {
-            M3eBackdropPreset::Tension => slot_idx % 2 == 0,
-            M3eBackdropPreset::Gallery => slot_idx == 1 || slot_idx == 3,
-            M3eBackdropPreset::Editorial => slot_idx == 2,
-            _ => false,
-        };
-        let kind = if pick_tension {
-            BACKDROP_TENSION_SHAPES[(rng.next_u64() as usize) % BACKDROP_TENSION_SHAPES.len()]
-        } else {
-            BACKDROP_ORGANIC_SHAPES[(rng.next_u64() as usize) % BACKDROP_ORGANIC_SHAPES.len()]
-        };
-
-        let radius_jitter = if seed == 0 { 1.0 } else { rng.range(0.92, 1.06) };
-        let base_r = (min_dim * r_frac * radius_jitter).clamp(24.0, (min_dim * 0.38).max(24.0));
-        let rot = rng.range(-0.65, 0.65);
-
-        for attempt in 0..8usize {
-            let jitter_scale = if attempt == 0 { 0.015 } else { 0.03 };
-            let jx = rng.range(-jitter_scale, jitter_scale) * w;
-            let jy = rng.range(-jitter_scale, jitter_scale) * h;
-            let r_scale = 1.0 - (attempt as f32) * 0.05;
-            let r = (base_r * r_scale).max(20.0);
-            let center = pos2(
-                viewport_rect.left() + (nx * w + jx).clamp(0.0, w),
-                viewport_rect.top() + (ny * h + jy).clamp(0.0, h),
-            );
-            if can_place_backdrop_shape(&placed, center, r, dashed, enforce_zero_overlap) {
-                placed.push(BackdropShapeInstance {
-                    kind,
-                    center,
-                    radius: r,
-                    rotation_rad: rot,
-                    tone_slot,
-                    dashed,
-                });
-                break;
-            }
-        }
-    }
-
-    placed
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BackdropCacheKey {
     origin_x_q: i32,
     origin_y_q: i32,
     w_q: i32,
     h_q: i32,
-    preset: u8,
-    dash_mode: u8,
+    rounding: CornerRadius,
     seed: u64,
     is_dark: bool,
     palette_hash: u64,
@@ -1541,15 +1280,14 @@ thread_local! {
 #[inline]
 fn hash_backdrop_palette(palette: &M3ePalette) -> (bool, u64) {
     let is_dark =
-        (u16::from(palette.bg_base.r()) + u16::from(palette.bg_base.g()) + u16::from(palette.bg_base.b()))
+        (u16::from(palette.surface.r()) + u16::from(palette.surface.g()) + u16::from(palette.surface.b()))
             < 384;
     let mut h = 0xCBF2_9CE4_8422_2325_u64;
     for c in [
-        palette.bg_base,
-        palette.bg_pastel,
-        palette.bg_lobe,
-        palette.bg_scallop,
-        palette.bg_dash,
+        palette.surface,
+        palette.primary_container,
+        palette.secondary_container,
+        palette.tertiary_container,
         palette.primary,
         palette.secondary,
         palette.tertiary,
@@ -1562,88 +1300,379 @@ fn hash_backdrop_palette(palette: &M3ePalette) -> (bool, u64) {
     (is_dark, h)
 }
 
-/// Builds an AA-feathered sweeping curved ribbon spanning a cubic Bézier spine with variable thickness.
-fn build_aa_wave_ribbon_shape(
-    ctrl: [Pos2; 4],
-    half_width_start: f32,
-    half_width_end: f32,
-    steps: usize,
-    fill: Color32,
-) -> Shape {
-    let steps = steps.max(12);
-    let cb = CubicBezier {
-        p0: [ctrl[0].x, ctrl[0].y],
-        p1: [ctrl[1].x, ctrl[1].y],
-        p2: [ctrl[2].x, ctrl[2].y],
-        p3: [ctrl[3].x, ctrl[3].y],
-    };
-    let mut spine = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let pt = cb.eval(i as f32 / steps as f32);
-        spine.push(pos2(pt[0], pt[1]));
-    }
-
-    let n = spine.len();
-    let mut top_in = Vec::with_capacity(n);
-    let mut bot_in = Vec::with_capacity(n);
-    let mut top_out = Vec::with_capacity(n);
-    let mut bot_out = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = i as f32 / (n - 1) as f32;
-        let prev = spine[i.saturating_sub(1)];
-        let next = spine[(i + 1).min(n - 1)];
-        let tan = next - prev;
-        let len = tan.length();
-        let normal = if len > 1e-5 {
-            vec2(-tan.y / len, tan.x / len)
-        } else {
-            vec2(0.0, -1.0)
-        };
-        let end_taper = ((t * 5.0).min(1.0) * ((1.0 - t) * 5.0).min(1.0)).clamp(0.18, 1.0);
-        let hw = (half_width_start + (half_width_end - half_width_start) * t) * end_taper;
-        top_in.push(spine[i] + normal * hw);
-        bot_in.push(spine[i] - normal * hw);
-        top_out.push(spine[i] + normal * (hw + FEATHER_PX));
-        bot_out.push(spine[i] - normal * (hw + FEATHER_PX));
-    }
-
-    // Order: [0..n) top_in, [n..2n) bot_in, [2n..3n) top_out, [3n..4n) bot_out.
-    let mut mesh = Mesh::default();
-    mesh.vertices.reserve(n * 4);
-    mesh.indices.reserve((n - 1) * 18);
-    for &p in &top_in {
-        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: fill });
-    }
-    for &p in &bot_in {
-        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: fill });
-    }
-    for &p in &top_out {
-        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: Color32::TRANSPARENT });
-    }
-    for &p in &bot_out {
-        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: Color32::TRANSPARENT });
-    }
-
-    let n_u = n as u32;
-    for i in 0..(n_u - 1) {
-        let ti0 = i;
-        let ti1 = i + 1;
-        let bi0 = n_u + i;
-        let bi1 = n_u + i + 1;
-        let to0 = 2 * n_u + i;
-        let to1 = 2 * n_u + i + 1;
-        let bo0 = 3 * n_u + i;
-        let bo1 = 3 * n_u + i + 1;
-
-        mesh.indices.extend_from_slice(&[ti0, ti1, bi1, ti0, bi1, bi0]);
-        mesh.indices.extend_from_slice(&[to0, to1, ti1, to0, ti1, ti0]);
-        mesh.indices.extend_from_slice(&[bi0, bi1, bo1, bi0, bo1, bo0]);
-    }
-    Shape::mesh(mesh)
+/// Returns a 100% opaque neutral base tone (`surface` Tone 6 dark / Tone 96 light)
+/// with chroma clamped low (`OKLCH C <= 0.015`, HCT `C <= 6`) so skin-tone album
+/// covers resolve to warm charcoal instead of muddy yellow-brown.
+pub fn opaque_backdrop_base(palette: &M3ePalette, is_dark: bool) -> Color32 {
+    let (_, c, h) = rgb_to_oklch(palette.surface.r(), palette.surface.g(), palette.surface.b());
+    let l = tone_to_oklch_l(if is_dark { 6.0 } else { 96.0 });
+    let col = oklch_to_color(l, c.min(0.015), h.rem_euclid(360.0));
+    Color32::from_rgb(col.r(), col.g(), col.b())
 }
 
-/// Paints a clean M3E editorial poster backdrop using cached 35–65% sweeping curved wave ribbons,
-/// pre-tessellated organic meshes, and subtle dashed contours (strictly `unorm_tint`).
+/// Derives a 100% opaque (`alpha = 255`) HCT tonal step from `role_color`,
+/// preventing muddy warm-brown bands from washing over dark backgrounds.
+fn opaque_hct_step(
+    role_color: Color32,
+    tone_dark: f32,
+    tone_light: f32,
+    max_chroma: f32,
+    is_dark: bool,
+) -> Color32 {
+    let (_, c, h_raw) = rgb_to_oklch(role_color.r(), role_color.g(), role_color.b());
+    let mut h = h_raw.rem_euclid(360.0);
+    let mut safe_c = c.min(max_chroma);
+    // Keep warm skin-tone/brown hues muted and clean rather than muddy ochre on dark surfaces.
+    if is_dark && (20.0..=75.0).contains(&h) && c < 0.14 {
+        safe_c = safe_c.min(0.022);
+    } else if !h.is_finite() {
+        h = 265.0;
+    }
+    let l = tone_to_oklch_l(if is_dark { tone_dark } else { tone_light });
+    let col = oklch_to_color(l, safe_c, h);
+    Color32::from_rgb(col.r(), col.g(), col.b())
+}
+
+/// Curated Bản 1 Hero (top-right 2-tier concentric) shape pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackdropHeroShape {
+    Cookie12,
+    Cookie9,
+    SoftBurst,
+    Flower,
+    Sunny,
+}
+
+impl BackdropHeroShape {
+    const ALL: [Self; 5] = [
+        Self::Cookie12,
+        Self::Cookie9,
+        Self::SoftBurst,
+        Self::Flower,
+        Self::Sunny,
+    ];
+
+    fn build(self, center: Pos2, r_out: f32, r_in: f32, rot_deg: f32) -> super::art_geometry::Polygon {
+        use super::art_geometry::{Polygon, radial_wave};
+        let base = (r_out + r_in) * 0.5;
+        let amp = (r_out - r_in) * 0.5;
+        match self {
+            Self::Cookie12 => radial_wave(center, base, amp, 12, rot_deg),
+            Self::Cookie9 => radial_wave(center, base, amp, 9, rot_deg),
+            Self::SoftBurst => {
+                let poly = rotate_polygon(M3eShapeKind::SoftBurst.polygon(), rot_deg.to_radians());
+                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+            }
+            Self::Flower => {
+                let poly = rotate_polygon(M3eShapeKind::Flower.polygon(), rot_deg.to_radians());
+                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+            }
+            Self::Sunny => {
+                let poly = rotate_polygon(M3eShapeKind::VerySunny.polygon(), rot_deg.to_radians());
+                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+            }
+        }
+    }
+}
+
+/// Curated Bản 1 Secondary (bottom-left anchor) shape pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackdropSecondaryShape {
+    Clover4,
+    Clover8,
+    PuffyDiamond,
+    Cookie6Sided,
+    Arch,
+}
+
+impl BackdropSecondaryShape {
+    const ALL: [Self; 5] = [
+        Self::Clover4,
+        Self::Clover8,
+        Self::PuffyDiamond,
+        Self::Cookie6Sided,
+        Self::Arch,
+    ];
+
+    fn build(self, center: Pos2, r_out: f32, rot_deg: f32) -> super::art_geometry::Polygon {
+        use super::art_geometry::{Polygon, radial_wave};
+        match self {
+            Self::Clover4 => {
+                let r_in = r_out * 0.68;
+                radial_wave(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 4, rot_deg)
+            }
+            Self::Clover8 => {
+                let r_in = r_out * 0.78;
+                radial_wave(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 8, rot_deg)
+            }
+            Self::PuffyDiamond => {
+                let poly = rotate_polygon(M3eShapeKind::PuffyDiamond.polygon(), rot_deg.to_radians());
+                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+            }
+            Self::Cookie6Sided => {
+                let poly = rotate_polygon(M3eShapeKind::Cookie6Sided.polygon(), rot_deg.to_radians());
+                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+            }
+            Self::Arch => {
+                let poly = rotate_polygon(M3eShapeKind::Arch.polygon(), rot_deg.to_radians());
+                Polygon::new(poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect())
+            }
+        }
+    }
+}
+
+/// Resolved constrained-parametric parameters for Bản 1 (`viewBox 0 0 1600 900`).
+#[derive(Debug, Clone, Copy)]
+struct OpaqueBackdropParams {
+    flip_x: bool,
+    tier_count: u8,
+    dy1: f32,
+    dy2: f32,
+    dy3: f32,
+    dy4: f32,
+    hero_shape: BackdropHeroShape,
+    hero_rot_deg: f32,
+    sec_shape: BackdropSecondaryShape,
+    sec_rot_deg: f32,
+    role_perm: usize,
+}
+
+fn resolve_opaque_backdrop_params(seed: u64) -> OpaqueBackdropParams {
+    if seed == 0 {
+        return OpaqueBackdropParams {
+            flip_x: false,
+            tier_count: 3,
+            dy1: 0.0,
+            dy2: 0.0,
+            dy3: 0.0,
+            dy4: 0.0,
+            hero_shape: BackdropHeroShape::Cookie12,
+            hero_rot_deg: 12.0,
+            sec_shape: BackdropSecondaryShape::Clover4,
+            sec_rot_deg: 42.0,
+            role_perm: 0,
+        };
+    }
+    let mut rng = SplitMix64::new(seed);
+    let flip_x = (rng.next_u64() & 1) == 1;
+    let tier_count = if (rng.next_u64() & 1) == 1 { 4 } else { 3 };
+    let jit = |r: &mut SplitMix64| -> f32 {
+        let sign = if (r.next_u64() & 1) == 1 { 1.0 } else { -1.0 };
+        sign * r.range(0.06, 0.08) * 900.0
+    };
+    let dy1 = jit(&mut rng).clamp(-64.0, 56.0);
+    // Keep strictly monotonic elevation order: wave1 above wave2 above wave3 above wave4.
+    let raw_dy2 = jit(&mut rng);
+    let dy2 = raw_dy2.max(dy1 - 45.0).clamp(-56.0, 64.0);
+    let raw_dy3 = jit(&mut rng);
+    let dy3 = raw_dy3.max(dy2 - 45.0).clamp(-54.0, 72.0);
+    let raw_dy4 = jit(&mut rng);
+    let dy4 = raw_dy4.max(dy3 - 40.0).clamp(-48.0, 72.0);
+    let hero_rot_deg = 12.0 + rng.range(0.0, 30.0);
+    let sec_rot_deg = 42.0 + rng.range(0.0, 30.0);
+    let hero_shape = BackdropHeroShape::ALL[(rng.next_u64() as usize) % BackdropHeroShape::ALL.len()];
+    let sec_shape = BackdropSecondaryShape::ALL[(rng.next_u64() as usize) % BackdropSecondaryShape::ALL.len()];
+    let role_perm = (rng.next_u64() as usize) % 6;
+    OpaqueBackdropParams {
+        flip_x,
+        tier_count,
+        dy1,
+        dy2,
+        dy3,
+        dy4,
+        hero_shape,
+        hero_rot_deg,
+        sec_shape,
+        sec_rot_deg,
+        role_perm,
+    }
+}
+
+/// Paints the locked Bản 1 (`100% Opaque HCT`) backdrop normalized to `viewBox 0 0 1600 900`
+/// with `xMidYMid slice` aspect-preserving cover mapping and zero semi-transparent fills,
+/// zero dashed contours, and zero blur/gradient.
+pub fn paint_opaque_hct_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    rounding: CornerRadius,
+    palette: &M3ePalette,
+    seed: u64,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let (is_dark, palette_hash) = hash_backdrop_palette(palette);
+    let base_col = opaque_backdrop_base(palette, is_dark);
+    clipped.rect_filled(rect, rounding, base_col);
+
+    let q = |v: f32| v.round().clamp(-32768.0, 32767.0) as i32;
+    let key = BackdropCacheKey {
+        origin_x_q: q(rect.left()),
+        origin_y_q: q(rect.top()),
+        w_q: q(rect.width()),
+        h_q: q(rect.height()),
+        rounding,
+        seed,
+        is_dark,
+        palette_hash,
+    };
+
+    let shapes = BACKDROP_GEOMETRY_CACHE.with(|cell| {
+        cell.borrow_mut().get_or_build(key, || {
+            use super::art_geometry::{PathSegment::{Cubic, Line}, Polygon, sample_path, rounded_rect};
+
+            let p = resolve_opaque_backdrop_params(seed);
+            let roles = [
+                palette.primary_container,
+                palette.secondary_container,
+                palette.tertiary_container,
+            ];
+            let perms: [[usize; 3]; 6] = [
+                [0, 1, 2],
+                [1, 0, 2],
+                [0, 2, 1],
+                [2, 0, 1],
+                [1, 2, 0],
+                [2, 1, 0],
+            ];
+            let [rp, rs, rt] = perms[p.role_perm];
+            let role_a = roles[rp];
+            let role_b = roles[rs];
+            let role_c = roles[rt];
+
+            // Every single color is 100% opaque (alpha = 255) HCT tonal step.
+            let c_top_wave = opaque_hct_step(role_b, 11.0, 91.0, 0.048, is_dark);
+            let c_wave1 = opaque_hct_step(role_a, 10.0, 92.0, 0.052, is_dark);
+            let c_wave2 = opaque_hct_step(role_a, 14.0, 88.0, 0.062, is_dark);
+            let c_wave3 = opaque_hct_step(role_b, 18.0, 84.0, 0.068, is_dark);
+            let c_wave4 = opaque_hct_step(role_c, 21.0, 81.0, 0.072, is_dark);
+            let c_hero_out = opaque_hct_step(role_a, 16.0, 86.0, 0.066, is_dark);
+            let c_hero_in = opaque_hct_step(role_c, 23.0, 79.0, 0.078, is_dark);
+            let c_secondary = opaque_hct_step(role_b, 15.0, 87.0, 0.058, is_dark);
+
+            // `xMidYMid slice` cover mapping from 1600×900 viewBox into `rect`.
+            let scale = (rect.width() / 1600.0).max(rect.height() / 900.0);
+            let ox = rect.left() + (rect.width() - 1600.0 * scale) * 0.5;
+            let oy = rect.top() + (rect.height() - 900.0 * scale) * 0.5;
+            let map = |pt: Pos2| -> Pos2 {
+                let vx = if p.flip_x { 1600.0 - pt.x } else { pt.x };
+                pos2(ox + vx * scale, oy + pt.y * scale)
+            };
+            let clip = rounded_rect(
+                rect,
+                [
+                    f32::from(rounding.nw),
+                    f32::from(rounding.ne),
+                    f32::from(rounding.se),
+                    f32::from(rounding.sw),
+                ],
+            );
+
+            let mut out = Vec::with_capacity(8);
+            let mut emit = |poly: Polygon, color: Color32| {
+                let mesh = poly.mesh(map, &clip, Color32::from_rgb(color.r(), color.g(), color.b()));
+                if !mesh.indices.is_empty() {
+                    out.push(Shape::mesh(mesh));
+                }
+            };
+
+            // 1) topWave (upper-left counter-wave)
+            emit(
+                Polygon::new(sample_path(
+                    [-80.0, -40.0],
+                    &[
+                        Line([860.0, -40.0]),
+                        Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
+                        Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
+                    ],
+                )),
+                c_top_wave,
+            );
+
+            // 2) wave1 (bottom S-curve outer)
+            let d1 = p.dy1;
+            emit(
+                Polygon::new(sample_path(
+                    [-80.0, 650.0 + d1],
+                    &[
+                        Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
+                        Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [1680.0, 85.0 + d1]),
+                        Line([1680.0, 940.0]),
+                        Line([-80.0, 940.0]),
+                    ],
+                )),
+                c_wave1,
+            );
+
+            // 3) wave2 (bottom S-curve mid)
+            let d2 = p.dy2;
+            emit(
+                Polygon::new(sample_path(
+                    [-80.0, 770.0 + d2],
+                    &[
+                        Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
+                        Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [1680.0, 225.0 + d2]),
+                        Line([1680.0, 940.0]),
+                        Line([-80.0, 940.0]),
+                    ],
+                )),
+                c_wave2,
+            );
+
+            // 4) wave3 (bottom S-curve lower-right crest)
+            let d3 = p.dy3;
+            emit(
+                Polygon::new(sample_path(
+                    [560.0, 940.0],
+                    &[
+                        Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [1680.0, 420.0 + d3]),
+                        Line([1680.0, 940.0]),
+                    ],
+                )),
+                c_wave3,
+            );
+
+            // 5) optional wave4 (strictly below wave3 when parametric tier_count == 4)
+            if p.tier_count == 4 {
+                let d4 = p.dy4;
+                emit(
+                    Polygon::new(sample_path(
+                        [860.0, 940.0],
+                        &[
+                            Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
+                            Line([1680.0, 940.0]),
+                        ],
+                    )),
+                    c_wave4,
+                );
+            }
+
+            // 6) Hero Shape (top-right, 2 concentric opaque tiers at (1425, 150))
+            let hero_center = pos2(1425.0, 150.0);
+            emit(
+                p.hero_shape.build(hero_center, 330.0, 288.0, p.hero_rot_deg),
+                c_hero_out,
+            );
+            emit(
+                p.hero_shape.build(hero_center, 178.0, 152.0, p.hero_rot_deg + 15.0),
+                c_hero_in,
+            );
+
+            // 7) Secondary Shape (bottom-left anchor at (165, 780))
+            let sec_center = pos2(165.0, 780.0);
+            emit(p.sec_shape.build(sec_center, 285.0, p.sec_rot_deg), c_secondary);
+
+            out
+        })
+    });
+
+    for shape in shapes {
+        clipped.add(shape);
+    }
+}
+
+/// Paints the locked Bản 1 (`100% Opaque HCT`) app backdrop over `viewport_rect`.
 pub fn paint_m3e_backdrop(
     painter: &Painter,
     viewport_rect: Rect,
@@ -1652,209 +1681,8 @@ pub fn paint_m3e_backdrop(
     dash_mode: M3eBackdropDashMode,
     seed: u64,
 ) {
-    if viewport_rect.width() <= 1.0 || viewport_rect.height() <= 1.0 {
-        return;
-    }
-    let clipped = painter.with_clip_rect(viewport_rect);
-    clipped.rect_filled(viewport_rect, egui::CornerRadius::ZERO, palette.bg_base);
-
-    let (is_dark, palette_hash) = hash_backdrop_palette(palette);
-    let q = |v: f32| v.round().clamp(-32768.0, 32767.0) as i32;
-    let key = BackdropCacheKey {
-        origin_x_q: q(viewport_rect.left()),
-        origin_y_q: q(viewport_rect.top()),
-        w_q: q(viewport_rect.width()),
-        h_q: q(viewport_rect.height()),
-        preset: preset as u8,
-        dash_mode: dash_mode as u8,
-        seed,
-        is_dark,
-        palette_hash,
-    };
-
-    let shapes = BACKDROP_GEOMETRY_CACHE.with(|cell| {
-        cell.borrow_mut().get_or_build(key, || {
-            let instances = generate_backdrop_composition(viewport_rect, preset, seed);
-            let mut out = Vec::with_capacity(instances.len() + 24);
-            let w = viewport_rect.width();
-            let h = viewport_rect.height();
-            let min_dim = w.min(h);
-            let mut rng = SplitMix64::new(
-                seed.wrapping_mul(0x517C_C1B7_2722_0A95) ^ (preset as u64).wrapping_add(1),
-            );
-            let flip_x = seed > 0 && (seed & 1) == 1;
-            let flip_y = seed > 0 && (seed & 2) == 2;
-            let map_pt = |nx: f32, ny: f32| -> Pos2 {
-                let fx = if flip_x { 1.0 - nx } else { nx };
-                let fy = if flip_y { 1.0 - ny } else { ny };
-                pos2(viewport_rect.left() + fx * w, viewport_rect.top() + fy * h)
-            };
-
-            // 1) Clean sweeping oversized organic ribbons (35–65% viewport coverage) with clear tonal depth.
-            let j0 = if seed == 0 { 0.0 } else { rng.range(-0.05, 0.05) };
-            let j1 = if seed == 0 { 0.0 } else { rng.range(-0.05, 0.05) };
-            let wave_specs: &[(Pos2, Pos2, Pos2, Pos2, f32, f32, Color32)] = match preset {
-                M3eBackdropPreset::Flow => &[
-                    (
-                        map_pt(-0.08, 0.76 + j0),
-                        map_pt(0.28, 0.20 + j1),
-                        map_pt(0.68, 0.86 - j0),
-                        map_pt(1.08, 0.30 - j1),
-                        min_dim * 0.29,
-                        min_dim * 0.21,
-                        unorm_tint(palette.bg_pastel, 0.46),
-                    ),
-                    (
-                        map_pt(0.06, 1.06 + j1),
-                        map_pt(0.36, 0.56 - j0),
-                        map_pt(0.74, 0.40 + j1),
-                        map_pt(1.08, 0.08 - j0),
-                        min_dim * 0.18,
-                        min_dim * 0.22,
-                        unorm_tint(palette.bg_lobe, 0.36),
-                    ),
-                ],
-                M3eBackdropPreset::Editorial => &[
-                    (
-                        map_pt(-0.08, 0.84 + j0),
-                        map_pt(0.30, 0.42 - j1),
-                        map_pt(0.64, 0.92 + j0),
-                        map_pt(1.08, 0.46 - j1),
-                        min_dim * 0.28,
-                        min_dim * 0.19,
-                        unorm_tint(palette.bg_pastel, 0.44),
-                    ),
-                    (
-                        map_pt(-0.06, 0.30 - j1),
-                        map_pt(0.38, 0.08 + j0),
-                        map_pt(0.74, 0.38 - j1),
-                        map_pt(1.08, 0.14 + j0),
-                        min_dim * 0.17,
-                        min_dim * 0.15,
-                        unorm_tint(palette.bg_scallop, 0.34),
-                    ),
-                ],
-                M3eBackdropPreset::Tension => &[
-                    (
-                        map_pt(-0.08, 0.20 + j0),
-                        map_pt(0.32, 0.68 - j1),
-                        map_pt(0.70, 0.12 + j0),
-                        map_pt(1.08, 0.62 - j1),
-                        min_dim * 0.26,
-                        min_dim * 0.20,
-                        unorm_tint(palette.bg_lobe, 0.44),
-                    ),
-                    (
-                        map_pt(-0.06, 0.96 - j1),
-                        map_pt(0.42, 0.72 + j0),
-                        map_pt(0.76, 0.98 - j1),
-                        map_pt(1.08, 0.74 + j0),
-                        min_dim * 0.16,
-                        min_dim * 0.18,
-                        unorm_tint(palette.bg_pastel, 0.34),
-                    ),
-                ],
-                M3eBackdropPreset::Gallery => &[
-                    (
-                        map_pt(-0.08, 0.56 + j0),
-                        map_pt(0.28, 0.16 + j1),
-                        map_pt(0.72, 0.80 - j0),
-                        map_pt(1.08, 0.28 + j1),
-                        min_dim * 0.27,
-                        min_dim * 0.22,
-                        unorm_tint(palette.bg_scallop, 0.42),
-                    ),
-                    (
-                        map_pt(0.08, 1.04 - j0),
-                        map_pt(0.44, 0.66 + j1),
-                        map_pt(0.78, 0.56 - j0),
-                        map_pt(1.08, 0.82 + j1),
-                        min_dim * 0.16,
-                        min_dim * 0.19,
-                        unorm_tint(palette.bg_lobe, 0.34),
-                    ),
-                ],
-                M3eBackdropPreset::Minimal => &[
-                    (
-                        map_pt(0.10, 1.06 + j0),
-                        map_pt(0.38, 0.58 - j1),
-                        map_pt(0.72, 0.74 + j0),
-                        map_pt(1.08, 0.32 - j1),
-                        min_dim * 0.22,
-                        min_dim * 0.17,
-                        unorm_tint(palette.bg_pastel, 0.34),
-                    ),
-                ],
-            };
-            for &(p0, p1, p2, p3, w0, w1, col) in wave_specs {
-                out.push(build_aa_wave_ribbon_shape([p0, p1, p2, p3], w0, w1, 64, col));
-            }
-
-            // 2) Soft dashed accent ribbon curve for Flow (or single subtle perimeter contour).
-            if preset == M3eBackdropPreset::Flow {
-                let dash_cb = CubicBezier {
-                    p0: [map_pt(0.02, 0.44 + j0).x, map_pt(0.02, 0.44 + j0).y],
-                    p1: [map_pt(0.34, 0.12 - j1).x, map_pt(0.34, 0.12 - j1).y],
-                    p2: [map_pt(0.68, 0.74 + j0).x, map_pt(0.68, 0.74 + j0).y],
-                    p3: [map_pt(0.98, 0.22 - j1).x, map_pt(0.98, 0.22 - j1).y],
-                };
-                let curve_pts: Vec<Pos2> = (0..=48)
-                    .map(|i| {
-                        let pt = dash_cb.eval(i as f32 / 48.0);
-                        pos2(pt[0], pt[1])
-                    })
-                    .collect();
-                push_dashed_closed_loop_shapes(
-                    &mut out,
-                    &curve_pts,
-                    12.0,
-                    10.0,
-                    Stroke::new(1.5_f32, unorm_tint(palette.bg_dash, 0.30)),
-                );
-            }
-
-            let mut contour_drawn = preset == M3eBackdropPreset::Flow;
-            for inst in &instances {
-                let poly = rotate_polygon(inst.kind.polygon(), inst.rotation_rad);
-                let rect = Rect::from_center_size(inst.center, Vec2::splat(inst.radius * 2.0));
-                let fill = match inst.tone_slot {
-                    0 => unorm_tint(palette.bg_pastel, 0.32),
-                    1 => unorm_tint(palette.bg_lobe, 0.29),
-                    _ => unorm_tint(palette.bg_scallop, 0.27),
-                };
-                if let Some(shape) = build_polygon_mesh_shape(
-                    rect,
-                    &poly,
-                    Some(inst.kind),
-                    None,
-                    fill,
-                    Color32::WHITE,
-                ) {
-                    out.push(shape);
-                }
-
-                // Draw at most 1 subtle low-segment contour ring across the entire backdrop.
-                if inst.dashed && !contour_drawn {
-                    contour_drawn = true;
-                    let dash_px = (inst.radius * 0.085).clamp(8.0, 14.0);
-                    let pts = dashed_contour_vertices(inst.center, inst.radius, &poly, dash_mode);
-                    let low_seg: Vec<Pos2> = pts.iter().step_by(3).copied().collect();
-                    push_dashed_closed_loop_shapes(
-                        &mut out,
-                        &low_seg,
-                        dash_px,
-                        dash_px,
-                        Stroke::new(1.4_f32, unorm_tint(palette.bg_dash, 0.26)),
-                    );
-                }
-            }
-            out
-        })
-    });
-
-    for shape in shapes {
-        clipped.add(shape);
-    }
+    let _ = (preset, dash_mode);
+    paint_opaque_hct_backdrop(painter, viewport_rect, CornerRadius::ZERO, palette, seed);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -4195,6 +4023,11 @@ mod tests {
                     mesh_count += 1;
                     for v in &m.vertices {
                         assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                        assert!(
+                            v.color.a() == 255 || v.color == Color32::TRANSPARENT,
+                            "opaque backdrop must have zero semi-transparent fills, got {:?}",
+                            v.color
+                        );
                     }
                 }
                 Shape::Path(p) => {
@@ -4206,8 +4039,8 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(mesh_count >= 3, "expected >= 3 backdrop meshes, got {mesh_count}");
-        assert!(dash_lines >= 2, "expected dashed stroke segments, got {dash_lines}");
+        assert_eq!(mesh_count, 7, "canonical Bản 1 must emit 7 solid layers over base");
+        assert_eq!(dash_lines, 0, "opaque Bản 1 backdrop must emit 0 dashed contour paths");
 
         let mut tile = HoverMorphTileState::default();
         assert!(!tile.step(false, M3eMotionPreset::Expressive, 0.016));
@@ -4258,83 +4091,64 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_composition_enforces_minimal_spacing_and_expressive_one_plus_one_equals_three() {
-        let viewports = [
-            Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 640.0)),
-            Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)),
-            Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)),
-        ];
+    fn opaque_hct_backdrop_is_canonical_low_chroma_and_parametrically_deterministic() {
+        let skin_palette = generate_palette(
+            [0x7A, 0x55, 0x3B],
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let base_dark = opaque_backdrop_base(&skin_palette, true);
+        assert_eq!(base_dark.a(), 255);
+        let (_, base_chroma, _) =
+            crate::ui::artwork::rgb_to_oklch(base_dark.r(), base_dark.g(), base_dark.b());
+        assert!(
+            base_chroma <= 0.016,
+            "base surface chroma must be clamped low (OKLCH <= 0.016), got {base_chroma}"
+        );
 
-        for &vp in &viewports {
-            for preset in M3eBackdropPreset::ALL {
-                for seed in 0..10u64 {
-                    let placed = generate_backdrop_composition(vp, preset, seed);
-                    assert!(
-                        !placed.is_empty(),
-                        "Preset {preset:?} seed={seed} must emit shapes"
-                    );
-                    let expected_count = match preset {
-                        M3eBackdropPreset::Editorial | M3eBackdropPreset::Tension => 4,
-                        M3eBackdropPreset::Gallery => 5,
-                        M3eBackdropPreset::Minimal => 2,
-                        M3eBackdropPreset::Flow => 3,
-                    };
-                    assert_eq!(
-                        placed.len(),
-                        expected_count,
-                        "preset {preset:?} must emit {expected_count} shapes"
-                    );
-                    let min_dim = vp.width().min(vp.height());
-                    for i in 0..placed.len() {
-                        assert!(
-                            placed[i].radius >= min_dim * 0.15,
-                            "Small decorative stamps must be excluded from backdrop ({preset:?}: r={})",
-                            placed[i].radius
-                        );
-                        assert!(placed[i].radius.is_finite() && placed[i].radius > 0.0);
-                        for j in (i + 1)..placed.len() {
-                            let dist = placed[i].center.distance(placed[j].center);
-                            let min_req =
-                                placed[i].radius + placed[j].radius + BACKDROP_MIN_GAP_PX;
-                            assert!(
-                                dist >= min_req,
-                                "Overlap in {preset:?} seed={seed} vp={:?}: shape {i} & {j} dist={dist:.2} < min_req={min_req:.2}",
-                                vp.size()
-                            );
-                        }
+        let p0 = resolve_opaque_backdrop_params(0);
+        assert!(!p0.flip_x);
+        assert_eq!(p0.tier_count, 3);
+        assert_eq!(p0.hero_shape, BackdropHeroShape::Cookie12);
+        assert_eq!(p0.sec_shape, BackdropSecondaryShape::Clover4);
+        assert_eq!(p0.hero_rot_deg, 12.0);
+        assert_eq!(p0.sec_rot_deg, 42.0);
 
-                        let poly = rotate_polygon(
-                            placed[i].kind.polygon(),
-                            placed[i].rotation_rad,
-                        );
-                        for (mode, expected_scale) in [
-                            (M3eBackdropDashMode::ExactContour, DASH_EXACT_CONTOUR_SCALE),
-                            (M3eBackdropDashMode::OuterHalo, DASH_OUTER_HALO_SCALE),
-                        ] {
-                            let pts = dashed_contour_vertices(
-                                placed[i].center,
-                                placed[i].radius,
-                                &poly,
-                                mode,
-                            );
-                            for (k, pt) in pts.iter().enumerate() {
-                                assert!(pt.x.is_finite() && pt.y.is_finite());
-                                let expected = pos2(
-                                    placed[i].center.x
-                                        + poly.points[k][0] * placed[i].radius * expected_scale,
-                                    placed[i].center.y
-                                        + poly.points[k][1] * placed[i].radius * expected_scale,
-                                );
-                                assert!(
-                                    pt.distance(expected) < 1e-3,
-                                    "dashed contour vertex {k} drifted for {mode:?}"
-                                );
-                            }
-                        }
-                    }
-                }
+        let mut saw_flip = false;
+        let mut saw_tier4 = false;
+        for seed in 1..=32_u64 {
+            let p = resolve_opaque_backdrop_params(seed);
+            let p_again = resolve_opaque_backdrop_params(seed);
+            assert_eq!(p.flip_x, p_again.flip_x);
+            assert_eq!(p.tier_count, p_again.tier_count);
+            assert_eq!(p.hero_shape, p_again.hero_shape);
+            assert_eq!(p.sec_shape, p_again.sec_shape);
+            saw_flip |= p.flip_x;
+            saw_tier4 |= p.tier_count == 4;
+            assert!((12.0..=42.0).contains(&p.hero_rot_deg));
+            assert!((42.0..=72.0).contains(&p.sec_rot_deg));
+            assert!(
+                650.0 + p.dy1 < 770.0 + p.dy2,
+                "seed={seed}: wave1 must stay strictly above wave2"
+            );
+            assert!(
+                330.0 + p.dy1 < 435.0 + p.dy2,
+                "seed={seed}: wave1 peak must stay strictly above wave2 peak"
+            );
+            assert!(
+                435.0 + p.dy2 < 615.0 + p.dy3,
+                "seed={seed}: wave2 must stay strictly above wave3"
+            );
+            if p.tier_count == 4 {
+                assert!(
+                    615.0 + p.dy3 < 720.0 + p.dy4,
+                    "seed={seed}: wave3 must stay strictly above wave4"
+                );
             }
         }
+        assert!(saw_flip, "parametric seeds must include horizontal flip");
+        assert!(saw_tier4, "parametric seeds must include 4-tier wave variant");
     }
 
     #[test]

@@ -21,8 +21,7 @@ use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     ExpressiveSwitchState, concentric_corner_radius, concentric_radius, m3e_expressive_switch,
-    m3e_pill_action_button, m3e_state_layer_alpha, m3e_vertical_scroll,
-    paint_scroll_edge_fades_for_state, render_artist_link,
+    m3e_pill_action_button, m3e_state_layer_alpha, m3e_vertical_scroll, render_artist_link,
 };
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
@@ -275,7 +274,7 @@ pub(super) fn render_m3e_queue_panel_body(
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
-            let scroll_out = m3e_vertical_scroll(ui, scroll_id, false, |ui| {
+            let _ = m3e_vertical_scroll(ui, scroll_id, false, |ui| {
                 ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
                 let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
                 let list_top = ui.cursor().min.y;
@@ -427,21 +426,6 @@ pub(super) fn render_m3e_queue_panel_body(
                     }
                     ui.add_space(16.0);
                 });
-
-            let fade_w = (scroll_bounds.width() - QUEUE_SCROLLBAR_GUTTER_PX).max(40.0);
-            let fade_bounds = Rect::from_min_size(scroll_bounds.min, vec2(fade_w, scroll_bounds.height()));
-            let fade_painter = ui.painter().with_clip_rect(fade_bounds.intersect(ui.clip_rect()));
-            let show_top = scroll_out.state.offset.y > 1.0;
-            let show_bot =
-                scroll_out.state.offset.y + scroll_bounds.height() < scroll_out.content_size.y - 1.0;
-            paint_scroll_edge_fades_for_state(
-                &fade_painter,
-                fade_bounds,
-                unorm_tint(palette.surface_container_low, panel_alpha),
-                22.0,
-                show_top,
-                show_bot,
-            );
         },
     );
 
@@ -559,7 +543,7 @@ fn render_m3e_related_panel_body(
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
-            let scroll_out = m3e_vertical_scroll(ui, "m3e_focus_related_scroll", false, |ui| {
+            let _ = m3e_vertical_scroll(ui, "m3e_focus_related_scroll", false, |ui| {
                 ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
                 let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
                 let mut render_rows = |ui: &mut Ui, list_salt: &str, tracks: &[Track]| {
@@ -658,21 +642,6 @@ fn render_m3e_related_panel_body(
                 }
                 ui.add_space(16.0);
             });
-
-            let fade_w = (scroll_bounds.width() - QUEUE_SCROLLBAR_GUTTER_PX).max(40.0);
-            let fade_bounds = Rect::from_min_size(scroll_bounds.min, vec2(fade_w, scroll_bounds.height()));
-            let fade_painter = ui.painter().with_clip_rect(fade_bounds.intersect(ui.clip_rect()));
-            let show_top = scroll_out.state.offset.y > 1.0;
-            let show_bot =
-                scroll_out.state.offset.y + scroll_bounds.height() < scroll_out.content_size.y - 1.0;
-            paint_scroll_edge_fades_for_state(
-                &fade_painter,
-                fade_bounds,
-                unorm_tint(palette.surface_container_low, panel_alpha),
-                22.0,
-                show_top,
-                show_bot,
-            );
         },
     );
 }

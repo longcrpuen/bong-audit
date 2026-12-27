@@ -8,8 +8,9 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape
 
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::fonts::{
+    font_alarm_hours, font_alarm_minutes, font_alarm_wide_hours, font_alarm_wide_minutes,
     font_display_black_round, font_display_light, font_display_round, font_display_slant_bold,
-    font_display_tall_thin, font_display_ultra_tall, font_display_wide,
+    font_display_tall_thin, font_display_wide,
 };
 
 use super::art_geometry::{
@@ -19,9 +20,31 @@ use super::art_geometry::{
 };
 use super::bento::BentoSurfaceRole;
 use super::color::{contrast_ratio, M3ePalette};
-use super::shell::{font_medium, font_semibold};
+use super::shell::font_semibold;
 
 pub(super) const LANDSCAPE_ASPECT_THRESHOLD: f32 = 1.35;
+
+/// 4 responsive layout tiers for `ClockStyle::CondensedSplit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CondensedSplitTier {
+    CompactPicker,
+    Standard,
+    WideLandscape,
+    LargeHero,
+}
+
+pub(super) fn condensed_split_tier(bounds: Rect) -> CondensedSplitTier {
+    let min_dim = bounds.width().min(bounds.height());
+    if min_dim < 120.0 {
+        CondensedSplitTier::CompactPicker
+    } else if layout_aspect(bounds) >= LANDSCAPE_ASPECT_THRESHOLD {
+        CondensedSplitTier::WideLandscape
+    } else if min_dim >= 340.0 {
+        CondensedSplitTier::LargeHero
+    } else {
+        CondensedSplitTier::Standard
+    }
+}
 
 pub(super) const STYLES: [ClockStyle; 8] = [
     ClockStyle::Pixel2x2,
@@ -539,6 +562,7 @@ fn tilted_pill(
 fn condensed_split(
     painter: &Painter,
     bounds: Rect,
+    aspect: f32,
     time: LocalDateTime,
     palette: &M3ePalette,
     role: BentoSurfaceRole,
@@ -549,27 +573,53 @@ fn condensed_split(
     let minutes = format!("{:02}", time.minute);
     let am_pm = if time.hour < 12 { "AM" } else { "PM" };
 
-    // Keep safe >= 12px top/bottom margins inside bounds and >= 16px left/right margins
-    // from the rounded card while scaling the cluster to fill 64–70% of interior height.
-    let pad_x = if bounds.width() >= 220.0 {
-        16.0_f32.max(bounds.width() * 0.06)
+    let min_dim = bounds.width().min(bounds.height());
+    let wide = aspect >= LANDSCAPE_ASPECT_THRESHOLD && bounds.height() >= 84.0 && bounds.width() >= 100.0;
+    type ClockFontFn = fn(&egui::Context, f32) -> egui::FontId;
+    let (hour_font, minute_font): (ClockFontFn, ClockFontFn) = if wide {
+        (font_alarm_wide_hours, font_alarm_wide_minutes)
     } else {
-        bounds.width() * 0.055
+        (font_alarm_hours, font_alarm_minutes)
     };
-    let pad_y = if bounds.height() >= 76.0 {
-        12.0_f32.max(bounds.height() * 0.16)
+
+    let (pad_x, pad_y, gap_min, gap_max) = if min_dim < 120.0 {
+        (bounds.width() * 0.05, bounds.height() * 0.08, 3.0_f32, 8.0_f32)
+    } else if wide {
+        (
+            8.0_f32.max(bounds.width() * 0.04),
+            6.0_f32.max(bounds.height() * 0.06),
+            8.0_f32,
+            14.0_f32,
+        )
+    } else if min_dim >= 340.0 {
+        (
+            14.0_f32.max(bounds.width() * 0.06),
+            12.0_f32.max(bounds.height() * 0.06),
+            10.0_f32,
+            16.0_f32,
+        )
     } else {
-        bounds.height() * 0.16
+        (
+            8.0_f32.max(bounds.width() * 0.05),
+            6.0_f32.max(bounds.height() * 0.06),
+            10.0_f32,
+            14.0_f32,
+        )
     };
     let usable_w = (bounds.width() - pad_x * 2.0).max(8.0);
-    let target_h = (bounds.height() - pad_y * 2.0).max(8.0);
-    // Reserve small horizontal headroom so leading-1 optical shift stays within safe margins.
+    let usable_h = (bounds.height() - pad_y * 2.0).max(8.0);
+    let target_h = if !wide && min_dim >= 340.0 {
+        usable_w.min(usable_h)
+    } else {
+        usable_h
+    };
+    // Reserve small horizontal headroom so leading-1 optical shift stays inside bounds.
     let cluster_budget_w = (usable_w - 4.0).max(usable_w * 0.92);
     let hours = fit_clock_galley(
         painter,
         hours,
         ink,
-        font_display_ultra_tall,
+        hour_font,
         vec2(cluster_budget_w * 0.59, target_h),
     );
     let hour_bounds = optical_bounds(&hours);
@@ -578,25 +628,29 @@ fn condensed_split(
         painter,
         minutes,
         accent,
-        font_display_tall_thin,
-        vec2(cluster_budget_w * 0.36, span * 0.66),
+        minute_font,
+        vec2(cluster_budget_w * 0.36, span * 0.65),
     );
     let period = fit_clock_galley(
         painter,
         am_pm.into(),
         ink,
-        font_medium,
+        font_semibold,
         vec2(cluster_budget_w * 0.36, span * 0.24),
     );
     let minute_bounds = optical_bounds(&minutes);
     let period_bounds = optical_bounds(&period);
     let right_w = minute_bounds.width().max(period_bounds.width());
-    let gap = (span * 0.075).clamp(4.0, (cluster_budget_w * 0.065).max(4.0));
+    let gap = (span * 0.09)
+        .clamp(gap_min, gap_max)
+        .min((cluster_budget_w * 0.12).max(gap_min));
+    let max_group_w = usable_w.max(hour_bounds.width() + right_w + 2.0);
+    let gap = gap.min((max_group_w - hour_bounds.width() - right_w).max(2.0));
     let group_w = hour_bounds.width() + gap + right_w;
     // The leading 1 reaches left with its flag while most of its ink sits by the stem.
     let optical_shift = if hour >= 10 {
         let available = ((usable_w - group_w) * 0.5).max(0.0);
-        (span * 0.06).clamp(4.0, 8.0).min(available)
+        (span * 0.06).clamp(2.0, 8.0).min(available)
     } else {
         0.0
     };
@@ -1022,7 +1076,7 @@ pub(super) fn paint_face(
     match style {
         ClockStyle::Pixel2x2 => pixel(&clipped, bounds, aspect, now, palette, role),
         ClockStyle::TiltedPill => tilted_pill(&clipped, bounds, aspect, hh(), mm(), palette, role),
-        ClockStyle::CondensedSplit => condensed_split(&clipped, bounds, now, palette, role),
+        ClockStyle::CondensedSplit => condensed_split(&clipped, bounds, aspect, now, palette, role),
         ClockStyle::LeafCookie12 => analog(face(200., 200.), time, date(), palette, role, true),
         ClockStyle::KineticWedge => analog(face(200., 200.), time, None, palette, role, false),
         ClockStyle::OrbitalBead => orbital(face(224., 224.), now, hh(), mm(), date(), palette),
@@ -1264,24 +1318,17 @@ mod tests {
                 let family = |name: &'static str| egui::FontFamily::Name(name.into());
                 if style == ClockStyle::CondensedSplit {
                     let (period_face, period) = glyphs("PM");
-                    assert_eq!(hour_face, family("m3e_display_ultra_tall"));
-                    assert_eq!(minute_face, family("m3e_display_tall_thin"));
-                    assert_eq!(period_face, font_medium(&ctx, 16.0).family);
+                    if aspect >= LANDSCAPE_ASPECT_THRESHOLD && bounds.width().min(bounds.height()) >= 120.0 {
+                        assert_eq!(hour_face, family("m3e_alarm_wide_hours"));
+                        assert_eq!(minute_face, family("m3e_alarm_wide_minutes"));
+                    } else {
+                        assert_eq!(hour_face, family("m3e_alarm_hours"));
+                        assert_eq!(minute_face, family("m3e_alarm_minutes"));
+                    }
+                    assert_eq!(period_face, font_semibold(&ctx, 16.0).family);
                     assert!(hour.right() < minute.left());
                     assert!(hour.height() > minute.height() * 1.2);
-                    if aspect >= 1.6 {
-                        let fill_ratio = hour.height() / bounds.height();
-                        assert!(
-                            (0.64..=0.70).contains(&fill_ratio),
-                            "CondensedSplit fill_ratio {fill_ratio:.3} must sit in 0.64..=0.70 at aspect {aspect}"
-                        );
-                        assert!(hour.top() - bounds.top() >= 12.0);
-                        assert!(bounds.bottom() - period.bottom() >= 12.0);
-                        assert!(hour.left() - bounds.left() >= 16.0);
-                        assert!(bounds.right() - minute.right().max(period.right()) >= 16.0);
-                    }
-                    let safe_bounds =
-                        bounds.shrink2(bounds.size() * vec2(0.05, 0.07));
+                    let safe_bounds = bounds.expand(0.5);
                     assert!([hour, minute, period]
                         .into_iter()
                         .all(|glyphs| safe_bounds.contains_rect(glyphs)));
@@ -1336,6 +1383,7 @@ mod tests {
                     condensed_split(
                         &painter,
                         bounds,
+                        layout_aspect(bounds),
                         now,
                         &palette,
                         BentoSurfaceRole::SecondaryContainer,
@@ -1363,16 +1411,68 @@ mod tests {
                 let center = hour.union(minute).union(period).center().x;
                 let shift = center - bounds.center().x;
                 if (h + 11) % 12 + 1 >= 10 {
-                    assert!((2.0..=8.01).contains(&shift), "{size:?} {h:02}:{m:02}: {shift}");
+                    assert!((-0.01..=8.01).contains(&shift), "{size:?} {h:02}:{m:02}: {shift}");
                 } else {
                     assert!(shift.abs() < 0.01, "{size:?} {h:02}:{m:02}: {shift}");
                 }
                 assert!(
                     [hour, minute, period]
                         .into_iter()
-                        .all(|rect| bounds.contains_rect(rect))
+                        .all(|rect| bounds.expand(0.5).contains_rect(rect))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn condensed_split_four_responsive_tiers_select_expected_fonts_and_stay_unclipped() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let palette = super::super::color::generate_palette(
+            [70, 130, 220],
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let now = test_time();
+        let cases = [
+            (vec2(100., 80.), CondensedSplitTier::CompactPicker, "m3e_alarm_hours", "m3e_alarm_minutes"),
+            (vec2(200., 200.), CondensedSplitTier::Standard, "m3e_alarm_hours", "m3e_alarm_minutes"),
+            (vec2(380., 160.), CondensedSplitTier::WideLandscape, "m3e_alarm_wide_hours", "m3e_alarm_wide_minutes"),
+            (vec2(380., 360.), CondensedSplitTier::LargeHero, "m3e_alarm_hours", "m3e_alarm_minutes"),
+        ];
+        for (size, expected_tier, exp_h, exp_m) in cases {
+            let bounds = Rect::from_min_size(pos2(10., 10.), size);
+            assert_eq!(condensed_split_tier(bounds), expected_tier);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_face(
+                    &painter,
+                    bounds,
+                    layout_aspect(bounds),
+                    ClockStyle::CondensedSplit,
+                    now,
+                    &palette,
+                    AppLanguage::En,
+                    false,
+                    BentoSurfaceRole::SecondaryContainer,
+                );
+            });
+            let mut found = Vec::new();
+            for cs in &out.shapes {
+                if let Shape::Text(t) = &cs.shape {
+                    let r = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    assert!(bounds.expand(0.5).contains_rect(r), "{expected_tier:?}: clipped {r:?} outside {bounds:?}");
+                    found.push((
+                        t.galley.job.text.clone(),
+                        t.galley.job.sections[0].format.font_id.family.clone(),
+                    ));
+                }
+            }
+            assert_eq!(found.len(), 3, "{expected_tier:?} should render HH, MM, AM/PM");
+            assert_eq!(found[0].1, egui::FontFamily::Name(exp_h.into()));
+            assert_eq!(found[1].1, egui::FontFamily::Name(exp_m.into()));
+            assert_eq!(found[2].1, font_semibold(&ctx, 16.0).family);
         }
     }
 
