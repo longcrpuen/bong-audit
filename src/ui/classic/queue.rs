@@ -115,6 +115,42 @@ pub(crate) fn queue_row_symmetric_dissolve_alpha(
     top_alpha.min(bottom_alpha)
 }
 
+/// Seals a rounded card's scroll clip with its opaque surface color on both edges.
+/// Row-dissolved lists can request just the caps with a fade height of two points.
+pub(crate) fn paint_scroll_edge_fades(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_h: f32,
+) {
+    const CAP: f32 = 2.0;
+    if clip_rect.height() < 2.0 * CAP || !clip_rect.is_positive() {
+        return;
+    }
+    let fade_h = fade_h.min(clip_rect.height() * 0.5);
+    let painter = painter.with_clip_rect(clip_rect);
+    let card_bg = Color32::from_rgb(card_bg.r(), card_bg.g(), card_bg.b());
+    for (edge, direction) in [(clip_rect.top(), 1.0), (clip_rect.bottom(), -1.0)] {
+        let cap_end = edge + CAP * direction;
+        let cap = Rect::from_two_pos(
+            pos2(clip_rect.left(), edge),
+            pos2(clip_rect.right(), cap_end),
+        );
+        painter.rect_filled(cap, 0, card_bg);
+        if fade_h > CAP {
+            let mut mesh = egui::Mesh::default();
+            let fade_end = edge + fade_h * direction;
+            for (y, color) in [(cap_end, card_bg), (fade_end, Color32::TRANSPARENT)] {
+                mesh.colored_vertex(pos2(clip_rect.left(), y), color);
+                mesh.colored_vertex(pos2(clip_rect.right(), y), color);
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(1, 3, 2);
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueHeaderLayout {
     pub header_rect: Rect,

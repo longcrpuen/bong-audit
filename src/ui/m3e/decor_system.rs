@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 
 use bong::config::{AppLanguage, BlockDecorMode, M3eConfig, PlayerSurfaceBgMode};
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, pos2, vec2};
+use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Vec2, pos2, vec2};
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::color::{mix_rgb, unorm_tint};
@@ -403,6 +403,11 @@ fn build_semantic_stats_polygons() -> [(Polygon, Rect); 4] {
     })
 }
 
+fn stats_decor_budget(tile: Rect, text_right: f32) -> Vec2 {
+    let unoccupied_width = tile.right() - text_right - AA_FEATHER_PX;
+    vec2((tile.width() * 0.44).min(unoccupied_width), tile.height() * 0.82)
+}
+
 /// Paints a Listening Stats tile's rounded-clipped vector decor in either:
 /// - `BlockDecorMode::Default`: sleek semantic cubic-Bézier icon (Headphones / Waveform / Flame / Note)
 /// - `BlockDecorMode::Random`: deterministic `(seed, block_id)` shape anchored strictly to safe right-side corners.
@@ -410,6 +415,7 @@ fn build_semantic_stats_polygons() -> [(Polygon, Rect); 4] {
 pub fn paint_stats_tile_decor(
     painter: &Painter,
     tile_rect: Rect,
+    text_right: f32,
     tile_r: CornerRadius,
     stat: StatsDecorKind,
     [tile_bg, tile_fg]: [Color32; 2],
@@ -417,8 +423,8 @@ pub fn paint_stats_tile_decor(
     mode: BlockDecorMode,
     seed: u64,
 ) {
-    let max_w = (tile_rect.width() * 0.34).min(tile_rect.height() * 0.72);
-    if max_w < 8.0 || tile_rect.height() < 24.0 {
+    let budget = stats_decor_budget(tile_rect, text_right);
+    if budget.x < 8.0 || tile_rect.height() < 24.0 {
         return;
     }
     let clip = rounded_rect(
@@ -432,12 +438,9 @@ pub fn paint_stats_tile_decor(
             static SEMANTIC_POLYS: OnceLock<[(Polygon, Rect); 4]> = OnceLock::new();
             let polys = SEMANTIC_POLYS.get_or_init(build_semantic_stats_polygons);
             let (polygon, bounds) = &polys[stat.index()];
-            let h = tile_rect.height();
-            let right = tile_rect.right() + max_w * 0.10;
-            let bottom = tile_rect.bottom() + (max_w * 0.10).min(h * 0.08);
-            let ceiling = tile_rect.top() + h * 0.26 + 2.0 * AA_FEATHER_PX;
-            let scale = (max_w / bounds.width()).min(((bottom - ceiling).max(8.0)) / bounds.height());
-            let origin = pos2(right, bottom) - bounds.max.to_vec2() * scale;
+            let scale = (budget / bounds.size()).min_elem();
+            let bleed = bounds.size().min_elem() * scale * 0.10;
+            let origin = tile_rect.right_bottom() + vec2(bleed, bleed) - bounds.max.to_vec2() * scale;
             let mesh = polygon.mesh(|p| origin + p.to_vec2() * scale, &clip, fill);
             painter.add(Shape::mesh(mesh));
         }
@@ -460,29 +463,29 @@ pub fn paint_stats_tile_decor(
                 .iter()
                 .map(|&[x, y]| pos2(x, y))
                 .collect();
-            let raw_bounds = Rect::from_points(&points);
-            let poly = Polygon::new(points);
-            let raw_center = raw_bounds.center();
-            let max_dim = (tile_rect.width() * 0.34).min(tile_rect.height() * 0.64);
-            let target_dim = (tile_rect.width().min(tile_rect.height()) * 0.54)
-                .clamp(18.0, max_dim.max(18.0));
-            let scale = target_dim / raw_bounds.width().max(raw_bounds.height()).max(0.01);
+            let raw_center = Rect::from_points(&points).center();
             let (sin_r, cos_r) = rot.sin_cos();
+            let points: Vec<_> = points
+                .into_iter()
+                .map(|p| {
+                    let d = p - raw_center;
+                    pos2(d.x * cos_r - d.y * sin_r, d.x * sin_r + d.y * cos_r)
+                })
+                .collect();
+            let bounds = Rect::from_points(&points);
+            let poly = Polygon::new(points);
+            let scale = (budget / bounds.size()).min_elem();
+            let center = bounds.center();
+            let safe_left = tile_rect.right() - budget.x + AA_FEATHER_PX;
+            let half_size = bounds.size() * (scale * 0.5);
             let anchor_pos = pos2(
-                tile_rect.left() + tile_rect.width() * nx,
-                tile_rect.top() + tile_rect.height() * ny,
+                (tile_rect.left() + tile_rect.width() * nx).max(safe_left + half_size.x),
+                (tile_rect.top() + tile_rect.height() * ny).clamp(
+                    tile_rect.top() + half_size.y * 0.8,
+                    tile_rect.bottom() - half_size.y * 0.8,
+                ),
             );
-            let mesh = poly.mesh(
-                |p| {
-                    let d = (p - raw_center) * scale;
-                    pos2(
-                        anchor_pos.x + d.x * cos_r - d.y * sin_r,
-                        anchor_pos.y + d.x * sin_r + d.y * cos_r,
-                    )
-                },
-                &clip,
-                fill,
-            );
+            let mesh = poly.mesh(|p| anchor_pos + (p - center) * scale, &clip, fill);
             painter.add(Shape::mesh(mesh));
         }
     }
@@ -642,6 +645,25 @@ mod tests {
     }
 
     #[test]
+    fn stats_decor_fit_is_uniform_and_uses_the_full_safe_lane() {
+        for tile_size in [vec2(100.0, 90.0), vec2(230.0, 82.0), vec2(360.0, 150.0)] {
+            let tile = Rect::from_min_size(Pos2::ZERO, tile_size);
+            for source_size in [vec2(0.92, 0.98), vec2(0.88, 0.61), vec2(0.65, 1.08)] {
+                let budget = stats_decor_budget(tile, tile.left());
+                let fit = source_size * (budget / source_size).min_elem();
+                assert!((fit.x / source_size.x - fit.y / source_size.y).abs() < 1e-5);
+                let width_share = fit.x / tile.width();
+                let height_share = fit.y / tile.height();
+                assert!(width_share <= 0.44001 && height_share <= 0.82001);
+                assert!((width_share - 0.44).abs() < 1e-5 || (height_share - 0.82).abs() < 1e-5);
+            }
+            let text_right = tile.left() + tile.width() * 0.7;
+            let budget = stats_decor_budget(tile, text_right);
+            assert!(tile.right() - budget.x >= text_right + AA_FEATHER_PX - 1e-5);
+        }
+    }
+
+    #[test]
     fn stats_default_semantic_silhouettes_are_valid_clipped_and_contrast_safe() {
         let ctx = egui::Context::default();
         let tile = Rect::from_min_size(pos2(12.0, 12.0), vec2(160.0, 82.0));
@@ -664,6 +686,7 @@ mod tests {
                 paint_stats_tile_decor(
                     &painter,
                     tile,
+                    tile.left(),
                     tile_r,
                     kind,
                     [tile_bg, tile_fg],
@@ -683,8 +706,8 @@ mod tests {
             let mut bottom_bleed = false;
             for v in &mesh.vertices {
                 assert!(v.pos.is_finite());
-                assert!(v.pos.y >= tile.top() + tile.height() * 0.26);
-                assert!(v.pos.x >= tile.left() + tile.width() * 0.64);
+                assert!(v.pos.y >= tile.top() + tile.height() * 0.18);
+                assert!(v.pos.x >= tile.left() + tile.width() * 0.56);
                 if v.color != Color32::TRANSPARENT {
                     let sdf = rounded_rect_sdf_per_corner(tile, tile_r, v.pos);
                     assert!(sdf <= 0.1, "{kind:?} vertex outside rounded rect: {sdf}");
@@ -726,6 +749,7 @@ mod tests {
                         paint_stats_tile_decor(
                             &painter,
                             tile,
+                            tile.left(),
                             tile_r,
                             kind,
                             [tile_bg, tile_fg],
@@ -745,8 +769,8 @@ mod tests {
                     for v in &mesh.vertices {
                         assert!(v.pos.is_finite());
                         assert!(
-                            v.pos.x > tile.center().x,
-                            "random stats decor vertex {v:?} leaked onto left half of {tile:?}"
+                            v.pos.x >= tile.left() + tile.width() * 0.56 - 0.01,
+                            "random stats decor vertex {v:?} entered the label lane of {tile:?}"
                         );
                         sum_y += v.pos.y;
                         if v.color != Color32::TRANSPARENT {

@@ -27,6 +27,7 @@ use egui::{
 };
 
 use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::queue::{paint_scroll_edge_fades, queue_row_symmetric_dissolve_alpha};
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::{mix_rgb, unorm_tint};
 use super::clock;
@@ -4121,9 +4122,10 @@ fn render_queue_card(
     let radius = f32::from(card_r.nw);
     let pad_x = optical_safe_pad_x(radius);
     let pad_y = optical_safe_pad_y(radius);
+    const LIST_FRAME_PAD: f32 = 10.0;
     let inner = Rect::from_min_max(
         pos2(card_rect.left() + pad_x, card_rect.top() + pad_y.max(14.0)),
-        pos2(card_rect.right() - pad_x, card_rect.bottom() - radius.max(14.0)),
+        pos2(card_rect.right() - pad_x, card_rect.bottom() - LIST_FRAME_PAD),
     );
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_queue_inner").max_rect(inner),
@@ -4179,7 +4181,7 @@ fn render_queue_card(
                 bento.queue_tab = tab;
             }
 
-            ui.add_space(8.0);
+            ui.add_space(LIST_FRAME_PAD);
 
             match bento.queue_tab {
                 QueueTab::UpNext => render_up_next_list(ui, input, card_r, card_fill, out),
@@ -4193,7 +4195,7 @@ fn render_up_next_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
-    _card_fill: Color32,
+    card_fill: Color32,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -4208,13 +4210,11 @@ fn render_up_next_list(
         return;
     }
 
-    queue_scroll_with_clean_bounds(ui, "bento_up_next_scroll", |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
+    queue_scroll_with_clean_bounds(ui, "bento_up_next_scroll", input.audio.queue.len(), card_fill, |ui, alpha| {
         let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
         for (idx, track) in input.audio.queue.iter().enumerate() {
             let is_active = input.audio.queue_index == Some(idx);
-            let row_h = 54.0;
-            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, BENTO_QUEUE_ROW_H), Sense::hover());
             if !ui.is_rect_visible(row_rect) {
                 continue;
             }
@@ -4281,6 +4281,7 @@ fn render_up_next_list(
                 remove_resp.as_ref(),
                 input.artwork,
                 palette,
+                alpha(row_rect),
                 ("bento_queue_txt", idx),
             );
         }
@@ -4291,7 +4292,7 @@ fn render_liked_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
     card_r: CornerRadius,
-    _card_fill: Color32,
+    card_fill: Color32,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -4306,13 +4307,12 @@ fn render_liked_list(
         return;
     }
 
-    queue_scroll_with_clean_bounds(ui, "bento_liked_scroll", |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
+    let liked_slice = &input.liked_tracks[..input.liked_tracks.len().min(120)];
+    queue_scroll_with_clean_bounds(ui, "bento_liked_scroll", liked_slice.len(), card_fill, |ui, alpha| {
         let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
-        let liked_slice = &input.liked_tracks[..input.liked_tracks.len().min(120)];
         for (idx, track) in liked_slice.iter().enumerate() {
             let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
-            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::hover());
+            let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, BENTO_QUEUE_ROW_H), Sense::hover());
             if !ui.is_rect_visible(row_rect) {
                 continue;
             }
@@ -4351,28 +4351,45 @@ fn render_liked_list(
                 None,
                 input.artwork,
                 palette,
+                alpha(row_rect),
                 ("bento_liked_txt", idx),
             );
         }
     });
 }
 
+const BENTO_QUEUE_ROW_H: f32 = 54.0;
+const BENTO_QUEUE_ROW_GAP: f32 = 6.0;
+const BENTO_QUEUE_LIST_PAD: f32 = 12.0;
+
 fn queue_scroll_with_clean_bounds(
     ui: &mut Ui,
     id: &str,
-    render_rows: impl FnOnce(&mut Ui),
+    row_count: usize,
+    card_fill: Color32,
+    render_rows: impl FnOnce(&mut Ui, &dyn Fn(Rect) -> f32),
 ) {
-    const TOP_PAD: f32 = 8.0;
-    const BOTTOM_PAD: f32 = 14.0;
-
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
-    let _ = m3e_vertical_scroll(ui, id, false, |ui| {
-        ui.add_space(TOP_PAD);
-        render_rows(ui);
-        ui.add_space(BOTTOM_PAD);
+    let scroll = m3e_vertical_scroll(ui, id, false, |ui| {
+        let viewport = ui.clip_rect();
+        let offset = (viewport.top() - ui.cursor().top()).max(0.0);
+        let content_h = row_count as f32 * BENTO_QUEUE_ROW_H
+            + row_count.saturating_sub(1) as f32 * BENTO_QUEUE_ROW_GAP
+            + 2.0 * BENTO_QUEUE_LIST_PAD;
+        let can_scroll_up = offset > 1.0;
+        let can_scroll_down = offset + viewport.height() < content_h - 1.0;
+        let alpha = |row: Rect| queue_row_symmetric_dissolve_alpha(
+            row.top(), row.height(), viewport.top(), viewport.bottom(), can_scroll_up, can_scroll_down,
+        );
+        ui.add_space(BENTO_QUEUE_LIST_PAD);
+        ui.spacing_mut().item_spacing.y = BENTO_QUEUE_ROW_GAP;
+        render_rows(ui, &alpha);
+        // The final row already advanced the cursor by one row gap.
+        ui.add_space(BENTO_QUEUE_LIST_PAD - BENTO_QUEUE_ROW_GAP);
     });
     ui.visuals_mut().clip_rect_margin = clip_margin;
+    paint_scroll_edge_fades(ui.painter(), scroll.inner_rect, card_fill, 2.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4387,18 +4404,19 @@ fn paint_queue_track_row(
     remove_resp: Option<&Response>,
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
+    alpha: f32,
     id_salt: (&str, usize),
 ) -> bool {
-    if !ui.is_rect_visible(row_rect) {
+    if alpha <= 0.0 || !ui.is_rect_visible(row_rect) {
         return false;
     }
     let outer_r = f32::from(card_r.nw);
     let rounding = concentric_corner_radius(outer_r, 14.0);
     let thumb_rounding = concentric_corner_radius(concentric_radius(outer_r, 14.0), 4.0);
     let row_bg = if is_active {
-        palette.secondary_container
+        unorm_tint(palette.secondary_container, alpha)
     } else if hovered {
-        unorm_tint(palette.on_surface, 0.08)
+        unorm_tint(palette.on_surface, 0.08 * alpha)
     } else {
         Color32::TRANSPARENT
     };
@@ -4406,15 +4424,15 @@ fn paint_queue_track_row(
         ui.painter().rect_filled(row_rect, rounding, row_bg);
     }
 
-    let title_fg = if is_active {
+    let title_fg = unorm_tint(if is_active {
         palette.on_secondary_container
     } else {
         palette.on_surface
-    };
+    }, alpha);
     let sub_fg = if is_active {
-        unorm_tint(palette.on_secondary_container, 0.84)
+        unorm_tint(palette.on_secondary_container, 0.84 * alpha)
     } else {
-        palette.on_surface_variant
+        unorm_tint(palette.on_surface_variant, alpha)
     };
 
     let thumb_rect = Rect::from_center_size(
@@ -4428,6 +4446,7 @@ fn paint_queue_track_row(
         track.artwork_url.as_deref(),
         artwork,
         palette,
+        alpha,
     );
 
     let show_remove = hovered && remove_rect.is_some() && !is_active;
@@ -4443,7 +4462,7 @@ fn paint_queue_track_row(
     let right_col_w = dur_galley.size().x.max(28.0);
     let right_slot_left = (dur_right - right_col_w - 10.0).max(thumb_rect.right() + 30.0);
     if rm_t < 0.98 {
-        let dur_col = unorm_tint(sub_fg, 1.0 - rm_t);
+        let dur_col = crate::ui::color::lerp_color(Color32::TRANSPARENT, sub_fg, 1.0 - rm_t);
         let dur_x = (dur_right - dur_galley.size().x).max(thumb_rect.right() + 40.0);
         ui.painter().galley(
             pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
@@ -4457,7 +4476,7 @@ fn paint_queue_track_row(
                 ui.painter().circle_filled(
                     rr.center(),
                     11.0,
-                    unorm_tint(palette.on_surface, 0.10 * rm_t),
+                    unorm_tint(palette.on_surface, 0.10 * rm_t * alpha),
                 );
             }
             paint_icon(
@@ -4465,7 +4484,7 @@ fn paint_queue_track_row(
                 IconKey::Close,
                 rr.center(),
                 10.5,
-                unorm_tint(palette.on_surface_variant, rm_t),
+                unorm_tint(palette.on_surface_variant, rm_t * alpha),
             );
         }
     }
@@ -4515,6 +4534,7 @@ fn paint_track_thumb(
     url: Option<&str>,
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
+    alpha: f32,
 ) {
     let visible = ui.is_rect_visible(rect);
     let tex_id = url.and_then(|u| {
@@ -4527,16 +4547,17 @@ fn paint_track_thumb(
     if let Some(id) = tex_id {
         egui::Image::from_texture(egui::load::SizedTexture::new(id, rect.size()))
             .corner_radius(rounding)
+            .tint(unorm_tint(Color32::WHITE, alpha))
             .paint_at(ui, rect);
     } else if visible {
         ui.painter()
-            .rect_filled(rect, rounding, palette.surface_container_highest);
+            .rect_filled(rect, rounding, unorm_tint(palette.surface_container_highest, alpha));
         paint_icon(
             ui.painter(),
             IconKey::MusicNote,
             rect.center(),
             15.0,
-            palette.on_surface_variant,
+            unorm_tint(palette.on_surface_variant, alpha),
         );
     }
 }
@@ -4944,6 +4965,7 @@ fn paint_stats_tile_organic_decor(
         paint_stats_tile_decor(
             painter,
             tile_rect,
+            tile_rect.left(),
             tile_r,
             kind,
             tile_colors,
@@ -5125,9 +5147,12 @@ fn render_stats_widget(
                         }
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
                             if let Some(kind) = stats_decor_kind_for(*shape) {
+                                let text_right = text_rect.left()
+                                    + lbl_g.size().x.max(pair_w).min(text_rect.width());
                                 paint_stats_tile_decor(
                                     ui.painter(),
                                     tile_rect,
+                                    text_right + 2.0,
                                     tile_r,
                                     kind,
                                     [tile_bg, tile_fg],
@@ -5219,28 +5244,46 @@ fn paint_dashed_guide_rect(painter: &egui::Painter, rect: Rect, color: Color32) 
     }
 }
 
+fn clock_emblem_radius(card_rect: Rect) -> f32 {
+    (card_rect.size().min_elem() * 0.085).clamp(12.0, 28.0)
+}
+
 fn paint_clock_emblem(
     painter: &egui::Painter,
-    center: Pos2,
+    anchor: Pos2,
     radius: f32,
     time: TimeOfDay,
     ink: Color32,
+    align_left: bool,
 ) {
     use super::art_geometry::{PathSegment::Cubic, Polygon, arc, radial_wave, sample_path};
     use std::f32::consts::PI;
     use std::sync::OnceLock;
 
-    static SUN: OnceLock<Polygon> = OnceLock::new();
-    static MOON: OnceLock<Polygon> = OnceLock::new();
-    let glyph = match time {
+    static SUN: OnceLock<(Polygon, f32)> = OnceLock::new();
+    static MOON: OnceLock<(Polygon, f32)> = OnceLock::new();
+    let glyph_with_left = |points: Vec<Pos2>| {
+        let left = Rect::from_points(&points).left();
+        (Polygon::new(points), left)
+    };
+    let center_at = |left| anchor - vec2(if align_left { left * radius } else { 0.0 }, 0.0);
+    let (glyph, left) = match time {
         TimeOfDay::Morning | TimeOfDay::Midday => {
-            SUN.get_or_init(|| radial_wave(Pos2::ZERO, 0.90, 0.10, 9, -90.0))
+            SUN.get_or_init(|| {
+                let sun = radial_wave(Pos2::ZERO, 0.90, 0.10, 9, -90.0);
+                let left = sun.mesh(|p| p, &[], Color32::WHITE).vertices.iter()
+                    .filter(|vertex| vertex.color == Color32::WHITE)
+                    .map(|vertex| vertex.pos.x)
+                    .fold(f32::INFINITY, f32::min);
+                (sun, left)
+            })
         }
         TimeOfDay::Evening => {
+            let stroke = Stroke::new(radius * 0.13, ink);
+            let center = center_at(-0.92 - stroke.width * 0.5 / radius);
             let horizon = center + vec2(0.0, radius * 0.39);
-            let stroke = Stroke::new(1.5_f32, ink);
             painter.add(Shape::line(
-                arc(horizon - vec2(0.0, 2.6), radius * 0.66, PI, PI, 24).collect(),
+                arc(horizon - vec2(0.0, radius * 0.23), radius * 0.66, PI, PI, 24).collect(),
                 stroke,
             ));
             painter.line_segment(
@@ -5250,7 +5293,7 @@ fn paint_clock_emblem(
             return;
         }
         TimeOfDay::Night => MOON.get_or_init(|| {
-            Polygon::new(sample_path(
+            glyph_with_left(sample_path(
                 [0.88, 0.42],
                 &[
                     Cubic([0.47, 1.18], [-0.75, 1.10], [-0.94, 0.35]),
@@ -5261,6 +5304,7 @@ fn paint_clock_emblem(
             ))
         }),
     };
+    let center = center_at(*left);
     painter.add(Shape::mesh(glyph.mesh(|p| center + p.to_vec2() * radius, &[], ink)));
 }
 
@@ -5295,6 +5339,7 @@ fn render_clock_widget(
     } else {
         card_rect.height() >= 132.0 && card_rect.width() >= 110.0
     };
+    let emblem_r = clock_emblem_radius(card_rect);
     let face_rect = if let Some(tier) = condensed_tier {
         match tier {
             clock::CondensedSplitTier::CompactPicker => {
@@ -5304,25 +5349,23 @@ fn render_clock_widget(
                 let radius = f32::from(card_r.nw);
                 let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
                 let edit_inset = if edit_mode { 28.0 } else { 0.0 };
-                let large = card_rect.width().min(card_rect.height()) >= 340.0;
-                let mut emblem_r = if large { 15.0 } else { 11.5 };
-                let date_sz = if large { 14.0 } else { 11.5 };
-                let greet_sz = if large { 15.0 } else { 12.0 };
+                let t = ((card_rect.height() - 120.0) / 220.0).clamp(0.0, 1.0);
+                let date_sz = egui::lerp(13.5..=17.0, t);
+                let greet_sz = egui::lerp(14.5..=19.0, t);
                 let time_of_day = TimeOfDay::from_hour(dt.hour);
 
-                let gap_x = 12.0_f32;
-                let usable_w = (inner.width() - edit_inset).max(100.0);
-                let left_w = (usable_w * 0.62).max(60.0);
+                let gap_x = 10.0;
+                let usable_w = (inner.width() - edit_inset - gap_x).max(0.0);
+                let left_w = usable_w * 0.62;
                 let right_x = inner.left() + left_w + gap_x;
-                let right_w = (inner.right() - edit_inset - right_x).max(40.0);
+                let right_w = usable_w - left_w;
 
                 let date_str = format_clock_date(dt, input.lang);
-                let pill_pad = if inks.date_pill_bg.is_some() { 14.0 } else { 0.0 };
                 let date_g = painter.layout_job(single_line_job(
                     &date_str,
                     font_medium(ui.ctx(), date_sz),
                     inks.date_fg,
-                    (right_w - pill_pad).max(16.0),
+                    right_w,
                 ));
                 let greeting_key = match time_of_day {
                     TimeOfDay::Morning => M3eTextKey::GoodMorning,
@@ -5337,50 +5380,29 @@ fn render_clock_widget(
                     right_w.max(20.0),
                 ));
 
-                let date_h = (date_g.size().y + 8.0).max(20.0);
+                let date_h = date_g.size().y;
                 let greet_h = greeting_g.size().y;
-                let mut row_gap = (inner.height() * 0.055).clamp(4.0, 7.0);
-                let mut stack_h = emblem_r * 2.0 + row_gap + date_h + row_gap + greet_h;
-                if stack_h > inner.height() {
-                    row_gap = 2.0;
-                    emblem_r = ((inner.height() - date_h - greet_h - row_gap * 2.0) * 0.5)
-                        .clamp(8.0, emblem_r);
-                    stack_h = emblem_r * 2.0 + row_gap + date_h + row_gap + greet_h;
-                }
+                let row_gap = (inner.height() * 0.055).clamp(4.0, 7.0);
+                let stack_h = emblem_r * 2.0 + date_h + greet_h + row_gap * 2.0;
                 let stack_top = (inner.center().y - stack_h * 0.5).max(inner.top());
 
                 paint_clock_emblem(
                     &painter,
-                    pos2(right_x + emblem_r, stack_top + emblem_r),
+                    pos2(right_x, stack_top + emblem_r),
                     emblem_r,
                     time_of_day,
                     inks.date_fg,
+                    true,
                 );
 
                 let date_y = stack_top + emblem_r * 2.0 + row_gap;
-                if let Some(pill_bg) = inks.date_pill_bg {
-                    let pill_w = (date_g.size().x + 14.0).min(right_w);
-                    let pill_rect = Rect::from_min_size(
-                        pos2(right_x, date_y),
-                        vec2(pill_w, date_h),
-                    );
-                    painter.rect_filled(pill_rect, date_h * 0.5, pill_bg);
-                    painter.galley(
-                        pos2(pill_rect.left() + 7.0, pill_rect.center().y - date_g.size().y * 0.5),
-                        date_g,
-                        inks.date_fg,
-                    );
-                } else {
-                    painter.galley(
-                        pos2(right_x, date_y + (date_h - date_g.size().y) * 0.5),
-                        date_g,
-                        inks.date_fg,
-                    );
-                }
+                painter.galley(
+                    pos2(right_x - date_g.mesh_bounds.left(), date_y), date_g, inks.date_fg,
+                );
 
                 let greet_y = date_y + date_h + row_gap;
                 painter.galley(
-                    pos2(right_x, greet_y),
+                    pos2(right_x - greeting_g.mesh_bounds.left(), greet_y),
                     greeting_g,
                     inks.greeting_fg,
                 );
@@ -5393,7 +5415,6 @@ fn render_clock_widget(
                 let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
                 let edit_inset = if edit_mode { 28.0 } else { 0.0 };
                 let header_right = inner.right() - edit_inset;
-                let emblem_r = if is_hero { 16.0 } else { 12.0 };
                 let header_h = emblem_r * 2.0;
                 let date_sz = if is_hero { 14.0 } else { 11.0 };
                 let greet_sz = if is_hero { 15.0 } else { 12.0 };
@@ -5404,6 +5425,7 @@ fn render_clock_widget(
                     emblem_r,
                     time_of_day,
                     inks.date_fg,
+                    false,
                 );
                 let date_str = format_clock_date(dt, input.lang);
                 let date_max_w = header_right - inner.left() - header_h - 6.0;
@@ -5472,7 +5494,6 @@ fn render_clock_widget(
         let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
         let edit_inset = if edit_mode { 28.0 } else { 0.0 };
         let header_right = inner.right() - edit_inset;
-        let emblem_r = if landscape { 9.0 } else { 10.5 };
         let header_h = emblem_r * 2.0;
         let time_of_day = TimeOfDay::from_hour(dt.hour);
         let emblem_ink = if style == bong::config::ClockStyle::DualChamber {
@@ -5486,6 +5507,7 @@ fn render_clock_widget(
             emblem_r,
             time_of_day,
             emblem_ink,
+            false,
         );
         let date_str = format_clock_date(dt, input.lang);
         let date_max_w = header_right - inner.left() - header_h - 6.0;
@@ -5595,17 +5617,21 @@ fn render_clock_widget(
         card_rect.shrink2(vec2(px, py))
     };
 
-    clock::paint_face(
-        &painter,
-        face_rect,
-        aspect,
-        style,
-        now,
-        palette,
-        input.lang,
-        !show_chrome,
-        role,
-    );
+    if style == bong::config::ClockStyle::DualChamber && show_chrome {
+        clock::paint_dual_chamber(&painter, face_rect, card_rect, dt, None, palette, role);
+    } else {
+        clock::paint_face(
+            &painter,
+            face_rect,
+            aspect,
+            style,
+            now,
+            palette,
+            input.lang,
+            !show_chrome,
+            role,
+        );
+    }
 
     (face_rect.is_positive() && input.window_visible_unminimized)
         .then(|| now.next_repaint(style))
@@ -9315,9 +9341,10 @@ mod tests {
     }
 
     #[test]
-    fn both_queue_tabs_keep_clean_top_padding_without_edge_fades() {
+    fn both_queue_tabs_keep_symmetric_padding_and_dissolve() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 200.0));
+        let card_fill = Color32::from_rgb(32, 42, 52);
         for id in ["bento_up_next_scroll", "bento_liked_scroll"] {
             let mut clip = Rect::NOTHING;
             let frame = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
@@ -9325,19 +9352,25 @@ mod tests {
                     let mut state = egui::scroll_area::State::default();
                     state.offset.y = 55.0;
                     state.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
-                    queue_scroll_with_clean_bounds(ui, id, |content| {
+                    queue_scroll_with_clean_bounds(ui, id, 12, card_fill, |content, alpha| {
                         clip = content.clip_rect();
-                        let (_, rows) = content.allocate_space(vec2(120.0, 500.0));
-                        assert_eq!(rows.top() - clip.top() + 55.0, 8.0);
+                        let row = |y| Rect::from_center_size(pos2(clip.center().x, y), vec2(120.0, BENTO_QUEUE_ROW_H));
+                        let top = alpha(row(clip.top() + 12.0));
+                        let bottom = alpha(row(clip.bottom() - 12.0));
+                        assert!(top > 0.0 && top < 1.0 && (top - bottom).abs() < 1e-5);
+                        assert_eq!(alpha(row(clip.center().y)), 1.0);
+                        let (_, first) = content.allocate_space(vec2(120.0, BENTO_QUEUE_ROW_H));
+                        assert_eq!(first.top() - clip.top() + 55.0, BENTO_QUEUE_LIST_PAD);
                     });
                 });
             });
-            let fade_meshes = frame
-                .shapes
-                .iter()
-                .filter(|item| matches!(&item.shape, Shape::Mesh(m) if m.vertices.len() == 8))
-                .count();
-            assert_eq!(fade_meshes, 0, "{id}: scroll edge fades must be completely removed");
+            let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 2.0 => Some(rect.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(caps.len(), 2, "{id}");
+            assert_eq!(caps[0].top(), clip.top());
+            assert_eq!(caps[1].bottom(), clip.bottom());
         }
     }
 
@@ -9408,6 +9441,34 @@ mod tests {
         let mut bs_body = "\u{2022} h".to_string();
         assert_eq!(apply_note_bullet_backspace(&prev_body, 4, &mut bs_body, 3), None);
         assert_eq!(bs_body, "\u{2022} h");
+    }
+
+    #[test]
+    fn weather_emblem_scales_both_axes_with_the_card_short_side() {
+        let ctx = egui::Context::default();
+        let small = Rect::from_min_size(Pos2::ZERO, vec2(275.0, 160.0));
+        let large = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 550.0));
+        assert_eq!(clock_emblem_radius(large), 2.0 * clock_emblem_radius(small));
+        for phase in [TimeOfDay::Morning, TimeOfDay::Midday, TimeOfDay::Evening, TimeOfDay::Night] {
+            let size = |card| {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    paint_clock_emblem(&ctx.layer_painter(egui::LayerId::background()), pos2(80.0, 80.0),
+                        clock_emblem_radius(card), phase, Color32::WHITE, true);
+                });
+                let bounds = output.shapes.iter().fold(Rect::NOTHING, |bounds, shape| {
+                    let solid_bounds = match &shape.shape {
+                        Shape::Mesh(mesh) => mesh.vertices.iter().filter(|v| v.color == Color32::WHITE)
+                            .fold(Rect::NOTHING, |rect, vertex| rect.union(Rect::from_min_size(vertex.pos, Vec2::ZERO))),
+                        shape => shape.visual_bounding_rect(),
+                    };
+                    bounds.union(solid_bounds)
+                });
+                assert!((bounds.left() - 80.0).abs() < 0.01, "{phase:?}: {bounds:?}");
+                bounds.size()
+            };
+            let difference = size(large) - size(small) * 2.0;
+            assert!(difference.length() < 0.01, "{phase:?}: {difference:?}");
+        }
     }
 
     #[test]
@@ -9537,6 +9598,14 @@ mod tests {
                 let safe = card_rect.shrink2(vec2(16.32, 10.8));
                 assert!(safe.contains_rect(date), "{style:?}: date {date:?} outside {safe:?}");
                 assert!(safe.contains_rect(greeting), "{style:?}: greeting {greeting:?} outside {safe:?}");
+                if clock::condensed_split_tier(card_rect) == clock::CondensedSplitTier::WideLandscape
+                    && style == ClockStyle::CondensedSplit
+                {
+                    assert!((date.left() - greeting.left()).abs() < 0.5);
+                    assert!(!out.shapes.iter().any(|entry| matches!(&entry.shape,
+                        Shape::Rect(pill) if pill.rect.width() < card_rect.width() && pill.rect.contains_rect(date)
+                    )));
+                }
                 for &(text, bounds) in &glyphs {
                     if text != expected_date && text != expected_greeting {
                         if style == ClockStyle::CondensedSplit

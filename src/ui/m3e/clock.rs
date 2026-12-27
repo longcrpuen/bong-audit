@@ -89,8 +89,6 @@ pub(super) fn is_landscape_layout(aspect: f32) -> bool {
     aspect >= LANDSCAPE_ASPECT_THRESHOLD
 }
 
-const DUAL_CHAMBER_BANNER_ASPECT: f32 = LANDSCAPE_ASPECT_THRESHOLD;
-
 #[derive(Clone, Copy)]
 pub(super) struct CardChromeInks {
     pub(super) date_fg: Color32,
@@ -973,75 +971,63 @@ fn chrono_eq(
     }
 }
 
-fn dual_chamber(
+fn dual_chamber_digit_bounds(bounds: Rect, card: Rect) -> [Rect; 2] {
+    let at = |x, y| card.min + card.size() * vec2(x, y);
+    // The light chamber narrows from right to left as the divider descends.
+    // Each box clears it at its closest corner, in the card's coordinate space.
+    [
+        Rect::from_min_max(at(0.055, 0.08), at(0.49, 0.49)).intersect(bounds),
+        Rect::from_min_max(at(0.53, 0.51), at(0.945, 0.92)).intersect(bounds),
+    ]
+}
+
+pub(super) fn paint_dual_chamber(
     painter: &Painter,
     bounds: Rect,
-    aspect: f32,
+    card: Rect,
     time: LocalDateTime,
     date: Option<String>,
     palette: &M3ePalette,
     role: BentoSurfaceRole,
 ) {
     let (light, dark) = dual_chamber_tones(palette, role);
-    let minutes = format!("{:02}", time.minute);
-    let hh = format!("{:02}", time.hour);
-    if aspect >= DUAL_CHAMBER_BANNER_ASPECT {
-        let face = Face::new(painter, bounds, vec2(260., 136.));
-        // Align both groups across the light and dark chambers with bold responsive scaling.
-        face.display_text(pos2(60., 68.), vec2(116., 104.), hh, dark, font_display_wide);
-        face.colon_dots(pos2(130., 68.), 86., [dark, light]);
-        face.display_text(
-            pos2(200., 68.),
-            vec2(116., 104.),
-            minutes,
-            light,
-            font_display_wide,
-        );
-        face.display_text(
-            pos2(30., 122.),
-            vec2(46., 18.),
-            format!(":{:02}", time.second),
-            dark,
-            font_display_light,
-        );
-        if let Some(date) = date {
-            face.text(pos2(216., 15.), vec2(76., 18.), date, light, false);
-        }
-    } else {
-        let at = |x: f32, y: f32| bounds.min + bounds.size() * vec2(x / 200.0, y / 188.0);
-        let box_at = |x, y, w, h| Rect::from_center_size(at(x, y), at(w, h) - bounds.min);
-        // The stacked groups follow the diagonal between the two chambers.
-        paint_fitted_text(
-            painter,
-            box_at(60., 56., 106., 84.),
-            hh,
-            dark,
-            font_display_black_round,
-        );
-        paint_fitted_text(
-            painter,
-            box_at(142., 128., 106., 84.),
-            minutes,
-            light,
-            font_display_black_round,
-        );
-        if let Some(date) = date {
-            paint_fitted_text(
+    let [hours, minutes] = dual_chamber_digit_bounds(bounds, card);
+    for (rect, value, ink) in [(hours, time.hour, dark), (minutes, time.minute, light)] {
+        if rect.is_positive() {
+            let galley = fit_clock_galley(
                 painter,
-                box_at(158., 24., 70., 20.),
-                date,
-                light,
-                font_semibold,
+                format!("{value:02}"),
+                ink,
+                font_display_black_round,
+                rect.size(),
             );
+            let ink_bounds = optical_bounds(&galley);
+            painter.galley(rect.center() - ink_bounds.center().to_vec2(), galley, ink);
         }
+    }
+    let at = |x, y| card.min + card.size() * vec2(x, y);
+    let box_at = |l, t, r, b| Rect::from_min_max(at(l, t), at(r, b)).intersect(bounds);
+    if let Some(date) = date {
         paint_fitted_text(
             painter,
-            box_at(32., 152., 50., 24.),
-            format!(":{:02}", time.second),
-            dark,
-            font_display_tall_thin,
+            box_at(0.69, 0.075, 0.95, 0.2),
+            date,
+            light,
+            font_semibold,
         );
     }
+    let seconds_font = if card.width() > card.height() {
+        font_display_light
+    } else {
+        font_display_tall_thin
+    };
+    paint_fitted_text(
+        painter,
+        box_at(0.06, 0.72, 0.25, 0.85),
+        format!(":{:02}", time.second),
+        dark,
+        seconds_font,
+    );
 }
 
 /// Paints the foreground clock face inside `bounds` (assuming full-bleed card surface was already
@@ -1076,7 +1062,7 @@ pub(super) fn paint_face(
         ClockStyle::OrbitalBead => orbital(face(224., 224.), now, hh(), mm(), date(), palette),
         ClockStyle::ChronoEq => chrono_eq(&clipped, bounds, now, date(), palette),
         ClockStyle::DualChamber => {
-            dual_chamber(&clipped, bounds, aspect, now, date(), palette, role)
+            paint_dual_chamber(&clipped, bounds, bounds, now, date(), palette, role)
         }
     }
 }
@@ -1099,7 +1085,7 @@ pub(super) fn paint_preview(
     if !is_frameless(style) {
         paint_card_surface(painter, bounds, corner_radius, style, palette, preview_role);
     }
-    let inner = if is_frameless(style) {
+    let inner = if is_frameless(style) || style == ClockStyle::DualChamber {
         bounds
     } else {
         bounds.shrink2(vec2(
@@ -1337,25 +1323,14 @@ mod tests {
                 } else {
                     let (_, seconds) = glyphs(&format!(":{:02}", now.date_time.second));
                     assert_eq!(hour_face, minute_face);
-                    if aspect < DUAL_CHAMBER_BANNER_ASPECT {
-                        assert_eq!(hour_face, family("m3e_display_black_round"));
-                        assert!(hour.center().y < bounds.center().y);
-                        assert!(minute.center().y > bounds.center().y);
-                        assert!(seconds.center().x < hour.center().x);
-                    } else {
-                        assert_eq!(hour_face, family("m3e_display_wide"));
-                        assert!((hour.center().y - minute.center().y).abs() < 1.0);
-                        if (aspect - 1.65).abs() < 0.01 {
-                            assert!(
-                                hour.width() >= bounds.width() * 0.36
-                                    && hour.height() >= bounds.height() * 0.34,
-                                "DualChamber horizontal digits at aspect 1.65 should be enlarged, got {:.1}x{:.1} vs {:.1}x{:.1}",
-                                hour.width(),
-                                hour.height(),
-                                bounds.width(),
-                                bounds.height()
-                            );
-                        }
+                    assert_eq!(hour_face, family("m3e_display_black_round"));
+                    assert!(hour.right() < bounds.center().x && hour.bottom() < bounds.center().y);
+                    assert!(minute.left() > bounds.center().x && minute.top() > bounds.center().y);
+                    assert!(seconds.center().x < hour.center().x);
+                    let boxes = dual_chamber_digit_bounds(bounds, bounds);
+                    for (digits, cell) in [hour, minute].into_iter().zip(boxes) {
+                        assert!(cell.expand(0.5).contains_rect(digits), "{aspect}: {digits:?} outside {cell:?}");
+                        assert!(digits.width() >= cell.width() * 0.85 || digits.height() >= cell.height() * 0.85);
                     }
                 }
             }

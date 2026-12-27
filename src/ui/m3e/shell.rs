@@ -20,12 +20,13 @@ use bong::models::{
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout,
-    Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2, pos2,
+    Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2,
     vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::preset::ThemeMode;
+use crate::ui::classic::queue::{QUEUE_DISSOLVE_H, queue_row_symmetric_dissolve_alpha};
 use crate::ui::classic::shelf::{self, SmoothShelf};
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::classic::{ClassicFrameInput, ClassicFrameOutput, ClassicShell};
@@ -105,12 +106,8 @@ pub(super) fn playbar_reserved_bottom_height(style: M3ePlayerBarStyle) -> f32 {
         M3ePlayerBarStyle::SculptedWave => {
             SCULPTED_WAVE_PLAYBAR_H + FLOATING_PLAYBAR_BOTTOM_INSET + PLAYBAR_CONTENT_GAP_PX
         }
-        M3ePlayerBarStyle::CleanDocked => SHARED_PLAYER_BAR_H,
+        M3ePlayerBarStyle::CleanDocked => SHARED_PLAYER_BAR_H + PLAYBAR_CONTENT_GAP_PX,
     }
-}
-
-pub(super) fn floating_player_bar_scroll_clearance(_style: M3ePlayerBarStyle) -> f32 {
-    18.0
 }
 
 pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBarStyle) -> Rect {
@@ -371,8 +368,6 @@ pub struct M3eShellState {
     last_detail_open: (bool, bool),
     playing_motion_active: bool,
     disc_motion_active: bool,
-    active_page_scroll_y: f32,
-    top_bar_scroll_t: f32,
     last_frame_at: Instant,
 }
 
@@ -434,8 +429,6 @@ impl Default for M3eShellState {
             last_detail_open: (false, false),
             playing_motion_active: false,
             disc_motion_active: false,
-            active_page_scroll_y: 0.0,
-            top_bar_scroll_t: 0.0,
             last_frame_at: Instant::now(),
         }
     }
@@ -953,11 +946,6 @@ impl M3eShellState {
         let bar_panel_h = player_bar_panel_height(bar_style);
         let show_persistent_dock = !show_bento_post_nav;
         let vibe_attached_bar = show_bento_post_nav && focus_visible;
-        let scroll_bottom_clearance = if show_persistent_dock {
-            floating_player_bar_scroll_clearance(bar_style)
-        } else {
-            0.0
-        };
         if show_persistent_dock {
             egui::TopBottomPanel::bottom("m3e_shared_player_bar")
                 .exact_height(playbar_reserved_bottom_height(bar_style))
@@ -1025,7 +1013,6 @@ impl M3eShellState {
                     self.last_central_panel_rect = Some(ui.max_rect());
                 }
                 if show_bento_now {
-                    self.active_page_scroll_y = 0.0;
                     let bento_out = render_bento_canvas(
                         ui,
                         &mut classic.appearance.m3e,
@@ -1087,7 +1074,6 @@ impl M3eShellState {
                         && input.artist_page.is_none();
 
                     if initial_loading && !is_explore_or_library_tab {
-                        self.active_page_scroll_y = 0.0;
                         let skel_kind = if input.playlist_page.is_some()
                             || input.artist_page.is_some()
                         {
@@ -1103,8 +1089,6 @@ impl M3eShellState {
                                 render_m3e_loading_skeleton(ui, skel_kind, &palette, card_r);
                             });
                     } else {
-                        let prev_scroll_y = self.active_page_scroll_y;
-                        let mut next_scroll_y = 0.0_f32;
                         let (page_actions, hover_rep, tab_coarse) =
                             self.render_native_tab_view(
                                 ui,
@@ -1116,16 +1100,12 @@ impl M3eShellState {
                                 &mut input,
                                 card_r,
                                 bar_panel_h,
-                                scroll_bottom_clearance,
                                 dt,
                                 reset_scroll,
-                                &mut next_scroll_y,
                                 &mut full_settings_out,
                                 &mut out.player_actions.open_external_url,
                             );
-                        self.active_page_scroll_y = if reset_scroll { 0.0 } else { next_scroll_y };
-                        page_hover_repaint = hover_rep
-                            || ((prev_scroll_y > 1.0) != (self.active_page_scroll_y > 1.0));
+                        page_hover_repaint = hover_rep;
                         coarse_clock_repaint = tab_coarse;
                         let prev_views = std::mem::take(&mut out.view_actions);
                         out.view_actions = merge_views_actions(prev_views, page_actions);
@@ -1332,14 +1312,13 @@ impl M3eShellState {
         }
 
         // 7) Right Slide-In `M3E Studio` Inspector & SoundCloud Account Popover.
-        const DRAWER_PLAYBAR_GAP_PX: f32 = 8.0;
-        let playbar_bottom_inset = self
-            .last_mini_dock_rect
-            .map_or(0.0, |bar_rect| (screen_rect.bottom() - bar_rect.top()).max(0.0));
+        let playbar_bottom_inset = self.last_mini_dock_rect.map_or(0.0, |bar_rect| {
+            (screen_rect.bottom() - bar_rect.top()).max(0.0)
+        });
         let drawer_bottom_inset = if self.last_mini_dock_rect.is_some() {
-            playbar_bottom_inset + DRAWER_PLAYBAR_GAP_PX
+            playbar_bottom_inset + PLAYBAR_CONTENT_GAP_PX
         } else {
-            0.0
+            10.0
         };
         let wp_err_str = self.wallpaper_error.map(|k| i18n::m3e_text(lang, k));
         let settings_out = render_m3e_settings_drawer(
@@ -1727,7 +1706,7 @@ impl M3eShellState {
                             pos2(sheet_rect.left() + 14.0, header_rect.bottom() + 8.0),
                             pos2(
                                 (sheet_rect.right() - 14.0).max(sheet_rect.left() + 80.0),
-                                (sheet_rect.bottom() - 14.0).max(header_rect.bottom() + 48.0),
+                                (sheet_rect.bottom() - 12.0).max(header_rect.bottom() + 8.0),
                             ),
                         );
                         ui.scope_builder(
@@ -1748,6 +1727,7 @@ impl M3eShellState {
                                     classic.appearance.m3e.motion_preset,
                                     26.0,
                                     14.0,
+                                    0.0,
                                     1.0,
                                     classic,
                                     input,
@@ -1900,43 +1880,6 @@ impl M3eShellState {
             ),
         );
         self.last_top_drag_rect = panel_rect;
-        let on_bento = self.destination == M3eDestination::Bento
-            && input.playlist_page.is_none()
-            && input.artist_page.is_none();
-        let scroll_target = if !on_bento && self.active_page_scroll_y > 1.0 {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
-        if (scroll_target - self.top_bar_scroll_t).abs() > 0.002 {
-            let step = (dt * 10.0).clamp(0.08, 1.0);
-            self.top_bar_scroll_t += (scroll_target - self.top_bar_scroll_t) * step;
-            if (scroll_target - self.top_bar_scroll_t).abs() <= 0.002 {
-                self.top_bar_scroll_t = scroll_target;
-            } else {
-                needs_repaint = true;
-            }
-        } else {
-            self.top_bar_scroll_t = scroll_target;
-        }
-        if self.top_bar_scroll_t > 0.001 {
-            let bar_bg = if self.top_bar_scroll_t >= 0.999 {
-                palette.surface_container_low
-            } else {
-                unorm_tint(palette.surface_container_low, self.top_bar_scroll_t)
-            };
-            ui.painter().rect_filled(panel_rect, CornerRadius::ZERO, bar_bg);
-            ui.painter().line_segment(
-                [
-                    pos2(panel_rect.left(), panel_rect.bottom() - 0.5),
-                    pos2(panel_rect.right(), panel_rect.bottom() - 0.5),
-                ],
-                Stroke::new(
-                    1.0_f32,
-                    unorm_tint(palette.outline_variant, 0.45 * self.top_bar_scroll_t),
-                ),
-            );
-        }
         let bg_drag_resp = ui.interact(
             panel_rect,
             Id::new("m3e_top_bar_bg_drag"),
@@ -3521,10 +3464,8 @@ impl M3eShellState {
         input: &mut ClassicFrameInput<'_>,
         card_r: CornerRadius,
         bar_panel_h: f32,
-        scroll_bottom_clearance: f32,
         dt: f32,
         reset_scroll: bool,
-        page_scroll_y: &mut f32,
         full_settings_out: &mut Option<M3eSettingsOutput>,
         open_external_url: &mut Option<String>,
     ) -> (ViewsActions, bool, Option<Duration>) {
@@ -3546,8 +3487,6 @@ impl M3eShellState {
                 input,
                 queue_open,
                 reset_scroll,
-                scroll_bottom_clearance,
-                page_scroll_y,
                 &mut actions,
                 open_external_url,
             );
@@ -3566,8 +3505,6 @@ impl M3eShellState {
                 input,
                 queue_open,
                 reset_scroll,
-                scroll_bottom_clearance,
-                page_scroll_y,
                 &mut actions,
                 open_external_url,
             );
@@ -3587,8 +3524,6 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
-                    scroll_bottom_clearance,
-                    page_scroll_y,
                     &mut self.home_hover_tiles,
                     &mut self.home_shuffle_hover,
                     input,
@@ -3609,8 +3544,6 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
-                    scroll_bottom_clearance,
-                    page_scroll_y,
                     &mut self.explore_kind_group,
                     &mut self.explore_genre_group,
                     input,
@@ -3628,8 +3561,6 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
-                    scroll_bottom_clearance,
-                    page_scroll_y,
                     input,
                     &mut actions,
                     open_external_url,
@@ -3645,8 +3576,6 @@ impl M3eShellState {
                     classic,
                     queue_open,
                     reset_scroll,
-                    scroll_bottom_clearance,
-                    page_scroll_y,
                     input,
                     &mut actions,
                     open_external_url,
@@ -3689,7 +3618,6 @@ impl M3eShellState {
                         actions: &mut actions,
                     }),
                 );
-                *page_scroll_y = full_out.scroll_offset_y;
                 hover_repaint |= full_out.needs_repaint;
                 *full_settings_out = Some(full_out);
             }
@@ -4322,26 +4250,119 @@ pub(super) fn render_m3e_track_context_menu(
     true
 }
 
-fn m3e_page_content_margin(
-    ui: &mut egui::Ui,
-    bottom_clearance: f32,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
+const PAGE_DISSOLVE_ID: &str = "m3e_page_dissolve";
+type PageItemPaint = (std::ops::Range<usize>, Rect);
+
+struct PageDissolveItem {
+    ctx: egui::Context,
+    layer: egui::LayerId,
+    bounds: Rect,
+    start: usize,
+}
+
+impl Drop for PageDissolveItem {
+    fn drop(&mut self) {
+        let end = self.ctx.graphics_mut(|graphics| graphics.entry(self.layer).next_idx().0);
+        if self.start == end {
+            return;
+        }
+        self.ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<PageItemPaint>>(Id::new(PAGE_DISSOLVE_ID))
+                .push((self.start..end, self.bounds));
+        });
+    }
+}
+
+fn page_dissolve_item(ui: &Ui, bounds: Rect) -> Option<PageDissolveItem> {
+    let viewport = ui.ctx().data(|data| data.get_temp::<Rect>(Id::new(PAGE_DISSOLVE_ID)))?;
+    if !viewport.intersects(bounds)
+        || (bounds.top() >= viewport.top() + QUEUE_DISSOLVE_H
+            && bounds.bottom() <= viewport.bottom() - QUEUE_DISSOLVE_H)
+    {
+        return None;
+    }
+    let ctx = ui.ctx().clone();
+    let layer = ui.layer_id();
+    let start = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx().0);
+    Some(PageDissolveItem { ctx, layer, bounds, start })
+}
+
+fn m3e_page_scroll(ui: &mut Ui, id: &str, reset_scroll: bool, add_contents: impl FnOnce(&mut Ui)) {
+    use egui::layers::ShapeIdx;
+
+    ui.add_space(PLAYBAR_CONTENT_GAP_PX);
+    let viewport_top = ui.cursor().top();
+    let layer = ui.layer_id();
+    let ctx = ui.ctx().clone();
+    let key = Id::new(PAGE_DISSOLVE_ID);
+    let mut shape_indices = 0..0;
+    let mut rendered_offset = 0.0;
+    let clip_margin = ui.visuals().clip_rect_margin;
+    ui.visuals_mut().clip_rect_margin = 0.0;
+    let scroll = m3e_vertical_scroll(ui, id, reset_scroll, |ui| {
+        let viewport = ui.clip_rect();
+        rendered_offset = (viewport_top - ui.cursor().top()).max(0.0);
+        ctx.data_mut(|data| data.insert_temp(key, viewport));
+        shape_indices.start = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx().0);
+        add_contents(ui);
+        shape_indices.end = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx().0);
+    });
+    ui.visuals_mut().clip_rect_margin = clip_margin;
+    let mut items = ctx.data_mut(|data| {
+        data.remove::<Rect>(key);
+        data.remove_temp::<Vec<PageItemPaint>>(key).unwrap_or_default()
+    });
+    items.sort_unstable_by_key(|(range, _)| range.start);
+    let mut items = items.into_iter().peekable();
+    let mut item = None;
+    let viewport = scroll.inner_rect.intersect(ui.clip_rect());
+    let can_scroll_up = rendered_offset > 1.0;
+    let can_scroll_down = rendered_offset + viewport.height() < scroll.content_size.y - 1.0;
+
+    // Fade page content in place so its existing clip, layer and hit targets stay intact.
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        for index in shape_indices {
+            if items.peek().is_some_and(|(range, _)| range.start == index) {
+                item = items.next();
+            }
+            list.mutate_shape(ShapeIdx(index), |entry| {
+                entry.clip_rect = entry.clip_rect.intersect(viewport);
+                if !(can_scroll_up || can_scroll_down) {
+                    return;
+                }
+                let mut bounds = item.as_ref().filter(|(range, _)| range.contains(&index))
+                    .map_or_else(|| entry.shape.visual_bounding_rect(), |(_, bounds)| *bounds);
+                // Use the visible portion of tall cards and section surfaces to avoid
+                // dissolving the entire card while the viewport is inside it.
+                if bounds.height() > QUEUE_DISSOLVE_H * 2.0 {
+                    bounds = bounds.intersect(viewport);
+                }
+                if !bounds.is_positive() {
+                    return;
+                }
+                let alpha = queue_row_symmetric_dissolve_alpha(
+                    bounds.top(), bounds.height(), viewport.top(), viewport.bottom(),
+                    can_scroll_up, can_scroll_down,
+                );
+                if alpha < 1.0 {
+                    egui::epaint::shape_transform::adjust_colors(&mut entry.shape, move |color| {
+                        if *color != Color32::PLACEHOLDER {
+                            *color = crate::ui::color::lerp_color(Color32::TRANSPARENT, *color, alpha);
+                        }
+                    });
+                }
+            });
+        }
+    });
+}
+
+fn m3e_page_content_margin(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .inner_margin(Margin {
-            left: 22,
-            right: 22,
-            top: 8,
-            bottom: if bottom_clearance > 0.0 { 0 } else { 18 },
-        })
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
+        .inner_margin(Margin::symmetric(22, 0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
-            if bottom_clearance > 0.0 {
-                ui.add_space(bottom_clearance);
-            }
         });
 }
 
@@ -4462,8 +4483,6 @@ fn render_home_tab(
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
-    scroll_bottom_clearance: f32,
-    page_scroll_y: &mut f32,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     shuffle_hover: &mut Spring1D,
     input: &mut ClassicFrameInput<'_>,
@@ -4555,8 +4574,8 @@ fn render_home_tab(
     }
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
-    let scroll_out = m3e_vertical_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
+    m3e_page_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
+        m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 16.0;
 
             // Expressive M3E Home Hero (`primary_container` tonal depth, unboxed metadata,
@@ -5063,7 +5082,6 @@ fn render_home_tab(
             }
         });
     });
-    *page_scroll_y = scroll_out.state.offset.y;
     (hover_repaint, coarse_clock)
 }
 
@@ -5089,15 +5107,13 @@ fn render_home_single_tracks_grid(
     let two_cols = avail_w >= 640.0 && tracks.len() > 1;
     let gap = 12.0;
     let step = if two_cols { 2 } else { 1 };
-    let clip_bottom = ui.clip_rect().bottom();
 
     for pair_start in (0..tracks.len()).step_by(step) {
         let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, 54.0), Sense::hover());
         if !ui.is_rect_visible(row_rect) {
             continue;
         }
-        let row_alpha =
-            crate::ui::classic::queue::queue_row_dissolve_alpha(row_rect.top(), 54.0, clip_bottom);
+        let _dissolve = page_dissolve_item(ui, row_rect);
         let cells: [Option<Rect>; 2] = if two_cols {
             let (l, r) = split_two_column_row(row_rect, gap);
             [Some(l), Some(r)]
@@ -5114,9 +5130,6 @@ fn render_home_single_tracks_grid(
                 break;
             }
             let track = &tracks[idx];
-            if row_alpha <= 0.01 {
-                continue;
-            }
             crate::ui::classic::queue::child_no_advance(
                 ui,
                 UiBuilder::new()
@@ -5138,11 +5151,11 @@ fn render_home_single_tracks_grid(
                         .on_hover_cursor(CursorIcon::PointingHand);
                     let is_active = active_track_id == Some(track.id);
                     let bg = if is_active {
-                        unorm_tint(palette.secondary_container, row_alpha)
+                        palette.secondary_container
                     } else if resp.hovered() {
-                        unorm_tint(palette.on_surface, 0.08 * row_alpha)
+                        unorm_tint(palette.on_surface, 0.08)
                     } else {
-                        unorm_tint(palette.surface_container, 0.65 * row_alpha)
+                        unorm_tint(palette.surface_container, 0.65)
                     };
                     ui.painter()
                         .rect_filled(cell_rect, CornerRadius::same(14), bg);
@@ -5151,23 +5164,19 @@ fn render_home_single_tracks_grid(
                         pos2(cell_rect.left() + 26.0, cell_rect.center().y),
                         vec2(38.0, 38.0),
                     );
-                    paint_simple_thumb_alpha(
+                    paint_simple_thumb(
                         ui,
                         thumb_rect,
                         track.artwork_url.as_deref(),
                         artwork,
                         palette,
-                        row_alpha,
                     );
 
-                    let dur_color = unorm_tint(
-                        if is_active {
-                            palette.on_secondary_container
-                        } else {
-                            palette.on_surface_variant
-                        },
-                        row_alpha,
-                    );
+                    let dur_color = if is_active {
+                        palette.on_secondary_container
+                    } else {
+                        palette.on_surface_variant
+                    };
                     let dur_g = ui.painter().layout_no_wrap(
                         format_duration_ms(track.duration_ms),
                         controls::font_mono_bold(ui.ctx(), 11.0),
@@ -5199,14 +5208,11 @@ fn render_home_single_tracks_grid(
                                 egui::Label::new(
                                     RichText::new(&track.title)
                                         .font(font_semibold(ui.ctx(), 13.0))
-                                        .color(unorm_tint(
-                                            if is_active {
-                                                palette.on_secondary_container
-                                            } else {
-                                                palette.on_surface
-                                            },
-                                            row_alpha,
-                                        )),
+                                        .color(if is_active {
+                                            palette.on_secondary_container
+                                        } else {
+                                            palette.on_surface
+                                        }),
                                 )
                                 .truncate()
                                 .selectable(false),
@@ -5214,7 +5220,7 @@ fn render_home_single_tracks_grid(
                             let link_col = palette.primary;
                             let art_hovered = ui.rect_contains_pointer(text_rect);
                             let art_col = if art_hovered || is_active {
-                                unorm_tint(link_col, row_alpha)
+                                link_col
                             } else {
                                 dur_color
                             };
@@ -5224,7 +5230,7 @@ fn render_home_single_tracks_grid(
                                 art_col,
                                 link_col,
                                 is_active,
-                                row_alpha,
+                                1.0,
                             );
                             if art_resp.clicked() {
                                 actions.open_artist_by_name =
@@ -5346,6 +5352,7 @@ fn render_m3e_shelf_card(
             if !ui.is_rect_visible(cell_rect) {
                 return;
             }
+            let _dissolve = page_dissolve_item(ui, cell_rect);
             ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
 
             if let Some((drag, list_id, drag_idx, track)) = drag_source {
@@ -5615,8 +5622,6 @@ fn render_explore_tab(
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
-    scroll_bottom_clearance: f32,
-    page_scroll_y: &mut f32,
     kind_group: &mut DynamicButtonGroupState,
     genre_group: &mut DynamicButtonGroupState,
     input: &mut ClassicFrameInput<'_>,
@@ -5624,8 +5629,8 @@ fn render_explore_tab(
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
-    let scroll_out = m3e_vertical_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
+    m3e_page_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
+        m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             // Keep top filter header & genre chips 100% stationary during partial loading/switching.
@@ -5735,19 +5740,14 @@ fn render_explore_tab(
                         let gap = 14.0;
                         let avail_w = ui.available_width().max(260.0);
                         let list_id = Id::new("m3e_explore_drag");
-                        let clip_bottom = ui.clip_rect().bottom();
                         for pair_start in (0..tracks.len()).step_by(2) {
                             let (full_row_rect, _) =
                                 ui.allocate_exact_size(vec2(avail_w, 60.0), Sense::hover());
-                            let row_alpha = crate::ui::classic::queue::queue_row_dissolve_alpha(
-                                full_row_rect.top(),
-                                60.0,
-                                clip_bottom,
-                            );
-                            if row_alpha <= 0.01 {
+                            if !ui.is_rect_visible(full_row_rect) {
                                 ui.add_space(6.0);
                                 continue;
                             }
+                            let _dissolve = page_dissolve_item(ui, full_row_rect);
                             let (left_rect, right_rect) =
                                 split_two_column_row(full_row_rect, gap);
                             for (col, cell_rect) in [left_rect, right_rect].into_iter().enumerate() {
@@ -5787,15 +5787,9 @@ fn render_explore_tab(
                                             .is_some_and(|t| t.id == track.id);
                                         if is_active || resp.hovered() {
                                             let bg = if is_active {
-                                                unorm_tint(
-                                                    palette.secondary_container,
-                                                    row_alpha,
-                                                )
+                                                palette.secondary_container
                                             } else {
-                                                unorm_tint(
-                                                    palette.on_surface,
-                                                    0.08 * row_alpha,
-                                                )
+                                                unorm_tint(palette.on_surface, 0.08)
                                             };
                                             ui.painter().rect_filled(
                                                 cell_rect,
@@ -5809,26 +5803,22 @@ fn render_explore_tab(
                                             Align2::CENTER_CENTER,
                                             format!("{:02}", idx + 1),
                                             font_display(ui.ctx(), 17.0),
-                                            unorm_tint(palette.tertiary, row_alpha),
+                                            palette.tertiary,
                                         );
                                         let thumb_rect = Rect::from_center_size(
                                             pos2(cell_rect.left() + 56.0, cell_rect.center().y),
                                             vec2(42.0, 42.0),
                                         );
-                                        paint_simple_thumb_alpha(
+                                        paint_simple_thumb(
                                             ui,
                                             thumb_rect,
                                             track.artwork_url.as_deref(),
                                             input.artwork,
                                             palette,
-                                            row_alpha,
                                         );
 
                                         let chip_txt = format_duration_ms(track.duration_ms);
-                                        let chip_fg = unorm_tint(
-                                            palette.on_primary_container,
-                                            row_alpha,
-                                        );
+                                        let chip_fg = palette.on_primary_container;
                                         let chip_g = ui.painter().layout_no_wrap(
                                             chip_txt,
                                             font_mono_bold(ui.ctx(), 10.5),
@@ -5846,7 +5836,7 @@ fn render_explore_tab(
                                         ui.painter().rect_filled(
                                             chip_rect,
                                             CornerRadius::same(11),
-                                            unorm_tint(palette.primary_container, row_alpha),
+                                            palette.primary_container,
                                         );
                                         ui.painter().galley(
                                             chip_rect.center() - chip_g.size() * 0.5,
@@ -5880,10 +5870,7 @@ fn render_explore_tab(
                                                                 ui.ctx(),
                                                                 13.0,
                                                             ))
-                                                            .color(unorm_tint(
-                                                                palette.on_surface,
-                                                                row_alpha,
-                                                            )),
+                                                            .color(palette.on_surface),
                                                     )
                                                     .truncate(),
                                                 );
@@ -5891,12 +5878,9 @@ fn render_explore_tab(
                                                 let art_col = if ui.rect_contains_pointer(text_rect)
                                                     || is_active
                                                 {
-                                                    unorm_tint(link_col, row_alpha)
+                                                    link_col
                                                 } else {
-                                                    unorm_tint(
-                                                        palette.on_surface_variant,
-                                                        row_alpha,
-                                                    )
+                                                    palette.on_surface_variant
                                                 };
                                                 let art_resp = controls::render_artist_link(
                                                     ui,
@@ -5904,7 +5888,7 @@ fn render_explore_tab(
                                                     art_col,
                                                     link_col,
                                                     is_active,
-                                                    row_alpha,
+                                                    1.0,
                                                 );
                                                 if art_resp.clicked() {
                                                     actions.open_artist_by_name = Some((
@@ -5977,7 +5961,6 @@ fn render_explore_tab(
             });
         });
     });
-    *page_scroll_y = scroll_out.state.offset.y;
     needs_repaint
 }
 
@@ -6209,16 +6192,14 @@ fn render_search_tab(
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
-    scroll_bottom_clearance: f32,
-    page_scroll_y: &mut f32,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
-    let scroll_out = m3e_vertical_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
+    m3e_page_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
+        m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             ui.horizontal_wrapped(|ui| {
@@ -6449,7 +6430,6 @@ fn render_search_tab(
             });
         });
     });
-    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6462,14 +6442,12 @@ fn render_library_tab(
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
-    scroll_bottom_clearance: f32,
-    page_scroll_y: &mut f32,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
-    let scroll_out = m3e_vertical_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
+    m3e_page_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
+        m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             let subtabs = [
@@ -6679,7 +6657,6 @@ fn render_library_tab(
                     });
         });
     });
-    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6694,14 +6671,12 @@ fn render_playlist_detail_view(
     input: &mut ClassicFrameInput<'_>,
     queue_open: bool,
     reset_scroll: bool,
-    scroll_bottom_clearance: f32,
-    page_scroll_y: &mut f32,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
-    let scroll_out = m3e_vertical_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
+    m3e_page_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
+        m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
@@ -6814,7 +6789,6 @@ fn render_playlist_detail_view(
             });
         });
     });
-    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6829,14 +6803,12 @@ fn render_artist_detail_view(
     input: &mut ClassicFrameInput<'_>,
     queue_open: bool,
     reset_scroll: bool,
-    scroll_bottom_clearance: f32,
-    page_scroll_y: &mut f32,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
-    let scroll_out = m3e_vertical_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
-        m3e_page_content_margin(ui, scroll_bottom_clearance, |ui| {
+    m3e_page_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
+        m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
@@ -6963,7 +6935,6 @@ fn render_artist_detail_view(
                 });
         });
     });
-    *page_scroll_y = scroll_out.state.offset.y;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6987,7 +6958,6 @@ fn render_spacious_track_rows(
 ) {
     ui.spacing_mut().item_spacing.y = 6.0;
     let list_id = Id::new((id_salt, "drag"));
-    let clip_bottom = ui.clip_rect().bottom();
     for (idx, track) in tracks.iter().enumerate() {
         let is_active = active_track_id == Some(track.id);
         let row_w = ui.available_width().max(60.0);
@@ -7000,15 +6970,11 @@ fn render_spacious_track_rows(
         if !ui.is_rect_visible(row_rect) {
             return;
         }
-        let row_alpha =
-            crate::ui::classic::queue::queue_row_dissolve_alpha(row_rect.top(), 56.0, clip_bottom);
-        if row_alpha <= 0.01 {
-            return;
-        }
+        let _dissolve = page_dissolve_item(ui, row_rect);
         let bg = if is_active {
-            unorm_tint(palette.secondary_container, row_alpha)
+            palette.secondary_container
         } else if resp.hovered() {
-            unorm_tint(palette.on_surface, 0.08 * row_alpha)
+            unorm_tint(palette.on_surface, 0.08)
         } else {
             Color32::TRANSPARENT
         };
@@ -7020,16 +6986,15 @@ fn render_spacious_track_rows(
             pos2(row_rect.left() + 26.0, row_rect.center().y),
             vec2(40.0, 40.0),
         );
-        paint_simple_thumb_alpha(
+        paint_simple_thumb(
             ui,
             thumb_rect,
             track.artwork_url.as_deref(),
             artwork,
             palette,
-            row_alpha,
         );
 
-        let dur_col = unorm_tint(palette.on_surface_variant, row_alpha);
+        let dur_col = palette.on_surface_variant;
         let dur_g = ui.painter().layout_no_wrap(
             format_duration_ms(track.duration_ms),
             font_mono_bold(ui.ctx(), 11.5),
@@ -7057,7 +7022,7 @@ fn render_spacious_track_rows(
                 ui.painter().circle_filled(
                     hr.center(),
                     13.0,
-                    unorm_tint(palette.on_surface, 0.08 * row_alpha),
+                    unorm_tint(palette.on_surface, 0.08),
                 );
             }
             vector::paint_icon(
@@ -7069,14 +7034,11 @@ fn render_spacious_track_rows(
                 },
                 hr.center(),
                 13.5,
-                unorm_tint(
-                    if is_liked {
-                        palette.primary
-                    } else {
-                        palette.on_surface_variant
-                    },
-                    row_alpha,
-                ),
+                if is_liked {
+                    palette.primary
+                } else {
+                    palette.on_surface_variant
+                },
             );
             if h_resp.clicked() {
                 actions.toggle_like = Some(track.clone());
@@ -7108,23 +7070,20 @@ fn render_spacious_track_rows(
                     egui::Label::new(
                         RichText::new(&track.title)
                             .font(font_semibold(ui.ctx(), 13.0))
-                            .color(unorm_tint(
-                                if is_active {
-                                    palette.on_secondary_container
-                                } else {
-                                    palette.on_surface
-                                },
-                                row_alpha,
-                            )),
+                            .color(if is_active {
+                                palette.on_secondary_container
+                            } else {
+                                palette.on_surface
+                            }),
                     )
                     .truncate()
                     .selectable(false),
                 );
                 let link_col = palette.primary;
                 let art_col = if ui.rect_contains_pointer(text_rect) || is_active {
-                    unorm_tint(link_col, row_alpha)
+                    link_col
                 } else {
-                    unorm_tint(palette.on_surface_variant, row_alpha)
+                    palette.on_surface_variant
                 };
                 let art_resp = controls::render_artist_link(
                     ui,
@@ -7132,7 +7091,7 @@ fn render_spacious_track_rows(
                     art_col,
                     link_col,
                     is_active,
-                    row_alpha,
+                    1.0,
                 );
                 if art_resp.clicked() {
                     actions.open_artist_by_name =
@@ -7212,6 +7171,7 @@ fn render_playlist_rows(
         if !ui.is_rect_visible(row_rect) {
             return;
         }
+        let _dissolve = page_dissolve_item(ui, row_rect);
         let thumb_rect = Rect::from_center_size(
             pos2(row_rect.left() + 26.0, row_rect.center().y),
             vec2(40.0, 40.0),
@@ -7312,6 +7272,7 @@ fn render_artist_rows(
         if !ui.is_rect_visible(row_rect) {
             return;
         }
+        let _dissolve = page_dissolve_item(ui, row_rect);
         if resp.hovered() {
             ui.painter().rect_filled(
                 row_rect,
@@ -7357,37 +7318,20 @@ fn paint_simple_thumb(
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
 ) {
-    paint_simple_thumb_alpha(ui, rect, url, artwork, palette, 1.0);
-}
-
-fn paint_simple_thumb_alpha(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    url: Option<&str>,
-    artwork: &mut ArtworkCache,
-    palette: &M3ePalette,
-    alpha: f32,
-) {
     let rounding = CornerRadius::same(10);
-    let alpha = alpha.clamp(0.0, 1.0);
     let tex_id = url.and_then(|u| artwork.get_or_request(ui.ctx(), u));
     if let Some(id) = tex_id {
         egui::Image::from_texture(egui::load::SizedTexture::new(id, rect.size()))
             .corner_radius(rounding)
-            .tint(unorm_tint(Color32::WHITE, alpha))
             .paint_at(ui, rect);
     } else {
-        ui.painter().rect_filled(
-            rect,
-            rounding,
-            unorm_tint(palette.surface_container_highest, alpha),
-        );
+        ui.painter().rect_filled(rect, rounding, palette.surface_container_highest);
         vector::paint_icon(
             ui.painter(),
             IconKey::MusicNote,
             rect.center(),
             16.0,
-            unorm_tint(palette.on_surface_variant, alpha),
+            palette.on_surface_variant,
         );
     }
 }
@@ -12466,26 +12410,17 @@ mod tests {
                 assert!(cr.nw >= 28 && cr.sw >= 28, "FloatingPill must be full pill: {cr:?}");
             }
 
-            // CentralPanel terminates strictly above floating playbar (8px clearance),
-            // whereas CleanDocked reserves its full 84px bottom panel height.
+            // The same viewport clearance applies to every Playbar style.
             let central_rect = h
                 .shell
                 .last_central_panel_rect
                 .expect("central panel rect recorded");
-            if is_floating_player_bar(style) {
-                let expected_bottom = bar_rect.top() - PLAYBAR_CONTENT_GAP_PX;
-                assert!(
-                    (central_rect.bottom() - expected_bottom).abs() < 0.5,
-                    "CentralPanel must stop above floating {style:?} (expected {expected_bottom}), got {}",
-                    central_rect.bottom()
-                );
-            } else {
-                assert!(
-                    (central_rect.bottom() - (screen.bottom() - SHARED_PLAYER_BAR_H)).abs() < 0.5,
-                    "CleanDocked must reserve bottom panel height, got {}",
-                    central_rect.bottom()
-                );
-            }
+            let expected_bottom = bar_rect.top() - PLAYBAR_CONTENT_GAP_PX;
+            assert!(
+                (central_rect.bottom() - expected_bottom).abs() < 0.5,
+                "CentralPanel must stop above {style:?} (expected {expected_bottom}), got {}",
+                central_rect.bottom(),
+            );
 
             // Toggle playbar_decor_shapes = false -> 0 decor meshes across ALL 3 styles.
             h.classic.appearance.m3e.playbar_decor_shapes = false;
@@ -12841,6 +12776,144 @@ mod tests {
             );
             assert!(drawer.top() >= TOP_BAR_H - 0.5);
         }
+
+        h.shell.destination = M3eDestination::Bento;
+        let _ = h.step(&ctx, screen, t + 0.016, Vec::new(), false);
+        assert!(h.shell.last_mini_dock_rect().is_none());
+        let drawer = h.shell.last_settings_drawer_rect().expect("Vibe Studio drawer");
+        assert_eq!(screen.bottom() - drawer.bottom(), 10.0);
+    }
+
+    #[test]
+    fn global_queue_drawer_and_list_end_at_the_playbar_clearances() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.state.queue = (0..30).map(|id| sample_track(id, "Drawer clearance track")).collect();
+        h.shell.toggle_queue_drawer();
+        h.shell.queue_drawer_spring.snap(1.0);
+        for (index, style) in M3ePlayerBarStyle::ALL.into_iter().enumerate() {
+            h.classic.appearance.m3e.player_bar_style = style;
+            let (frame, _) = h.step(&ctx, screen, 0.016 * (index + 1) as f64, Vec::new(), false);
+            let bar = h.shell.last_mini_dock_rect().expect("Playbar");
+            let drawer = h.shell.last_queue_drawer_rect().expect("Global Queue Drawer");
+            assert!((bar.top() - drawer.bottom() - PLAYBAR_CONTENT_GAP_PX).abs() < 0.5, "{style:?}");
+            let bottom_cap = frame.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Rect(cap) if cap.rect.height() == 2.0 && cap.rect.width() > 100.0
+                    && drawer.contains_rect(cap.rect) && cap.rect.center().y > drawer.center().y =>
+                {
+                    Some(cap.rect.bottom())
+                }
+                _ => None,
+            }).expect("opaque bottom cap for the queue viewport");
+            assert!((drawer.bottom() - bottom_cap - 12.0).abs() < 0.5, "{style:?}");
+        }
+    }
+
+    #[test]
+    fn page_scroll_clips_at_equal_playbar_and_top_bar_gaps_and_dissolves_items() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 500.0));
+        let color = Color32::from_rgb(120, 150, 180);
+        let style = M3ePlayerBarStyle::FloatingPill;
+        let bottom = screen.bottom() - playbar_reserved_bottom_height(style);
+        let top = TOP_BAR_H + PLAYBAR_CONTENT_GAP_PX;
+        let frame = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::TopBottomPanel::top("test_top_bar").exact_height(TOP_BAR_H)
+                .show_separator_line(false).frame(Frame::NONE).show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("test_playbar").exact_height(playbar_reserved_bottom_height(style))
+                .show_separator_line(false).frame(Frame::NONE).show(ctx, |_| {});
+            egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut state = egui::scroll_area::State::default();
+                state.offset.y = 55.0;
+                state.store(ctx, ui.make_persistent_id(Id::new("test_page_scroll")));
+                m3e_page_scroll(ui, "test_page_scroll", false, |ui| {
+                    let (_, space) = ui.allocate_space(vec2(200.0, 900.0));
+                    assert!((space.top() - top + 55.0).abs() < 0.01);
+                    for y in [top + 12.0, (top + bottom) * 0.5, bottom - 12.0] {
+                        let item = Rect::from_center_size(pos2(110.0, y), vec2(100.0, 40.0));
+                        let _dissolve = page_dissolve_item(ui, item);
+                        ui.painter().rect_filled(item, 0, color);
+                        ui.painter().rect_filled(item.shrink(4.0).translate(vec2(4.0, 6.0)), 0, color);
+                    }
+                });
+            });
+        });
+        let paints: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Rect(rect) if rect.rect.width() == 100.0 || rect.rect.width() == 92.0 => {
+                assert!((entry.clip_rect.top() - top).abs() < 0.01);
+                assert!((entry.clip_rect.bottom() - bottom).abs() < 0.01);
+                Some(rect.fill.a())
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(paints.len(), 6);
+        assert!(paints[0] > 0 && paints[0] < 255);
+        assert_eq!(paints, [paints[0], paints[0], 255, 255, paints[0], paints[0]]);
+        let bar = compute_floating_playbar_rect(screen, style);
+        assert_eq!(bar.top() - bottom, top - TOP_BAR_H);
+    }
+
+    #[test]
+    fn scrolling_explore_keeps_the_top_bar_edge_free_of_hairlines() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.explore_state.kind = ChartKind::Top;
+        h.explore_state.pages.insert(
+            (ChartKind::Top, "all-music"),
+            crate::ui::state::ExploreChartPage {
+                tracks: (0..40).map(|id| sample_track(id, &format!("Chart song {id}"))).collect(),
+                ..Default::default()
+            },
+        );
+
+        let mut time = 0.0;
+        let mut first_row_visible = false;
+        for _ in 0..40 {
+            time += 0.05;
+            let (frame, _) = h.step(&ctx, screen, time, Vec::new(), false);
+            if collect_rendered_text(&frame.shapes).contains("Chart song 0") {
+                first_row_visible = true;
+                break;
+            }
+        }
+        assert!(first_row_visible);
+        let _ = h.step(&ctx, screen, time + 0.05, vec![
+            egui::Event::PointerMoved(pos2(440.0, 400.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -520.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ], false);
+        let mut after = egui::FullOutput::default();
+        time += 0.05;
+        for _ in 0..20 {
+            time += 0.05;
+            after = h.step(&ctx, screen, time, Vec::new(), false).0;
+        }
+        assert!(!collect_rendered_text(&after.shapes).contains("Chart song 0"));
+        fn covers_edge(shape: &Shape, screen: Rect) -> bool {
+            let edge = screen.top() + TOP_BAR_H;
+            match shape {
+                Shape::LineSegment { points, stroke } => stroke.width == 1.0
+                    && (points[0].y - edge).abs() < 1.0 && (points[1].y - edge).abs() < 1.0
+                    && (points[0].x - points[1].x).abs() > screen.width() * 0.9,
+                Shape::Rect(rect) => rect.fill != Color32::TRANSPARENT
+                    && rect.rect.width() > screen.width() * 0.9
+                    && (rect.rect.bottom() - edge).abs() < 1.0,
+                Shape::Vec(shapes) => shapes.iter().any(|shape| covers_edge(shape, screen)),
+                _ => false,
+            }
+        }
+        let top_bar_edge = pos2(screen.center().x, screen.top() + TOP_BAR_H - 0.5);
+        let edge_paint: Vec<_> = after.shapes.iter().filter(|entry| {
+            entry.clip_rect.contains(top_bar_edge) && covers_edge(&entry.shape, screen)
+        }).collect();
+        assert!(edge_paint.is_empty(), "top bar edge paint: {edge_paint:?}");
     }
 
     #[test]

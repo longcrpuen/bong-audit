@@ -186,6 +186,7 @@ pub(super) fn render_m3e_queue_panel_body(
     motion: M3eMotionPreset,
     outer_radius: f32,
     outer_pad: f32,
+    bottom_inset: f32,
     panel_alpha: f32,
     classic: &ClassicShell,
     input: &mut ClassicFrameInput<'_>,
@@ -261,10 +262,10 @@ pub(super) fn render_m3e_queue_panel_body(
     }
 
     let avail_rect = ui.available_rect_before_wrap();
-    // Keep scroll viewport and edge fades strictly above the rounded bottom card corners.
-    let bottom_corner_inset =
-        (outer_radius - outer_pad).max(0.0).min((avail_rect.height() - 40.0).max(0.0));
-    let scroll_h = (avail_rect.height() - bottom_corner_inset).max(40.0);
+    let scroll_h = (avail_rect.height() - bottom_inset).max(0.0);
+    if scroll_h <= 0.0 {
+        return needs_repaint;
+    }
     let scroll_w = avail_rect.width().max(60.0);
     let scroll_bounds = Rect::from_min_size(avail_rect.min, vec2(scroll_w, scroll_h));
     let drag_theme = m3e_drag_theme(&classic.theme, palette, is_dark);
@@ -274,7 +275,7 @@ pub(super) fn render_m3e_queue_panel_body(
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.set_clip_rect(scroll_bounds.intersect(ui.clip_rect()));
-            let _ = m3e_vertical_scroll(ui, scroll_id, false, |ui| {
+            let scroll = m3e_vertical_scroll(ui, scroll_id, false, |ui| {
                 ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
                 let row_w = (ui.available_width() - QUEUE_SCROLLBAR_GUTTER_PX).max(60.0);
                 let list_top = ui.cursor().min.y;
@@ -282,7 +283,7 @@ pub(super) fn render_m3e_queue_panel_body(
                 let scroll_offset_y = (scroll_bounds.top() - list_top).max(0.0);
                 let total_content_h = queue_len as f32 * QUEUE_ROW_H
                     + queue_len.saturating_sub(1) as f32 * QUEUE_ROW_GAP
-                    + 16.0;
+                    + 12.0;
                 let can_scroll_up = scroll_offset_y > 1.0;
                 let can_scroll_down =
                     scroll_offset_y + scroll_bounds.height() < total_content_h - 1.0;
@@ -435,8 +436,13 @@ pub(super) fn render_m3e_queue_panel_body(
                     {
                         actions.insert_queue_at = Some((gap, track));
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
                 });
+            if panel_alpha >= 1.0 {
+                crate::ui::classic::queue::paint_scroll_edge_fades(
+                    ui.painter(), scroll.inner_rect, palette.surface_container_low, 2.0,
+                );
+            }
         },
     );
 
@@ -673,6 +679,11 @@ fn render_m3e_related_panel_body(
             });
             ui.ctx()
                 .data_mut(|d| d.insert_temp(related_h_key, scroll_out.content_size.y));
+            if panel_alpha >= 1.0 {
+                crate::ui::classic::queue::paint_scroll_edge_fades(
+                    ui.painter(), scroll_out.inner_rect, palette.surface_container_low, 2.0,
+                );
+            }
         },
     );
 }
@@ -1823,6 +1834,7 @@ fn render_focus_stage(
                                             motion,
                                             outer_r_px,
                                             14.0,
+                                            (outer_r_px - 14.0).max(0.0),
                                             panel_alpha,
                                             classic,
                                             input,

@@ -516,19 +516,22 @@ pub fn render_m3e_settings_drawer(
                 .fill(input.palette.surface_container_low)
                 .corner_radius(CornerRadius {
                     nw: outer_r,
-                    sw: outer_r,
+                    sw: 26,
                     ne: 0,
                     se: 0,
                 })
                 .stroke(Stroke::NONE)
-                .inner_margin(Margin::ZERO)
+                .inner_margin(Margin { bottom: 12, ..Margin::ZERO })
                 .show(ui, |ui| {
-                    ui.set_min_size(sheet_rect.size());
-                    ui.set_max_size(sheet_rect.size());
+                    let body_size = vec2(sheet_w, (sheet_rect.height() - 12.0).max(0.0));
+                    ui.set_min_size(body_size);
+                    ui.set_max_size(body_size);
 
                     render_drawer_header(ui, input.palette, input.lang, &mut out);
 
-                    let _ = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                    let clip_margin = ui.visuals().clip_rect_margin;
+                    ui.visuals_mut().clip_rect_margin = 0.0;
+                    let scroll = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
                         let right_pad =
                             (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
@@ -620,6 +623,11 @@ pub fn render_m3e_settings_drawer(
                                 }
                             });
                     });
+                    ui.visuals_mut().clip_rect_margin = clip_margin;
+                    let fade_clip = scroll.inner_rect.shrink2(vec2(DRAWER_SCROLL_SIDE_PAD_PX, 0.0));
+                    crate::ui::classic::queue::paint_scroll_edge_fades(
+                        ui.painter(), fade_clip, input.palette.surface_container_low, 6.0,
+                    );
                 });
         });
 
@@ -1134,66 +1142,57 @@ pub(super) fn swatch_label(
     )
 }
 
-pub(super) fn uniform_swatch_font_metrics(
-    painter: &egui::Painter,
-    card_width: f32,
-    labels: &[&str],
-    palette_card: bool,
-) -> (f32, f32) {
-    let left = if palette_card { 14.0 } else { 15.0 };
-    let right = if palette_card {
-        card_width * 0.5 - 6.0
-    } else {
-        card_width * studio_swatches::SCHEME_LABEL_FRACTION - 3.0
-    };
-    let avail_w = (right - left).max(1.0);
-    let base_font = font_medium(painter.ctx(), 12.0);
-    let layout = |text: &str, size: f32| {
-        painter.layout_no_wrap(
-            text.to_owned(),
-            egui::FontId::new(size, base_font.family.clone()),
-            Color32::WHITE,
-        )
-    };
-    let mut size = 12.0_f32;
-    for &text in labels {
-        let mut g = layout(text, size);
-        if g.mesh_bounds.width() > avail_w {
-            size = (size * (avail_w / g.mesh_bounds.width())).max(1.0);
-            g = layout(text, size);
-            while g.mesh_bounds.width() > avail_w && size > 1.0 {
-                size = (size * (avail_w / g.mesh_bounds.width()).min(0.95)).max(1.0);
-                g = layout(text, size);
-            }
-        }
-    }
-    let mut max_ink_bottom = 0.0_f32;
-    for &text in labels {
-        let g = layout(text, size);
-        max_ink_bottom = max_ink_bottom.max(g.mesh_bounds.bottom());
-    }
-    (size, max_ink_bottom)
-}
+const SWATCH_LABEL_SIZE: f32 = 11.5;
+const SWATCH_LABEL_INSET: f32 = 10.0;
 
-pub(super) fn swatch_label_uniform(
+fn swatch_label_uniform(
     painter: &egui::Painter,
     rect: Rect,
     text: &str,
     palette_card: bool,
-    font_size: f32,
-    baseline_ink_bottom: f32,
-) -> (Pos2, std::sync::Arc<egui::Galley>) {
-    let (left, bottom) = if palette_card { (14., 10.) } else { (15., 12.) };
-    let font = font_medium(painter.ctx(), font_size);
-    let label = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+) -> (Pos2, std::sync::Arc<egui::Galley>, Rect) {
+    let bottom = if palette_card { 10.0 } else { 12.0 };
+    let fraction = if palette_card { 0.5 } else { studio_swatches::SCHEME_LABEL_FRACTION };
+    let safe_right = rect.left() + rect.width() * fraction - 3.0;
+    let safe_width = safe_right - rect.left() - SWATCH_LABEL_INSET;
+    let font = font_medium(painter.ctx(), SWATCH_LABEL_SIZE);
+    let layout = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    let mut label = layout(text);
+    if label.mesh_bounds.width() > safe_width {
+        // Try every word boundary so even the longer localized names fit in two lines.
+        let mut best_width = f32::INFINITY;
+        let mut split_at = None;
+        for (index, _) in text.match_indices(' ') {
+            let width = layout(&text[..index]).mesh_bounds.width()
+                .max(layout(&text[index + 1..]).mesh_bounds.width());
+            if width < best_width {
+                best_width = width;
+                split_at = Some(index);
+            }
+        }
+        if let Some(index) = split_at {
+            label = layout(&format!("{}\n{}", &text[..index], &text[index + 1..]));
+        }
+    }
     let ink = label.mesh_bounds;
-    (
-        pos2(
-            rect.left() + left - ink.left(),
-            rect.bottom() - bottom - baseline_ink_bottom,
-        ),
-        label,
-    )
+    let last_baseline = label.rows.last().and_then(|row| row.glyphs.first())
+        .map_or(0.0, |glyph| glyph.pos.y);
+    let position = pos2(
+        rect.left() + SWATCH_LABEL_INSET - ink.left(),
+        rect.bottom() - bottom - 3.0 - last_baseline,
+    );
+    let placed_ink = ink.translate(position.to_vec2());
+    // Keep the original, uniformly scaled artwork wherever the protected label lane fits.
+    // On tight cards, fit the same artwork above the label with a three-point clearance.
+    let art_bottom = if placed_ink.right() > safe_right
+        || placed_ink.top() < rect.top() + rect.height() * 0.72
+    {
+        placed_ink.top() - 3.0
+    } else {
+        rect.bottom()
+    };
+    let art_rect = Rect::from_min_max(rect.min, pos2(rect.right(), art_bottom));
+    (position, label, art_rect)
 }
 
 fn render_group_expressive_palette(
@@ -1217,14 +1216,10 @@ fn render_group_expressive_palette(
         let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
             .floor()
             .max(64.0);
-        let tile_h = (tile_w * 0.62).clamp(48.0, 58.0);
+        let tile_h = (tile_w * 0.62).clamp(64.0, 76.0);
         let total = PALETTE_PRESETS.len();
         let rows = total.div_ceil(cols);
         let rounding = CornerRadius::same(20);
-        let preset_labels: [&str; 11] =
-            std::array::from_fn(|i| m3e_color_preset_label(lang, PALETTE_PRESETS[i]));
-        let (label_font_size, label_baseline_bottom) =
-            uniform_swatch_font_metrics(ui.painter(), tile_w, &preset_labels, true);
 
         for row in 0..rows {
             ui.horizontal(|ui| {
@@ -1243,8 +1238,10 @@ fn render_group_expressive_palette(
 
                         if ui.is_rect_visible(rect) {
                             let tones = preset_swatches[idx];
+                            let (label_pos, galley, art_rect) =
+                                swatch_label_uniform(ui.painter(), rect, label, true);
                             ui.painter().rect_filled(rect, rounding, tones[0]);
-                            drawer_state.palette_meshes[idx].paint(ui.painter(), rect, tones, |size| {
+                            drawer_state.palette_meshes[idx].paint(ui.painter(), art_rect, tones, |size| {
                                 studio_swatches::palette_mesh(size, idx, tones)
                             });
                             let state_alpha = m3e_state_layer_alpha(&resp);
@@ -1252,14 +1249,6 @@ fn render_group_expressive_palette(
                                 ui.painter().rect_filled(rect, rounding, unorm_tint(Color32::WHITE, state_alpha));
                             }
 
-                            let (label_pos, galley) = swatch_label_uniform(
-                                ui.painter(),
-                                rect,
-                                label,
-                                true,
-                                label_font_size,
-                                label_baseline_bottom,
-                            );
                             ui.painter().galley_with_override_text_color(
                                 label_pos + vec2(0.0, 1.0),
                                 galley.clone(),
@@ -1946,10 +1935,6 @@ fn render_group_color_scheme(
             88.0
         };
         let rounding = CornerRadius::same(22);
-        let scheme_labels: [&str; 9] =
-            std::array::from_fn(|i| m3e_scheme_label(input.lang, M3eColorScheme::ALL[i]));
-        let (scheme_font_size, scheme_baseline_bottom) =
-            uniform_swatch_font_metrics(ui.painter(), card_w, &scheme_labels, false);
         for (row, schemes) in M3eColorScheme::ALL.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -1961,16 +1946,10 @@ fn render_group_color_scheme(
                     let response = response.on_hover_cursor(CursorIcon::PointingHand);
                     if ui.is_rect_visible(rect) {
                         let tones = swatches[idx];
-                        let (label_pos, galley) = swatch_label_uniform(
-                            ui.painter(),
-                            rect,
-                            name,
-                            false,
-                            scheme_font_size,
-                            scheme_baseline_bottom,
-                        );
+                        let (label_pos, galley, art_rect) =
+                            swatch_label_uniform(ui.painter(), rect, name, false);
                         ui.painter().rect_filled(rect, rounding, tones[0]);
-                        drawer_state.scheme_meshes[idx].paint(ui.painter(), rect, tones, |size| {
+                        drawer_state.scheme_meshes[idx].paint(ui.painter(), art_rect, tones, |size| {
                             studio_swatches::scheme_mesh(size, idx, tones)
                         });
                         let state_alpha = m3e_state_layer_alpha(&response);
@@ -4264,7 +4243,7 @@ mod tests {
 
         let rendered = collect_rendered_text(&last_shapes);
         assert!(
-            rendered.contains("Ocean Blue"),
+            rendered.replace('\n', " ").contains("Ocean Blue"),
             "palette tiles must show palette names"
         );
         for scheme_lbl in ["Expressive", "Monochrome"] {
@@ -4340,11 +4319,11 @@ mod tests {
                     out.shapes
                         .iter()
                         .find_map(|cs| match &cs.shape {
-                            Shape::Text(text) if text.galley.job.text == label => {
-                                assert_eq!(text.galley.rows.len(), 1, "{label}");
+                            Shape::Text(text) if text.galley.job.text.replace('\n', " ") == label => {
+                                assert!(text.galley.rows.len() <= 2, "{label}");
                                 assert!(!text.galley.elided, "{label}");
                                 Some((
-                                    text.pos.y,
+                                    text.pos.y + text.galley.rows.last().unwrap().glyphs[0].pos.y,
                                     text.galley.mesh_bounds.translate(text.pos.to_vec2()),
                                 ))
                             }
@@ -5183,53 +5162,47 @@ mod tests {
     }
 
     #[test]
-    fn palette_and_scheme_cards_use_uniform_font_size_and_baseline() {
+    fn palette_and_scheme_cards_keep_readable_labels_clear_of_the_art() {
         let ctx = egui::Context::default();
-        fonts::configure_vietnamese_fonts(&ctx);
+        fonts::install_m3e_fonts(&ctx, false, M3eFontPairing::default());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background());
             for lang in [AppLanguage::En, AppLanguage::Vi] {
-                let p_labels: [&str; 11] =
-                    std::array::from_fn(|i| m3e_color_preset_label(lang, PALETTE_PRESETS[i]));
-                for card_w in [112.0_f32, 136.0] {
-                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(card_w, 54.0));
-                    let (fs, base_b) = uniform_swatch_font_metrics(&painter, card_w, &p_labels, true);
-                    assert!(fs <= 12.0, "palette font size {fs} must be <= 12.0");
-                    let mut sizes = Vec::new();
-                    let mut baselines = Vec::new();
-                    for &lbl in &p_labels {
-                        let (pos, g) = swatch_label_uniform(&painter, rect, lbl, true, fs, base_b);
-                        sizes.push(g.job.sections[0].format.font_id.size);
-                        baselines.push(pos.y);
-                        let ink = g.mesh_bounds.translate(pos.to_vec2());
-                        assert!(ink.left() >= 14.0 - 0.01, "{lbl}: {ink:?}");
-                        assert!(ink.bottom() <= rect.bottom() - 10.0 + 0.01, "{lbl}: {ink:?}");
+                let palettes = PALETTE_PRESETS.map(|p| m3e_color_preset_label(lang, p));
+                let schemes = M3eColorScheme::ALL.map(|s| m3e_scheme_label(lang, s));
+                for (labels, palette_card, card_h) in [
+                    (palettes.as_slice(), true, 64.0),
+                    (schemes.as_slice(), false, 76.0),
+                ] {
+                    for card_w in [120.0, 148.0, 180.0] {
+                        let rect = Rect::from_min_size(Pos2::ZERO, vec2(card_w, card_h));
+                        let mut baseline: Option<f32> = None;
+                        let mut saw_wrap = false;
+                        for &label in labels {
+                            let (pos, galley, art) = swatch_label_uniform(&painter, rect, label, palette_card);
+                            let row_baseline = pos.y + galley.rows.last().unwrap().glyphs[0].pos.y;
+                            let ink = galley.mesh_bounds.translate(pos.to_vec2());
+                            assert_eq!(galley.job.sections[0].format.font_id.size, 11.5);
+                            assert_eq!(galley.text().replace('\n', " "), label);
+                            assert!((ink.left() - 10.0).abs() < 0.01 && rect.contains_rect(ink));
+                            assert!((row_baseline - *baseline.get_or_insert(row_baseline)).abs() < 0.01);
+                            assert!(galley.rows.len() <= 2 && !galley.elided);
+                            if !label.contains(' ') {
+                                assert_eq!(galley.rows.len(), 1, "{label}");
+                            }
+                            if art != rect {
+                                assert!(art.is_positive() && art.bottom() <= ink.top() - 3.0);
+                            } else {
+                                let fraction = if palette_card { 0.5 } else { studio_swatches::SCHEME_LABEL_FRACTION };
+                                assert!(ink.right() <= card_w * fraction - 3.0);
+                                assert!(ink.top() >= card_h * 0.72);
+                            }
+                            saw_wrap |= galley.rows.len() == 2;
+                        }
+                        if card_w == 120.0 {
+                            assert!(saw_wrap, "{lang:?}, palette={palette_card}");
+                        }
                     }
-                    assert!(sizes.iter().all(|&s| (s - fs).abs() < 1e-4));
-                    assert!(baselines.iter().all(|&y| (y - baselines[0]).abs() < 1e-4));
-                }
-
-                let s_labels: [&str; 9] =
-                    std::array::from_fn(|i| m3e_scheme_label(lang, M3eColorScheme::ALL[i]));
-                for card_w in [148.0_f32, 180.0] {
-                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(card_w, 88.0));
-                    let (fs, base_b) =
-                        uniform_swatch_font_metrics(&painter, card_w, &s_labels, false);
-                    assert!(fs <= 12.0, "scheme font size {fs} must be <= 12.0");
-                    let limit_x = card_w * studio_swatches::SCHEME_LABEL_FRACTION - 3.0;
-                    let mut sizes = Vec::new();
-                    let mut baselines = Vec::new();
-                    for &lbl in &s_labels {
-                        let (pos, g) = swatch_label_uniform(&painter, rect, lbl, false, fs, base_b);
-                        sizes.push(g.job.sections[0].format.font_id.size);
-                        baselines.push(pos.y);
-                        let ink = g.mesh_bounds.translate(pos.to_vec2());
-                        assert!(ink.left() >= 15.0 - 0.01, "{lbl}: {ink:?}");
-                        assert!(ink.right() <= limit_x + 0.5, "{lbl}: {ink:?} > {limit_x}");
-                        assert!(ink.bottom() <= rect.bottom() - 12.0 + 0.01, "{lbl}: {ink:?}");
-                    }
-                    assert!(sizes.iter().all(|&s| (s - fs).abs() < 1e-4));
-                    assert!(baselines.iter().all(|&y| (y - baselines[0]).abs() < 1e-4));
                 }
             }
         });
