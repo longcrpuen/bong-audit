@@ -20,28 +20,9 @@ use crate::ui::i18n::tr;
 use crate::ui::m3e::art_geometry::{AA_FEATHER_PX, PathSegment, Polygon, rounded_rect, sample_path};
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio, extract_dominant_seed};
 use crate::ui::m3e::shapes::{
-    M3eShapeKind, paint_opaque_hct_backdrop, paint_rounded_clipped_shape_rotated,
+    paint_opaque_hct_backdrop, paint_rounded_clipped_shape_rotated, M3eShapeKind,
+    OFFICIAL_M3E_SHAPES,
 };
-
-/// Curated smooth cubic `MaterialShape` pool used in `BlockDecorMode::Random`.
-pub const BLOCK_DECOR_SHAPE_POOL: [M3eShapeKind; 16] = [
-    M3eShapeKind::Cookie4,
-    M3eShapeKind::Cookie6Sided,
-    M3eShapeKind::Cookie7,
-    M3eShapeKind::Cookie9,
-    M3eShapeKind::Cookie12,
-    M3eShapeKind::Clover4,
-    M3eShapeKind::Clover8,
-    M3eShapeKind::SoftBurst,
-    M3eShapeKind::Flower,
-    M3eShapeKind::ClamShell,
-    M3eShapeKind::Arch,
-    M3eShapeKind::Puffy,
-    M3eShapeKind::PuffyDiamond,
-    M3eShapeKind::Sunny,
-    M3eShapeKind::Pill,
-    M3eShapeKind::Oval,
-];
 
 /// Anchor positions selectable across both curated defaults and `BlockDecorMode::Random`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,8 +165,8 @@ pub fn resolve_block_decor(
         }
         BlockDecorMode::Random => {
             let mut rng = fnv1a_block_seed(block_id, seed);
-            let shape = BLOCK_DECOR_SHAPE_POOL
-                [(splitmix_next(&mut rng) as usize) % BLOCK_DECOR_SHAPE_POOL.len()];
+            let shape = OFFICIAL_M3E_SHAPES
+                [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
             let anchor = BlockDecorAnchor::ALL
                 [(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
             let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
@@ -276,8 +257,8 @@ pub fn resolve_playbar_decor_specs(
 
     specs.map(|(block_id, host, size, color, clamp_left_half)| {
         let mut rng = fnv1a_block_seed(block_id, seed);
-        let shape = BLOCK_DECOR_SHAPE_POOL
-            [(splitmix_next(&mut rng) as usize) % BLOCK_DECOR_SHAPE_POOL.len()];
+        let shape = OFFICIAL_M3E_SHAPES
+            [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
         let anchor =
             BlockDecorAnchor::ALL[(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
         let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
@@ -404,12 +385,24 @@ fn build_semantic_stats_polygons() -> [(Polygon, Rect); 4] {
 }
 
 fn stats_decor_budget(tile: Rect) -> Vec2 {
-    tile.size() * vec2(0.36, 0.68)
+    tile.size() * vec2(0.48, 0.80)
+}
+
+fn stats_random_shape(seed: u64, stat: StatsDecorKind) -> M3eShapeKind {
+    // Take this tile's position in a seeded partial Fisher–Yates shuffle.
+    let mut shapes = OFFICIAL_M3E_SHAPES;
+    let mut rng = seed;
+    let index = stat.index();
+    for i in 0..=index {
+        let j = i + (splitmix_next(&mut rng) % (shapes.len() - i) as u64) as usize;
+        shapes.swap(i, j);
+    }
+    shapes[index]
 }
 
 /// Paints a Listening Stats tile's rounded-clipped vector decor in either:
 /// - `BlockDecorMode::Default`: sleek semantic cubic-Bézier icon (Headphones / Waveform / Flame / Note)
-/// - `BlockDecorMode::Random`: deterministic `(seed, block_id)` shape anchored strictly to safe right-side corners.
+/// - `BlockDecorMode::Random`: a seeded permutation assigns each tile a different shape.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_stats_tile_decor(
     painter: &Painter,
@@ -448,33 +441,22 @@ pub fn paint_stats_tile_decor(
                 BlockDecorAnchor::BottomRight,
             ];
             let mut rng = fnv1a_block_seed(stat.block_id(), seed);
-            let kind = BLOCK_DECOR_SHAPE_POOL
-                [(splitmix_next(&mut rng) as usize) % BLOCK_DECOR_SHAPE_POOL.len()];
+            let kind = stats_random_shape(seed, stat);
             let anchor = STATS_SAFE_ANCHORS
                 [(splitmix_next(&mut rng) as usize) % STATS_SAFE_ANCHORS.len()];
             let rot = (splitmix_f32(&mut rng) - 0.5) * 0.9;
             let (nx, ny) = anchor.normalized_center(false);
 
-            let points: Vec<Pos2> = kind
-                .polygon()
-                .points
-                .iter()
-                .map(|&[x, y]| pos2(x, y))
-                .collect();
-            let raw_center = Rect::from_points(&points).center();
+            static POLYGONS: [OnceLock<Polygon>; M3eShapeKind::ALL.len()] =
+                [const { OnceLock::new() }; M3eShapeKind::ALL.len()];
+            let points = kind.polygon().points.map(|[x, y]| pos2(x, y));
+            let poly = POLYGONS[kind as usize].get_or_init(|| Polygon::new(points.to_vec()));
             let (sin_r, cos_r) = rot.sin_cos();
-            let points: Vec<_> = points
-                .into_iter()
-                .map(|p| {
-                    let d = p - raw_center;
-                    pos2(d.x * cos_r - d.y * sin_r, d.x * sin_r + d.y * cos_r)
-                })
-                .collect();
-            let bounds = Rect::from_points(&points);
-            let poly = Polygon::new(points);
+            let rotate = |p: Pos2| pos2(p.x * cos_r - p.y * sin_r, p.x * sin_r + p.y * cos_r);
+            let bounds = Rect::from_points(&points.map(rotate));
             let scale = (budget / bounds.size()).min_elem();
             let center = bounds.center();
-            let safe_left = tile_rect.right() - budget.x + AA_FEATHER_PX;
+            let safe_left = tile_rect.left() + tile_rect.width() * 0.56 + AA_FEATHER_PX;
             let half_size = bounds.size() * (scale * 0.5);
             let anchor_pos = pos2(
                 (tile_rect.left() + tile_rect.width() * nx).max(safe_left + half_size.x),
@@ -483,7 +465,7 @@ pub fn paint_stats_tile_decor(
                     tile_rect.bottom() - half_size.y * 0.8,
                 ),
             );
-            let mesh = poly.mesh(|p| anchor_pos + (p - center) * scale, &clip, fill);
+            let mesh = poly.mesh(|p| anchor_pos + (rotate(p) - center) * scale, &clip, fill);
             painter.add(Shape::mesh(mesh));
         }
     }
@@ -652,8 +634,8 @@ mod tests {
                 assert!((fit.x / source_size.x - fit.y / source_size.y).abs() < 1e-5);
                 let width_share = fit.x / tile.width();
                 let height_share = fit.y / tile.height();
-                assert!(width_share <= 0.36001 && height_share <= 0.68001);
-                assert!((width_share - 0.36).abs() < 1e-5 || (height_share - 0.68).abs() < 1e-5);
+                assert!(width_share <= 0.48001 && height_share <= 0.80001);
+                assert!((width_share - 0.48).abs() < 1e-5 || (height_share - 0.80).abs() < 1e-5);
             }
             for offset in [Vec2::ZERO, vec2(8.0, 0.0), vec2(0.0, 8.0), vec2(8.0, 8.0)] {
                 assert_eq!(stats_decor_budget(tile.translate(offset)), stats_decor_budget(tile));
@@ -720,6 +702,28 @@ mod tests {
                 assert_ne!(meshes[i], meshes[j], "semantic icons must be distinct");
             }
         }
+    }
+
+    #[test]
+    fn stats_random_shape_is_unique_across_tiles_and_reaches_the_entire_catalog() {
+        let stats = [
+            StatsDecorKind::Today,
+            StatsDecorKind::Week,
+            StatsDecorKind::Streak,
+            StatsDecorKind::Tracks,
+        ];
+        let mut seen = HashSet::new();
+        for seed in (0..1024).chain([u64::MAX - 1, u64::MAX]) {
+            let shapes = stats.map(|stat| stats_random_shape(seed, stat));
+            assert_eq!(
+                shapes.into_iter().collect::<HashSet<_>>().len(),
+                stats.len(),
+                "seed {seed}"
+            );
+            assert_eq!(shapes, stats.map(|stat| stats_random_shape(seed, stat)));
+            seen.extend(shapes);
+        }
+        assert_eq!(seen, OFFICIAL_M3E_SHAPES.into_iter().collect());
     }
 
     #[test]

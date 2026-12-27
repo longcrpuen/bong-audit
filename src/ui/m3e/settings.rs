@@ -27,7 +27,7 @@ use egui::{
 use crate::cache;
 use crate::ui::classic::preset::{AppearanceConfig, ThemeMode};
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::{unorm_black, unorm_tint};
+use crate::ui::color::{mix_rgb, unorm_black, unorm_tint};
 use crate::ui::fonts;
 use crate::ui::i18n::{
     M3eTextKey, close_action_label, m3e_color_preset_label,
@@ -531,7 +531,7 @@ pub fn render_m3e_settings_drawer(
 
                     let clip_margin = ui.visuals().clip_rect_margin;
                     ui.visuals_mut().clip_rect_margin = 0.0;
-                    m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                    let scroll = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
                         let right_pad =
                             (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
@@ -619,6 +619,12 @@ pub fn render_m3e_settings_drawer(
                             });
                     });
                     ui.visuals_mut().clip_rect_margin = clip_margin;
+                    crate::ui::classic::queue::paint_scroll_edge_fades(
+                        ui.painter(),
+                        scroll.inner_rect,
+                        input.palette.surface_container_low,
+                        20.0,
+                    );
                 });
         });
 
@@ -958,13 +964,14 @@ fn render_drawer_header(
 ) {
     let outer_r = DRAWER_OUTER_RADIUS_PX.round() as u8;
     Frame::new()
-        .fill(palette.surface_container)
+        .fill(palette.surface_container_low)
         .corner_radius(CornerRadius {
             nw: outer_r,
             ne: 0,
             sw: 0,
             se: 0,
         })
+        .stroke(Stroke::NONE)
         .inner_margin(Margin {
             left: 18,
             right: 14,
@@ -983,16 +990,15 @@ fn render_drawer_header(
                     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     let rounding = CornerRadius::same(18);
-                    ui.painter()
-                        .rect_filled(rect, rounding, palette.surface_container_high);
-                    let state_alpha = m3e_state_layer_alpha(&resp);
-                    if state_alpha > 0.0 {
-                        ui.painter().rect_filled(
-                            rect,
-                            rounding,
-                            unorm_tint(palette.on_surface, state_alpha),
-                        );
-                    }
+                    ui.painter().rect_filled(
+                        rect,
+                        rounding,
+                        mix_rgb(
+                            palette.surface_container_high,
+                            palette.on_surface,
+                            m3e_state_layer_alpha(&resp),
+                        ),
+                    );
                     vector::paint_icon(
                         ui.painter(),
                         IconKey::Close,
@@ -2271,12 +2277,11 @@ fn render_group_player_and_typography(
                         (p.surface_container_high, p.on_surface_variant)
                     };
                     if ui.is_rect_visible(rect) {
-                        ui.painter().rect_filled(rect, pill_r, bg);
-                        let st_alpha = m3e_state_layer_alpha(&resp);
-                        if st_alpha > 0.0 {
-                            ui.painter()
-                                .rect_filled(rect, pill_r, unorm_tint(fg, st_alpha));
-                        }
+                        ui.painter().rect_filled(
+                            rect,
+                            pill_r,
+                            mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
+                        );
                         let mut job = egui::text::LayoutJob::simple(
                             m3e_player_bar_style_label(lang, style).to_string(),
                             font_medium(ui.ctx(), OPTION_LABEL_SIZE),
@@ -3611,19 +3616,12 @@ fn tonal_pill_button(
     }
     let rounding = CornerRadius::same((size.y * 0.5).round().clamp(4.0, 24.0) as u8);
     let bg = if enabled {
-        fill
+        mix_rgb(fill, fg, m3e_state_layer_alpha(&resp))
     } else {
         unorm_tint(fill, 0.45)
     };
     let text_col = if enabled { fg } else { unorm_tint(fg, 0.50) };
     ui.painter().rect_filled(rect, rounding, bg);
-    if enabled {
-        let state_alpha = m3e_state_layer_alpha(&resp);
-        if state_alpha > 0.0 {
-            ui.painter()
-                .rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
-        }
-    }
     ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0))).text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -5191,6 +5189,58 @@ mod tests {
             });
             let _ = render();
             let frame = render();
+            let header = frame
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Rect(rect)
+                        if rect.corner_radius.nw == DRAWER_OUTER_RADIUS_PX as u8
+                            && rect.corner_radius.sw == 0
+                            && rect.fill == palette.surface_container_low =>
+                    {
+                        Some(rect)
+                    }
+                    _ => None,
+                })
+                .expect("header uses the drawer surface");
+            assert_eq!(header.stroke, Stroke::NONE);
+            assert!(
+                !frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::LineSegment { points, .. }
+                        if points[0].y == points[1].y
+                            && (points[0].y - header.rect.bottom()).abs() <= 1.0
+                            && (points[1].x - points[0].x).abs() >= header.rect.width() - 2.0
+                )),
+                "drawer header must have no hairline divider"
+            );
+
+            let fades: Vec<_> = frame
+                .shapes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match &entry.shape {
+                    Shape::Mesh(mesh)
+                        if mesh.vertices.len() == 4
+                            && mesh.indices.len() == 6
+                            && mesh.vertices[0].color == palette.surface_container_low
+                            && mesh.vertices[2].color == Color32::TRANSPARENT =>
+                    {
+                        Some((index, mesh, entry.clip_rect))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [(top_index, top, clip), (bottom_index, bottom, _)] = fades.as_slice() else {
+                panic!("expected exactly two Studio edge fades");
+            };
+            assert!((top.vertices[2].pos.y - clip.top() - 20.0).abs() < 0.01);
+            assert!((clip.bottom() - bottom.vertices[2].pos.y - 20.0).abs() < 0.01);
+            for (&index, edge) in [(top_index, clip.top()), (bottom_index, clip.bottom() - 2.0)] {
+                assert!(matches!(&frame.shapes[index - 1].shape, Shape::Rect(cap)
+                    if cap.fill == palette.surface_container_low
+                        && cap.rect.top() == edge && cap.rect.height() == 2.0));
+            }
+
             let strategy_title = tr(lang, "Chiến lược màu Bento", "Bento Color Strategy");
             let strategy_top = frame.shapes.iter().find_map(|entry| match &entry.shape {
                 Shape::Text(text) if text.galley.text() == strategy_title => Some(text.pos.y),

@@ -511,6 +511,53 @@ pub enum M3eShapeKind {
     Heart = 36,
 }
 
+/// MaterialShapes.kt catalog used for randomized decor.
+pub const OFFICIAL_M3E_SHAPES: [M3eShapeKind; 35] = [
+    M3eShapeKind::Circle,
+    M3eShapeKind::Square,
+    M3eShapeKind::Slanted,
+    M3eShapeKind::Arch,
+    M3eShapeKind::Fan,
+    M3eShapeKind::Arrow,
+    M3eShapeKind::SemiCircle,
+    M3eShapeKind::Oval,
+    M3eShapeKind::Pill,
+    M3eShapeKind::Triangle,
+    M3eShapeKind::Diamond,
+    M3eShapeKind::ClamShell,
+    M3eShapeKind::Pentagon,
+    M3eShapeKind::Gem,
+    M3eShapeKind::Sunny,
+    M3eShapeKind::VerySunny,
+    M3eShapeKind::Cookie4,
+    M3eShapeKind::Cookie6Sided,
+    M3eShapeKind::Cookie7,
+    M3eShapeKind::Cookie9,
+    M3eShapeKind::Cookie12,
+    M3eShapeKind::Ghostish,
+    M3eShapeKind::Clover4,
+    M3eShapeKind::Clover8,
+    M3eShapeKind::Burst,
+    M3eShapeKind::SoftBurst,
+    M3eShapeKind::Boom,
+    M3eShapeKind::SoftBoom,
+    M3eShapeKind::Flower,
+    M3eShapeKind::Puffy,
+    M3eShapeKind::PuffyDiamond,
+    M3eShapeKind::PixelCircle,
+    M3eShapeKind::PixelTriangle,
+    M3eShapeKind::Bun,
+    M3eShapeKind::Heart,
+];
+
+/// Visits the entire catalog from a seed-dependent starting point.
+pub(super) fn seeded_official_shape(seed: u64, index: usize) -> M3eShapeKind {
+    let count = OFFICIAL_M3E_SHAPES.len();
+    let offset = (seed % count as u64) as usize;
+    // 11 is coprime with the 35-shape catalog.
+    OFFICIAL_M3E_SHAPES[(offset + (index % count) * 11) % count]
+}
+
 impl M3eShapeKind {
     /// All 37 supported M3E shapes in discriminant order.
     pub const ALL: &'static [Self] = &[
@@ -2495,21 +2542,17 @@ struct ClippedShapeCacheKey {
 
 type ClippedMeshParts = (Vec<[f32; 2]>, Vec<[f32; 2]>, Option<[f32; 2]>, Vec<[u32; 3]>);
 
-#[derive(Clone)]
-struct CachedClippedMesh {
-    rel_pts: Vec<[f32; 2]>,
-    rel_feather_pts: Vec<[f32; 2]>,
-    rel_center: Option<[f32; 2]>,
-    tris: Vec<[u32; 3]>,
+struct CachedMesh<T> {
+    geometry: T,
     last_tick: u64,
 }
 
-struct BoundedMeshLru<K, const MAX: usize> {
-    entries: HashMap<K, CachedClippedMesh>,
+struct BoundedMeshLru<K, const MAX: usize, T = ClippedMeshParts> {
+    entries: HashMap<K, CachedMesh<T>>,
     tick: u64,
 }
 
-impl<K: Copy + Eq + std::hash::Hash, const MAX: usize> BoundedMeshLru<K, MAX> {
+impl<K: Copy + Eq + std::hash::Hash, const MAX: usize, T> BoundedMeshLru<K, MAX, T> {
     fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(MAX),
@@ -2517,45 +2560,33 @@ impl<K: Copy + Eq + std::hash::Hash, const MAX: usize> BoundedMeshLru<K, MAX> {
         }
     }
 
-    fn get_or_build(
-        &mut self,
-        key: K,
-        build: impl FnOnce() -> ClippedMeshParts,
-    ) -> &CachedClippedMesh {
+    fn get_or_build(&mut self, key: K, build: impl FnOnce() -> T) -> &T {
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
         if self.entries.contains_key(&key) {
             let entry = self.entries.get_mut(&key).expect("checked contains_key");
             entry.last_tick = now_tick;
-            return self.entries.get(&key).expect("checked contains_key");
+            return &self.entries.get(&key).expect("checked contains_key").geometry;
         }
         if self.entries.len() >= MAX {
             if let Some(evict_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.last_tick)
-                .map(|(k, _)| *k)
+                .min_by_key(|(_, entry)| entry.last_tick)
+                .map(|(key, _)| *key)
             {
                 self.entries.remove(&evict_key);
             }
         }
-        let (rel_pts, rel_feather_pts, rel_center, tris) = build();
-        self.entries.insert(
-            key,
-            CachedClippedMesh {
-                rel_pts,
-                rel_feather_pts,
-                rel_center,
-                tris,
-                last_tick: now_tick,
-            },
-        );
-        self.entries.get(&key).expect("inserted entry")
+        &self.entries
+            .entry(key)
+            .or_insert_with(|| CachedMesh { geometry: build(), last_tick: now_tick })
+            .geometry
     }
 }
 
 thread_local! {
-    static CLIPPED_SHAPE_LRU: RefCell<BoundedMeshLru<ClippedShapeCacheKey, 128>> =
+    static CLIPPED_SHAPE_LRU: RefCell<BoundedMeshLru<ClippedShapeCacheKey, 128, Mesh>> =
         RefCell::new(BoundedMeshLru::new());
 }
 
@@ -2621,39 +2652,40 @@ fn finalize_clipped_boundary(
 fn emit_cached_clipped_mesh(
     painter: &Painter,
     origin: Pos2,
-    cached: &CachedClippedMesh,
+    cached: &ClippedMeshParts,
     fill: Color32,
 ) {
-    if cached.tris.is_empty() || cached.rel_pts.is_empty() {
+    let (points, feather, center, triangles) = cached;
+    if triangles.is_empty() || points.is_empty() {
         return;
     }
-    let n = cached.rel_pts.len();
+    let n = points.len();
     let mut mesh = Mesh::default();
     mesh.vertices
-        .reserve(n * 2 + usize::from(cached.rel_center.is_some()));
-    mesh.indices.reserve(cached.tris.len() * 3 + n * 6);
-    for &[rx, ry] in &cached.rel_pts {
+        .reserve(n * 2 + usize::from(center.is_some()));
+    mesh.indices.reserve(triangles.len() * 3 + n * 6);
+    for &[rx, ry] in points {
         mesh.vertices.push(Vertex {
             pos: pos2(origin.x + rx, origin.y + ry),
             uv: WHITE_UV,
             color: fill,
         });
     }
-    for &[fx, fy] in &cached.rel_feather_pts {
+    for &[fx, fy] in feather {
         mesh.vertices.push(Vertex {
             pos: pos2(origin.x + fx, origin.y + fy),
             uv: WHITE_UV,
             color: Color32::TRANSPARENT,
         });
     }
-    if let Some([cx, cy]) = cached.rel_center {
+    if let Some([cx, cy]) = *center {
         mesh.vertices.push(Vertex {
             pos: pos2(origin.x + cx, origin.y + cy),
             uv: WHITE_UV,
             color: fill,
         });
     }
-    for &[a, b, c] in &cached.tris {
+    for &[a, b, c] in triangles {
         mesh.indices.extend_from_slice(&[a, b, c]);
     }
     let n_u = n as u32;
@@ -2673,47 +2705,38 @@ fn build_clipped_mesh_geometry(
     kind: M3eShapeKind,
     rotation_rad: f32,
     corner_radius: CornerRadius,
-) -> ClippedMeshParts {
-    let poly = if rotation_rad.abs() > 1e-4 {
-        rotate_polygon(kind.polygon(), rotation_rad)
-    } else {
-        *kind.polygon()
-    };
-    let half_w = shape_rect.width() * 0.5;
-    let half_h = shape_rect.height() * 0.5;
-    let raw_center = shape_rect.center();
-    let center = if rounded_rect_sdf_per_corner(clip_rect, corner_radius, raw_center) <= -0.5 {
-        raw_center
-    } else {
-        clamp_inside_rounded_rect_per_corner(clip_rect.shrink(1.0), corner_radius, raw_center)
-    };
+) -> Mesh {
+    use super::art_geometry::{Polygon, rounded_rect};
 
+    let local_clip = Rect::from_min_size(Pos2::ZERO, clip_rect.size());
+    let center = shape_rect.center() - clip_rect.min.to_vec2();
+    let half = shape_rect.size() * 0.5;
+    let poly = rotate_polygon(kind.polygon(), rotation_rad);
     let lod = polygon_lod_points(shape_rect.width().max(shape_rect.height()));
     let stride = (SHAPE_POINTS / lod).max(1);
-    let mut boundary = Vec::with_capacity(lod);
-    for i in 0..lod {
-        let [px, py] = poly.points[i * stride];
-        let v = pos2(raw_center.x + px * half_w, raw_center.y + py * half_h);
-        let clipped = if rounded_rect_sdf_per_corner(clip_rect, corner_radius, v) <= 0.0 {
-            v
-        } else {
-            let mut lo = 0.0_f32;
-            let mut hi = 1.0_f32;
-            for _ in 0..12 {
-                let mid = 0.5 * (lo + hi);
-                let pt = center + (v - center) * mid;
-                if rounded_rect_sdf_per_corner(clip_rect, corner_radius, pt) <= 0.0 {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            center + (v - center) * lo
-        };
-        boundary.push(clipped);
-    }
+    let boundary = poly
+        .points
+        .iter()
+        .step_by(stride)
+        .map(|&[x, y]| center + vec2(x * half.x, y * half.y))
+        .collect();
+    let clip = rounded_rect(
+        local_clip,
+        [corner_radius.nw, corner_radius.ne, corner_radius.se, corner_radius.sw].map(f32::from),
+    );
 
-    finalize_clipped_boundary(clip_rect, corner_radius, center, &boundary)
+    // Intersect solid triangles with the card, preserving concave and disconnected silhouettes.
+    let mut mesh = Polygon::new(boundary).mesh(|point| point, &clip, Color32::WHITE);
+    for vertex in &mut mesh.vertices {
+        if vertex.color == Color32::TRANSPARENT {
+            vertex.pos = clamp_inside_rounded_rect_per_corner(
+                local_clip.expand(0.5),
+                corner_radius,
+                vertex.pos,
+            );
+        }
+    }
+    mesh
 }
 
 /// Paints a rotated, filled M3E `MaterialShape` clipped strictly inside `(card_rect, corner_radius)`
@@ -2764,7 +2787,16 @@ pub fn paint_rounded_clipped_shape_rotated(
         let cached = lru.get_or_build(key, || {
             build_clipped_mesh_geometry(clip_rect, shape_rect, kind, rot_norm, corner_radius)
         });
-        emit_cached_clipped_mesh(painter, clip_rect.min, cached, fill);
+        if !cached.indices.is_empty() {
+            let mut mesh = cached.clone();
+            mesh.translate(clip_rect.min.to_vec2());
+            for vertex in &mut mesh.vertices {
+                if vertex.color == Color32::WHITE {
+                    vertex.color = fill;
+                }
+            }
+            painter.add(Shape::mesh(mesh));
+        }
     });
 }
 
@@ -4058,11 +4090,29 @@ mod tests {
     }
 
     #[test]
+    fn official_decor_catalog_matches_material_shapes() {
+        assert_eq!(OFFICIAL_M3E_SHAPES.len(), 35);
+        let official = OFFICIAL_M3E_SHAPES
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let expected = M3eShapeKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| !matches!(kind, M3eShapeKind::Squircle | M3eShapeKind::Hexagon))
+            .collect();
+        assert_eq!(official, expected);
+    }
+
+    #[test]
     fn ear_clipping_triangulates_concave_shapes_without_folding() {
         for kind in [
             M3eShapeKind::Heart,
             M3eShapeKind::Arrow,
             M3eShapeKind::Ghostish,
+            M3eShapeKind::Boom,
+            M3eShapeKind::SoftBoom,
+            M3eShapeKind::PixelCircle,
+            M3eShapeKind::PixelTriangle,
             M3eShapeKind::Bun,
             M3eShapeKind::Fan,
         ] {
@@ -4070,12 +4120,28 @@ mod tests {
             let pts: Vec<Pos2> = poly.points.iter().map(|&[x, y]| pos2(x, y)).collect();
             let tris = ear_clip_triangulate(&pts);
             assert_eq!(tris.len(), SHAPE_POINTS - 2, "{kind:?} triangle count mismatch");
+            let edges: Vec<_> = (0..pts.len()).map(|i| (i, (i + 1) % pts.len())).collect();
+            for (edge_idx, &(ia, ib)) in edges.iter().enumerate() {
+                for &(ic, id) in &edges[edge_idx + 1..] {
+                    if ib == ic || ia == id {
+                        continue;
+                    }
+                    let (a, b, c, d) = (pts[ia], pts[ib], pts[ic], pts[id]);
+                    assert!(
+                        cross2d(a, b, c) * cross2d(a, b, d) >= 0.0
+                            || cross2d(c, d, a) * cross2d(c, d, b) >= 0.0,
+                        "{kind:?} contour crosses between edges {ia} and {ic}",
+                    );
+                }
+            }
+            let rotated = rotate_polygon(poly, 0.45);
+            let pts = rotated.points.map(|[x, y]| pos2(x * 40.0, y * 40.0));
             let mut sum_area = 0.0_f32;
             for [ia, ib, ic] in tris {
                 let a = pts[ia as usize];
                 let b = pts[ib as usize];
                 let c = pts[ic as usize];
-                let tri_area = 0.5 * cross2d(a, b, c);
+                let tri_area = 0.5 * cross2d(a, b, c) / (40.0 * 40.0);
                 assert!(
                     tri_area >= -1e-5,
                     "{kind:?} ear-clipping folded triangle ({ia},{ib},{ic}) area={tri_area}"
@@ -4087,6 +4153,53 @@ mod tests {
                 (sum_area - expected).abs() < 1e-3,
                 "{kind:?} triangulated area {sum_area} != polygon area {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn distinctive_decor_stays_unfolded_at_rounded_card_edges() {
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(180.0, 90.0));
+        for kind in [
+            M3eShapeKind::Ghostish,
+            M3eShapeKind::Boom,
+            M3eShapeKind::SoftBoom,
+            M3eShapeKind::PixelCircle,
+            M3eShapeKind::PixelTriangle,
+            M3eShapeKind::Bun,
+            M3eShapeKind::Heart,
+        ] {
+            for center in [
+                pos2(154.0, 14.0),
+                pos2(154.0, 76.0),
+                pos2(25.0, 14.0),
+                pos2(170.0, 45.0),
+            ] {
+                for rotation in [-0.45, 0.0, 0.45] {
+                    let shape = Rect::from_center_size(center, Vec2::splat(70.0));
+                    let mesh = build_clipped_mesh_geometry(
+                        card, shape, kind, rotation, CornerRadius::same(16),
+                    );
+                    assert!(mesh.is_valid() && !mesh.indices.is_empty());
+                    let mut solid_count = 0;
+                    for &triangle in mesh.indices.as_chunks::<3>().0 {
+                        let vertices = triangle.map(|index| mesh.vertices[index as usize]);
+                        if vertices.iter().all(|vertex| vertex.color == Color32::WHITE) {
+                            solid_count += 1;
+                            let [a, b, c] = vertices.map(|vertex| vertex.pos);
+                            assert!(
+                                cross2d(a, b, c) >= -0.005,
+                                "{kind:?} at {center:?}, rotation {rotation} folded after clipping"
+                            );
+                            for point in [a, b, c] {
+                                assert!(
+                                    rounded_rect_sdf_per_corner(card, CornerRadius::same(16), point) < 0.01
+                                );
+                            }
+                        }
+                    }
+                    assert!(solid_count > 0);
+                }
+            }
         }
     }
 

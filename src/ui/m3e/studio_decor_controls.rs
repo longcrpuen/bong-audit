@@ -8,11 +8,11 @@ use bong::config::{
     AppLanguage, BlockDecorMode, ClockFontPreference, M3eConfig, PlayerSurfaceBgMode,
 };
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, Ui,
+    Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, Sense, Stroke, Ui,
     vec2,
 };
 
-use crate::ui::color::unorm_tint;
+use crate::ui::color::mix_rgb;
 use crate::ui::i18n::tr;
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::m3e_state_layer_alpha;
@@ -49,88 +49,106 @@ fn segmented_selector<T: Copy + PartialEq>(
     current: T,
     palette: &M3ePalette,
 ) -> Option<T> {
-    let mut picked = None;
-    let total_w = ui.available_width();
-    let track_h = 32.0_f32;
-    let gap = 3.0_f32;
-    let pad = 3.0_f32;
-    let n = options.len().max(1) as f32;
-    let inner_w = (total_w - pad * 2.0).max(0.0);
-    let chip_w = ((inner_w - gap * (n - 1.0)) / n).max(0.0);
-    let chip_h = track_h - pad * 2.0;
+    if options.is_empty() {
+        return None;
+    }
+
+    let pad = 3.0;
+    let inner_w = (ui.available_width() - pad * 2.0).max(0.0);
+    let gap = 3.0_f32.min(inner_w / options.len() as f32);
+    let chip_h = 26.0;
+    let chips_w = inner_w - gap * (options.len() - 1) as f32;
+    let font = font_medium(ui.ctx(), 11.5);
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|&(_, text)| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        })
+        .collect();
+    let min_width_sum = galleys
+        .iter()
+        .map(|galley| galley.size().x + 16.0)
+        .sum::<f32>();
 
     Frame::new()
         .fill(palette.surface_container_high)
         .corner_radius(CornerRadius::same(16))
-        .stroke(Stroke::NONE)
         .inner_margin(Margin::same(pad as i8))
         .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(inner_w, chip_h),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (idx, &(value, label)) in options.iter().enumerate() {
-                        let selected = value == current;
-                        let (rect, resp) = ui.allocate_exact_size(
-                            vec2(chip_w, chip_h),
-                            Sense::click(),
-                        );
-                        let resp = ui
-                            .interact(
-                                rect,
-                                ui.id().with((id_salt, idx)),
-                                Sense::click(),
-                            )
-                            .union(resp)
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        let bg = if selected {
-                            palette.primary_container
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
-                        }
-                        let state_a = m3e_state_layer_alpha(&resp);
-                        if state_a > 0.0 {
-                            let ink = if selected {
-                                palette.on_primary_container
-                            } else {
-                                palette.on_surface
-                            };
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(13),
-                                unorm_tint(ink, state_a),
-                            );
-                        }
-                        let fg = if selected {
-                            palette.on_primary_container
-                        } else if resp.hovered() {
-                            palette.on_surface
-                        } else {
-                            palette.on_surface_variant
-                        };
-                        let galley = ui.painter().layout_no_wrap(
-                            label.to_owned(),
-                            font_medium(ui.ctx(), 11.5),
-                            fg,
-                        );
-                        ui.painter().galley(
-                            rect.center() - galley.size() * 0.5,
-                            galley,
-                            fg,
-                        );
-                        if resp.clicked() && !selected {
-                            picked = Some(value);
-                        }
-                    }
-                },
-            );
-        });
+            let (track, _) = ui.allocate_exact_size(vec2(inner_w, chip_h), Sense::hover());
+            let mut left = track.left();
+            let mut picked = None;
+            for (idx, (&(value, label), galley)) in options.iter().zip(galleys).enumerate() {
+                let width = chips_w * ((galley.size().x + 16.0) / min_width_sum);
+                let right = if idx + 1 == options.len() {
+                    track.right()
+                } else {
+                    (left + width).min(track.right())
+                };
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(left, track.top()),
+                    egui::pos2(right, track.bottom()),
+                );
+                left = right + gap;
+                let response = ui
+                    .interact(rect, ui.id().with((id_salt, idx)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let selected = value == current;
+                let (bg, ink, fg) = if selected {
+                    (
+                        palette.primary_container,
+                        palette.on_primary_container,
+                        palette.on_primary_container,
+                    )
+                } else if response.hovered() {
+                    (
+                        palette.surface_container_high,
+                        palette.on_surface,
+                        palette.on_surface,
+                    )
+                } else {
+                    (
+                        palette.surface_container_high,
+                        palette.on_surface,
+                        palette.on_surface_variant,
+                    )
+                };
+                let state_alpha = m3e_state_layer_alpha(&response);
+                if selected || state_alpha > 0.0 {
+                    let radius = super::controls::corner_u8(rect.width().min(chip_h) * 0.5);
+                    ui.painter()
+                        .rect_filled(rect, radius, mix_rgb(bg, ink, state_alpha));
+                }
 
-    picked
+                let text_w = (rect.width() - 16.0).max(0.0);
+                let galley = if galley.size().x <= text_w {
+                    galley
+                } else {
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        label.to_owned(),
+                        font.clone(),
+                        Color32::PLACEHOLDER,
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: text_w,
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    ui.painter().layout_job(job)
+                };
+                if galley.size().x <= text_w {
+                    ui.painter()
+                        .galley(rect.center() - galley.size() * 0.5, galley, fg);
+                }
+                if response.clicked() && !selected {
+                    picked = Some(value);
+                }
+            }
+            picked
+        })
+        .inner
 }
 
 /// Renders the Wave UI-2c.3 controls group:
@@ -244,16 +262,12 @@ pub fn render_wave_ui2c3_controls(
             ui.painter().rect_filled(
                 btn_rect,
                 CornerRadius::same(17),
-                palette.primary_container,
+                mix_rgb(
+                    palette.primary_container,
+                    palette.on_primary_container,
+                    m3e_state_layer_alpha(&btn_resp),
+                ),
             );
-            let state_a = m3e_state_layer_alpha(&btn_resp);
-            if state_a > 0.0 {
-                ui.painter().rect_filled(
-                    btn_rect,
-                    CornerRadius::same(17),
-                    unorm_tint(palette.on_primary_container, state_a),
-                );
-            }
             let btn_text = tr(
                 lang,
                 "Đổi hình & vị trí",
@@ -316,15 +330,11 @@ pub fn render_wave_ui2c3_controls(
                                     )
                                 };
                                 let rounding = CornerRadius::same(16);
-                                ui.painter().rect_filled(rect, rounding, bg);
-                                let state_a = m3e_state_layer_alpha(&resp);
-                                if state_a > 0.0 {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        rounding,
-                                        unorm_tint(fg, state_a),
-                                    );
-                                }
+                                ui.painter().rect_filled(
+                                    rect,
+                                    rounding,
+                                    mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
+                                );
                                 let galley = ui.painter().layout_no_wrap(
                                     label.to_owned(),
                                     font_medium(ui.ctx(), 12.0),
@@ -384,6 +394,79 @@ mod tests {
             }
         }
         out.shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    #[test]
+    fn background_pills_fit_each_single_line_label_with_proportional_padding_in_both_languages() {
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        for lang in [AppLanguage::En, AppLanguage::Vi] {
+            let options = [
+                PlayerSurfaceBgMode::AppBackdrop,
+                PlayerSurfaceBgMode::AlbumArtTonal,
+                PlayerSurfaceBgMode::Theme,
+            ]
+            .map(|mode| (mode, bg_mode_short_label(lang, mode)));
+            let mut pills = Vec::new();
+            let mut widths = Vec::new();
+            for (mode, label) in options {
+                let mut available = Rect::NOTHING;
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(272.0, 80.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            available = ui.available_rect_before_wrap();
+                            segmented_selector(ui, "bg_test", &options, mode, &palette);
+                        });
+                    },
+                );
+                let pill = frame
+                    .shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        Shape::Rect(shape) if shape.fill == palette.primary_container => {
+                            Some(shape.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("selected background pill");
+                let text = frame
+                    .shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        Shape::Text(text) if text.galley.text() == label => Some(text),
+                        _ => None,
+                    })
+                    .expect("background label");
+                assert_eq!(text.galley.rows.len(), 1);
+                assert!(!text.galley.elided);
+                assert!(pill.width() >= text.galley.size().x + 16.0 - 0.01);
+                assert!(available.contains_rect(pill));
+                if mode == PlayerSurfaceBgMode::AppBackdrop {
+                    assert!((pill.left() - available.left() - 3.0).abs() < 0.01);
+                } else if mode == PlayerSurfaceBgMode::Theme {
+                    assert!((available.right() - pill.right() - 3.0).abs() < 0.01);
+                }
+                pills.push(pill);
+                widths.push(pill.width() / (text.galley.size().x + 16.0));
+            }
+            assert!(widths.iter().all(|width| (width - widths[0]).abs() < 0.001));
+            if lang == AppLanguage::En {
+                assert!(pills[0].width() > pills[2].width());
+            }
+            assert!(pills
+                .windows(2)
+                .all(|pair| (pair[1].left() - pair[0].right() - 3.0).abs() < 0.01));
+        }
     }
 
     #[test]

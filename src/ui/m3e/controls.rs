@@ -239,12 +239,15 @@ fn paint_play_button_impl(
         let rounding = corner_u8(radius);
 
         let painter = ui.painter();
-        painter.rect_filled(draw_rect, rounding, palette.primary);
-
-        let state_alpha = m3e_state_layer_alpha(&response);
-        if state_alpha > 0.0 {
-            painter.rect_filled(draw_rect, rounding, unorm_tint(palette.on_primary, state_alpha));
-        }
+        painter.rect_filled(
+            draw_rect,
+            rounding,
+            mix_rgb(
+                palette.primary,
+                palette.on_primary,
+                m3e_state_layer_alpha(&response),
+            ),
+        );
 
         let icon_dim = (draw_rect.height().min(draw_rect.width()) * 0.455).clamp(14.0, 28.0);
         paint_play_pause_glyph(painter, draw_rect.center(), icon_dim, is_playing, palette.on_primary);
@@ -401,17 +404,71 @@ pub fn m3e_squircle_icon_button(
         );
 
         let painter = ui.painter();
-        painter.rect_filled(rect, rounding, bg);
-
-        let state_alpha = m3e_state_layer_alpha(&response);
-        if state_alpha > 0.0 {
-            painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
-        }
+        painter.rect_filled(
+            rect,
+            rounding,
+            mix_rgb(bg, fg, m3e_state_layer_alpha(&response)),
+        );
 
         paint_icon(painter, rect, fg);
     }
 
     (response, needs_repaint)
+}
+
+pub(super) const CONNECTED_ACTION_GAP: f32 = 2.0;
+
+pub(super) fn paint_connected_track_action(
+    ui: &Ui,
+    response: &Response,
+    palette: &M3ePalette,
+    icon: IconKey,
+    icon_size: f32,
+    paired: bool,
+    active: bool,
+) {
+    let rect = response.rect;
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("connected"), active, 0.12);
+    let full = rect.height() * 0.5;
+    let outer = corner_u8_val(full);
+    let inner = if paired {
+        corner_u8_val(6.0 + (full - 6.0) * t)
+    } else {
+        outer
+    };
+    let radius = if icon == IconKey::MoreHoriz {
+        CornerRadius {
+            nw: inner,
+            sw: inner,
+            ne: outer,
+            se: outer,
+        }
+    } else {
+        CornerRadius {
+            nw: outer,
+            sw: outer,
+            ne: inner,
+            se: inner,
+        }
+    };
+    let bg = mix_rgb(
+        palette.surface_container_high,
+        palette.secondary_container,
+        t,
+    );
+    let fg = mix_rgb(
+        palette.on_surface_variant,
+        palette.on_secondary_container,
+        t,
+    );
+    ui.painter().rect_filled(
+        rect,
+        radius,
+        mix_rgb(bg, fg, m3e_state_layer_alpha(response)),
+    );
+    paint_icon(ui.painter(), icon, rect.center(), icon_size, fg);
 }
 
 /// Persistent spring & drag state for `m3e_expressive_seekbar`.
@@ -1065,12 +1122,11 @@ pub fn m3e_transport_button_group(
             } else {
                 (palette.surface_container_high, palette.on_surface)
             };
-            painter.rect_filled(draw_rect, rounding, bg);
-
-            let state_alpha = m3e_state_layer_alpha(&responses[i]);
-            if state_alpha > 0.0 {
-                painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
-            }
+            painter.rect_filled(
+                draw_rect,
+                rounding,
+                mix_rgb(bg, fg, m3e_state_layer_alpha(&responses[i])),
+            );
 
             match i {
                 0 => paint_icon(painter, IconKey::Prev, draw_rect.center(), icon_sz, fg),
@@ -1174,12 +1230,11 @@ fn paint_button_group_item(
 ) {
     let bg = mix_rgb(palette.surface_container_high, palette.primary, t_sel);
     let fg = mix_rgb(palette.on_surface, palette.on_primary, t_sel);
-    painter.rect_filled(draw_rect, rounding, bg);
-
-    let state_alpha = m3e_state_layer_alpha(resp);
-    if state_alpha > 0.0 {
-        painter.rect_filled(draw_rect, rounding, unorm_tint(fg, state_alpha));
-    }
+    painter.rect_filled(
+        draw_rect,
+        rounding,
+        mix_rgb(bg, fg, m3e_state_layer_alpha(resp)),
+    );
 
     let pad_x = 8.0_f32.min(draw_rect.width() * 0.14);
     let max_text_w = (draw_rect.width() - pad_x * 2.0).max(8.0);
@@ -1861,10 +1916,15 @@ pub fn m3e_pill_action_button(
     if ui.is_rect_visible(rect) {
         let rounding = corner_u8(h * 0.5);
         let painter = ui.painter();
-        painter.rect_filled(rect, rounding, bg);
-        let state_alpha = m3e_state_layer_alpha(&resp);
-        if state_alpha > 0.0 {
-            painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
+        let alpha = m3e_state_layer_alpha(&resp);
+        if bg.is_opaque() {
+            painter.rect_filled(rect, rounding, mix_rgb(bg, fg, alpha));
+        } else {
+            // Focus View supplies a fading palette as the panel slides.
+            painter.rect_filled(rect, rounding, bg);
+            if alpha > 0.0 {
+                painter.rect_filled(rect, rounding, unorm_tint(fg, alpha));
+            }
         }
         painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
     }
@@ -1957,11 +2017,11 @@ pub fn m3e_corner_radius_chips(
             } else {
                 (palette.surface_container_high, palette.on_surface)
             };
-            painter.rect_filled(rect, rounding, bg);
-            let state_alpha = m3e_state_layer_alpha(&resp);
-            if state_alpha > 0.0 {
-                painter.rect_filled(rect, rounding, unorm_tint(fg, state_alpha));
-            }
+            painter.rect_filled(
+                rect,
+                rounding,
+                mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
+            );
             if selected {
                 painter.rect_stroke(
                     rect,
@@ -2231,6 +2291,67 @@ mod tests {
             M3eContrast::Standard,
             true,
         )
+    }
+
+    #[test]
+    fn squircle_button_uses_one_opaque_state_fill() {
+        let ctx = egui::Context::default();
+        let palette = test_palette();
+        let mut state = SquircleToggleState::default();
+        let mut step = |events| {
+            let mut rect = Rect::NOTHING;
+            let mut alpha = 0.0;
+            let frame = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (response, _) = m3e_squircle_icon_button(
+                            ui,
+                            false,
+                            vec2(40.0, 40.0),
+                            &palette,
+                            M3eMotionPreset::Expressive,
+                            &mut state,
+                            |_, _, _| {},
+                        );
+                        rect = response.rect;
+                        alpha = m3e_state_layer_alpha(&response);
+                    });
+                },
+            );
+            let fills: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Rect(shape) if shape.rect == rect => Some(shape.fill),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                fills,
+                [mix_rgb(
+                    palette.surface_container_high,
+                    palette.on_surface_variant,
+                    alpha
+                )]
+            );
+            assert!(fills[0].is_opaque());
+            (rect.center(), alpha)
+        };
+        let (center, rest) = step(Vec::new());
+        assert_eq!(rest, 0.0);
+        let (_, hover) = step(vec![egui::Event::PointerMoved(center)]);
+        assert_eq!(hover, 0.08);
+        let (_, press) = step(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(press, 0.10);
     }
 
     #[test]
