@@ -62,6 +62,10 @@ pub struct FocusViewState {
     backdrop_cache: super::backdrop_cache::M3eBackdropCache,
 }
 
+fn focus_backdrop_zoom(open_progress: f32) -> f32 {
+    1.0 + 0.10 * open_progress.clamp(0.0, 1.0)
+}
+
 impl Default for FocusViewState {
     fn default() -> Self {
         Self {
@@ -1079,7 +1083,7 @@ pub(super) fn render_focus_sheet_overlay(
                 classic.appearance.m3e.backdrop_preset,
                 classic.appearance.m3e.backdrop_seed,
                 is_dark,
-                1.0 + 0.05 * (1.0 - t),
+                focus_backdrop_zoom(t),
                 dt,
             );
             // Block pointer clicks only over the visible portion above the bottom player bar.
@@ -1668,6 +1672,18 @@ fn render_focus_stage(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backdrop_zoom_increases_through_focus_open() {
+        let mut previous = 1.0;
+        for i in 0..=100 {
+            let scale = super::focus_backdrop_zoom(i as f32 / 100.0);
+            assert!(scale >= previous);
+            previous = scale;
+        }
+        assert_eq!(previous, 1.10);
+        assert_eq!(super::focus_backdrop_zoom(1.5), 1.10);
+    }
+
     use super::*;
 
     #[test]
@@ -2450,20 +2466,17 @@ mod tests {
             focus_state.panel_tab_spring_value()
         );
 
-        // Verify top-right Studio button paints 3 slider lines + 3 circle knobs (matching Top Bar).
-        let studio_circles = rel_frame
-            .shapes
-            .iter()
-            .filter(|cs| match &cs.shape {
-                egui::Shape::Circle(c) => {
-                    c.center.y < TOP_BAR_H
-                        && c.center.x > screen.width() * 0.65
-                        && (c.radius - (1.7 * (16.0 / 14.0))).abs() < 0.35
-                }
-                _ => false,
-            })
-            .count();
-        assert_eq!(studio_circles, 3, "Focus Studio button must render 3 slider knobs");
+        let studio_contours = rel_frame.shapes.iter().filter(|cs| {
+            let egui::Shape::Mesh(mesh) = &cs.shape else { return false; };
+            let bounds = mesh.calc_bounds();
+            bounds.center().x > screen.width() * 0.65
+                && bounds.top() >= 0.0
+                && bounds.bottom() < TOP_BAR_H
+                && bounds.width() < 18.0
+                && mesh.vertices.iter().any(|v| v.color == palette.on_surface_variant)
+                && mesh.texture_id == egui::TextureId::default()
+        }).count();
+        assert_eq!(studio_contours, 6, "Focus must render the shared Material Tune contours");
 
         // Close button inside right card header closes panel.
         let close_pt = pos2(screen.right() - 28.0 - 14.0 - 14.0, rel_pt.y);

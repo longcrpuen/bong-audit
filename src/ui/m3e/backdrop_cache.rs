@@ -18,7 +18,6 @@ const SUB_SCANLINES: usize = 4;
 const CROSSFADE_SECS: f32 = 0.30;
 const VECTOR_MORPH_SECS: f32 = 0.50;
 const CROSSFADE_PREV_OVERSCAN: f32 = 0.02;
-const CROSSFADE_CURR_OVERSCAN: f32 = 0.03;
 
 /// Expands `rect` around its center with a strict overscan floor (`scale >= 1.0`) so
 /// backdrop transitions never shrink inside the viewport and expose old edges.
@@ -26,6 +25,18 @@ const CROSSFADE_CURR_OVERSCAN: f32 = 0.03;
 pub fn overscan_rect(rect: Rect, scale: f32) -> Rect {
     let s = if scale.is_finite() { scale.max(1.0) } else { 1.0 };
     Rect::from_center_size(rect.center(), rect.size() * s)
+}
+
+/// Crops the canonical texture with exactly the same cover mapping as the live geometry.
+fn backdrop_uv(rect: Rect) -> Rect {
+    let aspect = rect.size() / shapes::BACKDROP_VIEWBOX;
+    Rect::from_center_size(pos2(0.5, 0.5), aspect / aspect.x.max(aspect.y))
+}
+
+fn crossfade_rects(rect: Rect, zoom_scale: f32, eased: f32) -> (Rect, Rect) {
+    let previous = overscan_rect(rect, zoom_scale * (1.0 + CROSSFADE_PREV_OVERSCAN * eased));
+    let current = overscan_rect(rect, egui::lerp(1.0..=zoom_scale, eased));
+    (previous, current)
 }
 
 /// Logical backdrop surface kind cached inside `M3eBackdropCache`.
@@ -45,14 +56,12 @@ pub enum BackdropTransitionKind {
     VectorMorph,
 }
 
-/// Active live polygon morph between two backdrop seeds prior to baking into the 1-quad texture.
+/// Active polygon morph with its destination already baked into the texture cache.
 #[derive(Debug, Clone, Copy)]
 struct VectorMorphState {
     from_seed: u64,
     to_seed: u64,
     t: f32,
-    source_mode: BackdropSourceMode,
-    overlay_tint_a: u8,
 }
 
 /// Cache key uniquely identifying the rasterized static M3E backdrop texture.
@@ -213,11 +222,15 @@ pub fn rasterize_opaque_backdrop(
     palette: &M3ePalette,
     seed: u64,
 ) -> ColorImage {
-    let rect = Rect::from_min_size(Pos2::ZERO, vec2(tex_w as f32, tex_h as f32));
+    let rect = Rect::from_min_size(Pos2::ZERO, shapes::BACKDROP_VIEWBOX);
     let (base_col, layers) = shapes::build_opaque_backdrop_layers(rect, palette, seed);
+    let scale = vec2(tex_w as f32, tex_h as f32) / shapes::BACKDROP_VIEWBOX;
     let mut pixels =
         vec![Color32::from_rgb(base_col.r(), base_col.g(), base_col.b()); tex_w * tex_h];
-    for layer in &layers {
+    for mut layer in layers {
+        for point in &mut layer.points {
+            *point = (point.to_vec2() * scale).to_pos2();
+        }
         fill_polygon_aa(&mut pixels, tex_w, tex_h, &layer.points, layer.color);
     }
     ColorImage {
@@ -262,7 +275,6 @@ pub struct M3eBackdropCache {
     texture: Option<TextureHandle>,
     prev_texture: Option<TextureHandle>,
     crossfade_t: f32,
-    transition_duration: f32,
     transition_kind: BackdropTransitionKind,
     vector_morph: Option<VectorMorphState>,
     tex_gen: u64,
@@ -277,7 +289,6 @@ impl Default for M3eBackdropCache {
             texture: None,
             prev_texture: None,
             crossfade_t: 1.0,
-            transition_duration: CROSSFADE_SECS,
             transition_kind: BackdropTransitionKind::Crossfade,
             vector_morph: None,
             tex_gen: 0,
@@ -297,7 +308,7 @@ impl M3eBackdropCache {
         preset: M3eBackdropPreset,
         seed: u64,
     ) -> Option<TextureId> {
-        self.ensure_texture_ex(
+        self.prepare_texture(
             ctx,
             viewport_size,
             palette,
@@ -309,7 +320,7 @@ impl M3eBackdropCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn ensure_texture_ex(
+    fn prepare_texture(
         &mut self,
         ctx: &Context,
         viewport_size: Vec2,
@@ -334,75 +345,70 @@ impl M3eBackdropCache {
             source_mode,
             overlay_tint_a,
         };
-        if self.key == Some(next_key) {
-            if let Some(ref tex) = self.texture {
+        let previous_key = self.key;
+        let same_content = previous_key.is_some_and(|key| {
+            BackdropTextureKey { tex_w, tex_h, ..key } == next_key
+        });
+        let transitioning = self.vector_morph.is_some() || self.prev_texture.is_some();
+        if previous_key == Some(next_key) || (same_content && transitioning) {
+            if let Some(tex) = &self.texture {
                 self.hits += 1;
                 return Some(tex.id());
             }
         }
 
-        let prev_key = self.key;
-        let size_only_change = prev_key.is_some_and(|pk| {
-            pk.preset == next_key.preset
-                && pk.seed == next_key.seed
-                && pk.is_dark == next_key.is_dark
-                && pk.palette_hash == next_key.palette_hash
-                && pk.source_mode == next_key.source_mode
-                && pk.overlay_tint_a == next_key.overlay_tint_a
-                && (pk.tex_w != next_key.tex_w || pk.tex_h != next_key.tex_h)
-        });
-        let (tex_w_r, tex_h_r) = if source_mode == BackdropSourceMode::SolidSurface {
-            (8, 8)
-        } else {
-            (tex_w, tex_h)
-        };
-        let image = rasterize_backdrop_source(
-            tex_w_r,
-            tex_h_r,
-            palette,
-            seed,
-            source_mode,
-            overlay_tint_a,
-        );
-        self.tex_gen = self.tex_gen.wrapping_add(1);
-        let tex_name = if self.tex_gen & 1 == 0 {
-            "m3e_static_backdrop_a"
-        } else {
-            "m3e_static_backdrop_b"
-        };
-        let handle = ctx.load_texture(tex_name, image, TextureOptions::LINEAR);
+        let handle = self.bake_texture(ctx, palette, next_key);
         let id = handle.id();
-
-        if let Some(pk) = prev_key {
-            if size_only_change {
-                self.prev_texture = None;
-                self.vector_morph = None;
-                self.crossfade_t = 1.0;
-            } else {
-                self.prev_texture = self.texture.take();
-                self.crossfade_t = 0.0;
-                self.transition_kind = BackdropTransitionKind::Crossfade;
-                self.transition_duration = CROSSFADE_SECS;
-                if pk.seed != next_key.seed
-                    && pk.source_mode == next_key.source_mode
-                    && source_mode != BackdropSourceMode::SolidSurface
-                {
-                    self.vector_morph = Some(VectorMorphState {
-                        from_seed: pk.seed,
-                        to_seed: next_key.seed,
-                        t: 0.0,
-                        source_mode,
-                        overlay_tint_a,
-                    });
-                    self.transition_kind = BackdropTransitionKind::VectorMorph;
-                    self.transition_duration = VECTOR_MORPH_SECS;
-                }
-            }
+        self.vector_morph = previous_key.and_then(|key| {
+            let seed_only = BackdropTextureKey { seed, tex_w, tex_h, ..key } == next_key;
+            (seed_only && key.seed != seed && source_mode != BackdropSourceMode::SolidSurface)
+                .then_some(VectorMorphState { from_seed: key.seed, to_seed: seed, t: 0.0 })
+        });
+        if self.vector_morph.is_some() {
+            self.prev_texture = None;
+            self.crossfade_t = 0.0;
+            self.transition_kind = BackdropTransitionKind::VectorMorph;
+        } else if previous_key.is_some() && !same_content {
+            self.prev_texture = self.texture.take();
+            self.crossfade_t = 0.0;
+            self.transition_kind = BackdropTransitionKind::Crossfade;
+        } else {
+            self.prev_texture = None;
+            self.crossfade_t = 1.0;
         }
         self.key = Some(next_key);
         self.texture = Some(handle);
         self.misses += 1;
         Some(id)
+    }
+
+    fn bake_texture(
+        &mut self,
+        ctx: &Context,
+        palette: &M3ePalette,
+        key: BackdropTextureKey,
+    ) -> TextureHandle {
+        let (width, height) = if key.source_mode == BackdropSourceMode::SolidSurface {
+            (8, 8)
+        } else {
+            let cover = vec2(key.tex_w as f32, key.tex_h as f32) / shapes::BACKDROP_VIEWBOX;
+            quantize_backdrop_texture_size(shapes::BACKDROP_VIEWBOX * cover.x.max(cover.y))
+        };
+        let image = rasterize_backdrop_source(
+            width,
+            height,
+            palette,
+            key.seed,
+            key.source_mode,
+            key.overlay_tint_a,
+        );
+        self.tex_gen = self.tex_gen.wrapping_add(1);
+        let name = if self.tex_gen & 1 == 0 {
+            "m3e_static_backdrop_a"
+        } else {
+            "m3e_static_backdrop_b"
+        };
+        ctx.load_texture(name, image, TextureOptions::LINEAR)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -423,110 +429,36 @@ impl M3eBackdropCache {
         if rect.width() <= 1.0 || rect.height() <= 1.0 {
             return false;
         }
-        let draw_rect = overscan_rect(rect, zoom_scale);
-        let (is_dark, palette_hash) = shapes::hash_backdrop_palette(palette);
-        let can_vector_morph = source_mode != BackdropSourceMode::SolidSurface;
-
-        if can_vector_morph {
-            if let Some(ref mut morph) = self.vector_morph {
-                if morph.source_mode == source_mode && morph.overlay_tint_a == overlay_tint_a {
-                    if morph.to_seed != seed {
-                        morph.from_seed = morph.to_seed;
-                        morph.to_seed = seed;
-                        morph.t = 0.0;
-                    }
-                    morph.t = (morph.t + dt.clamp(0.0, 0.1) / VECTOR_MORPH_SECS).min(1.0);
-                    let morph_t = morph.t;
-                    let from_seed = morph.from_seed;
-                    let to_seed = morph.to_seed;
-                    if morph_t < 1.0 {
-                        shapes::paint_morphed_opaque_hct_backdrop(
-                            painter,
-                            draw_rect,
-                            clip_rect,
-                            palette,
-                            from_seed,
-                            to_seed,
-                            morph_t,
-                            overlay_tint_a,
-                        );
-                        self.transition_kind = BackdropTransitionKind::VectorMorph;
-                        self.crossfade_t = morph_t;
-                        ctx.request_repaint();
-                        return true;
-                    }
-                    // Settled: bake the single final texture and clear live morph state.
-                    self.transition_kind = BackdropTransitionKind::VectorMorph;
-                    let _ = self.ensure_texture_ex(
-                        ctx,
-                        rect.size(),
-                        palette,
-                        preset,
-                        to_seed,
-                        source_mode,
-                        overlay_tint_a,
-                    );
-                    self.prev_texture = None;
-                    self.crossfade_t = 1.0;
-                    self.vector_morph = None;
-                    return self.paint_current_with_transition(ctx, painter, draw_rect, clip_rect, dt);
-                } else {
-                    self.vector_morph = None;
-                }
-            } else if let Some(pk) = self.key {
-                let seed_only_change = pk.seed != seed
-                    && pk.source_mode == source_mode
-                    && pk.overlay_tint_a == overlay_tint_a
-                    && pk.is_dark == is_dark
-                    && pk.palette_hash == palette_hash;
-                if seed_only_change {
-                    let first_t = (dt.clamp(0.0, 0.1) / VECTOR_MORPH_SECS).min(1.0);
-                    self.vector_morph = Some(VectorMorphState {
-                        from_seed: pk.seed,
-                        to_seed: seed,
-                        t: first_t,
-                        source_mode,
-                        overlay_tint_a,
-                    });
-                    self.prev_texture = None;
-                    self.transition_kind = BackdropTransitionKind::VectorMorph;
-                    self.transition_duration = VECTOR_MORPH_SECS;
-                    self.crossfade_t = first_t;
-                    if first_t < 1.0 {
-                        shapes::paint_morphed_opaque_hct_backdrop(
-                            painter,
-                            draw_rect,
-                            clip_rect,
-                            palette,
-                            pk.seed,
-                            seed,
-                            first_t,
-                            overlay_tint_a,
-                        );
-                        ctx.request_repaint();
-                        return true;
-                    }
-                    self.vector_morph = None;
-                }
-            }
-        }
-
+        // A content change bakes here, before the first vector frame. During the transition,
+        // size-only changes can reuse the canonical texture at the new aspect ratio.
         if self
-            .ensure_texture_ex(
-                ctx,
-                rect.size(),
-                palette,
-                preset,
-                seed,
-                source_mode,
-                overlay_tint_a,
-            )
-            .is_some()
+            .prepare_texture(ctx, rect.size(), palette, preset, seed, source_mode, overlay_tint_a)
+            .is_none()
         {
-            self.paint_current_with_transition(ctx, painter, draw_rect, clip_rect, dt)
-        } else {
-            false
+            return false;
         }
+
+        if let Some(morph) = &mut self.vector_morph {
+            morph.t = (morph.t + dt.clamp(0.0, 0.1) / VECTOR_MORPH_SECS).min(1.0);
+            self.crossfade_t = morph.t;
+            if morph.t < 1.0 {
+                shapes::paint_morphed_opaque_hct_backdrop(
+                    painter,
+                    overscan_rect(rect, zoom_scale),
+                    clip_rect,
+                    palette,
+                    morph.from_seed,
+                    morph.to_seed,
+                    morph.t,
+                    overlay_tint_a,
+                );
+                ctx.request_repaint();
+                return true;
+            }
+            self.vector_morph = None;
+        }
+
+        self.paint_current_with_transition(ctx, painter, rect, clip_rect, zoom_scale, dt)
     }
 
     fn paint_current_with_transition(
@@ -535,34 +467,29 @@ impl M3eBackdropCache {
         painter: &Painter,
         rect: Rect,
         clip_rect: Rect,
+        zoom_scale: f32,
         dt: f32,
     ) -> bool {
         let Some(curr_id) = self.texture.as_ref().map(TextureHandle::id) else {
             return false;
         };
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let uv = backdrop_uv(rect);
         let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
 
-        if self.crossfade_t < 1.0 {
-            if let Some(prev_id) = self.prev_texture.as_ref().map(TextureHandle::id) {
-                let dur = self.transition_duration.max(0.05);
-                self.crossfade_t = (self.crossfade_t + dt.clamp(0.0, 0.1) / dur).min(1.0);
+        if let Some(prev_id) = self.prev_texture.as_ref().map(TextureHandle::id) {
+            self.crossfade_t = (self.crossfade_t + dt.clamp(0.0, 0.1) / CROSSFADE_SECS).min(1.0);
+            if self.crossfade_t < 1.0 {
                 let inv = 1.0 - self.crossfade_t;
-                let e = 1.0 - inv * inv * inv;
-                let prev_rect = overscan_rect(rect, 1.0 + CROSSFADE_PREV_OVERSCAN * e);
-                let curr_rect = overscan_rect(rect, 1.0 + CROSSFADE_CURR_OVERSCAN * (1.0 - e));
+                let eased = 1.0 - inv * inv * inv;
+                let (prev_rect, curr_rect) = crossfade_rects(rect, zoom_scale, eased);
                 clipped.image(prev_id, prev_rect, uv, Color32::WHITE);
-                clipped.image(curr_id, curr_rect, uv, unorm_tint(Color32::WHITE, e));
-                if self.crossfade_t >= 1.0 {
-                    self.prev_texture = None;
-                    return false;
-                }
+                clipped.image(curr_id, curr_rect, uv, unorm_tint(Color32::WHITE, eased));
                 ctx.request_repaint();
                 return true;
             }
-            self.crossfade_t = 1.0;
+            self.prev_texture = None;
         }
-        clipped.image(curr_id, overscan_rect(rect, 1.0), uv, Color32::WHITE);
+        clipped.image(curr_id, overscan_rect(rect, zoom_scale), uv, Color32::WHITE);
         false
     }
 
@@ -738,10 +665,26 @@ mod tests {
         let _ = cache
             .ensure_texture(&ctx, vec2(1024.0, 640.0), &pal_b, preset, 42)
             .unwrap();
-        assert_eq!(cache.cache_stats(), (1, 4));
-        let (t, _, has_prev) = cache.transition_state();
-        assert_eq!(t, 1.0);
-        assert!(!has_prev);
+        assert_eq!(cache.cache_stats(), (2, 3), "resize can reuse the pre-baked morph target");
+        let (t, kind, has_morph) = cache.transition_state();
+        assert_eq!(t, 0.0);
+        assert_eq!(kind, BackdropTransitionKind::VectorMorph);
+        assert!(has_morph);
+    }
+
+    #[test]
+    fn focus_style_crossfade_zooms_in_and_settles_at_the_active_rect() {
+        let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(640.0, 456.0));
+        let mut previous_width = rect.width();
+        let mut current_width = rect.width();
+        for i in 0..=100 {
+            let (prev, curr) = crossfade_rects(rect, 1.10, i as f32 / 100.0);
+            assert!(prev.width() >= previous_width && curr.width() >= current_width);
+            assert_eq!(curr.center(), rect.center());
+            previous_width = prev.width();
+            current_width = curr.width();
+        }
+        assert_eq!(current_width, overscan_rect(rect, 1.10).width());
     }
 
     #[test]
@@ -816,7 +759,7 @@ mod tests {
         assert_eq!(cache.transition_state().0, 1.0);
         assert!(!cache.transition_state().2);
 
-        // Seed change runs live hybrid VectorMorph with multiple polygon meshes, then bakes 1-quad.
+        // Bake the destination on the first live frame, then settle to a single cached quad.
         let (rep, out_vm) = step(&mut cache, &pal_b, 2, 0.05);
         assert!(rep);
         assert_eq!(cache.transition_state().1, BackdropTransitionKind::VectorMorph);
@@ -826,21 +769,23 @@ mod tests {
             .filter(|cs| matches!(&cs.shape, egui::Shape::Mesh(m) if !m.indices.is_empty()))
             .count();
         assert!(
-            mesh_count >= 7,
-            "active VectorMorph must emit live vector blob meshes, got {mesh_count}"
+            mesh_count > 1,
+            "active VectorMorph must emit live vector meshes, got {mesh_count}"
         );
+        assert_eq!(out_vm.textures_delta.set.len(), 1, "destination upload starts with the morph");
         let (_, misses_mid) = cache.cache_stats();
+        assert_eq!(misses_mid, 3);
         for _ in 0..12 {
-            let _ = step(&mut cache, &pal_b, 2, 0.05);
+            let (_, frame) = step(&mut cache, &pal_b, 2, 0.05);
+            assert!(frame.textures_delta.set.is_empty(), "morph must reuse its pre-baked texture");
         }
-        let (rep_settled, _) = step(&mut cache, &pal_b, 2, 0.05);
+        let (rep_settled, settled) = step(&mut cache, &pal_b, 2, 0.05);
+        assert_eq!(settled.shapes.len(), 1);
         assert!(!rep_settled);
         assert_eq!(cache.transition_state().0, 1.0);
         assert!(!cache.transition_state().2);
         let (hits_after, misses_after) = cache.cache_stats();
-        assert!(
-            misses_after > misses_mid && hits_after >= 1,
-            "VectorMorph must bake final texture on settle and hit cache afterwards"
-        );
+        assert_eq!(misses_after, misses_mid, "settling must not bake a texture");
+        assert!(hits_after >= 1);
     }
 }

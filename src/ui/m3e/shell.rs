@@ -372,6 +372,7 @@ pub struct M3eShellState {
     library_tab_group: DynamicButtonGroupState,
     listening_stats: bong::db::ListeningStatsSnapshot,
     bento_state: BentoState,
+    queue_shortcut_down: bool,
     settings_open: bool,
     settings_return_destination: M3eDestination,
     settings_drawer_state: M3eSettingsDrawerState,
@@ -450,6 +451,7 @@ impl Default for M3eShellState {
             library_tab_group: DynamicButtonGroupState::default(),
             listening_stats: bong::db::ListeningStatsSnapshot::default(),
             bento_state: BentoState::default(),
+            queue_shortcut_down: false,
             settings_open: false,
             settings_return_destination: M3eDestination::Home,
             settings_drawer_state: M3eSettingsDrawerState::default(),
@@ -619,6 +621,14 @@ impl M3eShellState {
         if self.queue_drawer_open {
             self.settings_open = false;
         }
+    }
+
+    pub fn set_queue_shortcut_down(&mut self, down: bool) {
+        self.queue_shortcut_down = down;
+    }
+
+    pub fn queue_shortcut_targets_vibe(&self, window_fullscreen: bool) -> bool {
+        self.destination == M3eDestination::Bento && !self.focus_view_open && !window_fullscreen
     }
 
     #[inline]
@@ -1140,6 +1150,13 @@ impl M3eShellState {
         let show_bento_now = self.destination == M3eDestination::Bento
             && input.playlist_page.is_none()
             && input.artist_page.is_none();
+        let show_vibe_queue = show_bento_now
+            && !in_focus
+            && bento::up_next_card_visible(&classic.appearance.m3e);
+        self.bento_state.set_up_next_keyboard_held(show_vibe_queue && self.queue_shortcut_down);
+        if !show_vibe_queue {
+            self.bento_state.set_up_next_pointer_held(false);
+        }
         if !show_bento_now {
             self.bento_state.up_next_focus_requested = false;
         }
@@ -2294,8 +2311,8 @@ impl M3eShellState {
         let studio_label = i18n::m3e_text(lang, M3eTextKey::M3eSettings);
         let settings_label = M3eDestination::Settings.label(lang);
         let loader_part = if bg_loading { 24.0 + 6.0 } else { 0.0 };
-        let acct_part = 30.0 + 6.0;
-        let icon_actions_part = (30.0 + 6.0) * 3.0;
+        let acct_part = 32.0 + 6.0;
+        let icon_actions_part = (32.0 + 6.0) * 3.0;
         let div_part = 6.0;
         let win_ctrls_part = 28.0 * 4.0 + 6.0 * 3.0;
         let right_island_w =
@@ -2530,7 +2547,7 @@ impl M3eShellState {
                     ui.painter(),
                     IconKey::Search,
                     search_rect.center(),
-                    14.0,
+                    18.0,
                     palette.on_surface_variant,
                 );
                 if button.clicked() {
@@ -2644,7 +2661,7 @@ impl M3eShellState {
 
                             let avatar_interactive = avatar_alpha > 0.05;
                             let (acct_r, acct_resp) = ui.allocate_exact_size(
-                                vec2(30.0, 30.0),
+                                vec2(32.0, 32.0),
                                 if avatar_interactive {
                                     Sense::click()
                                 } else {
@@ -2719,7 +2736,7 @@ impl M3eShellState {
                             }
 
                             let (er, er_resp) =
-                                ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                             #[cfg(test)]
                             {
                                 self.last_edit_btn_rect = Some(er);
@@ -2734,15 +2751,15 @@ impl M3eShellState {
                             };
                             ui.painter().circle_filled(
                                 er.center(),
-                                15.0,
+                                16.0,
                                 mix_rgb(bg, fg, m3e_state_layer_alpha(&er_resp)),
                             );
                             // Crisp 2×2 Bento grid icon.
                             let c = er.center();
-                            for (dx, dy) in [(-3.2, -3.2), (3.2, -3.2), (-3.2, 3.2), (3.2, 3.2)] {
+                            for (dx, dy) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
                                 ui.painter().rect_filled(
-                                    Rect::from_center_size(pos2(c.x + dx, c.y + dy), vec2(4.6, 4.6)),
-                                    CornerRadius::same(1),
+                                    Rect::from_center_size(pos2(c.x + dx, c.y + dy), vec2(6.0, 6.0)),
+                                    1.5,
                                     fg,
                                 );
                             }
@@ -4378,11 +4395,11 @@ fn render_global_queue_body(
 
     let drag_theme = m3e_drag_theme(&classic.theme, palette, is_dark);
     let window_active = input.window_visible && !input.window_minimized;
-    let _ = queue_scroll_area(
+    let scroll = queue_scroll_area(
         ui,
         "m3e_global_queue_scroll",
         palette.surface_container_low,
-        1.0,
+        0.0,
         QUEUE_LIST_TOP_PAD,
         |ui, row_w| {
             let rows = rows(ui.cursor().top());
@@ -4460,6 +4477,14 @@ fn render_global_queue_body(
                 actions.insert_queue_at = Some((gap, track));
             }
         },
+    );
+    paint_scroll_edge_fades(
+        ui.painter(),
+        scroll.inner_rect,
+        palette.surface_container_low,
+        6.0,
+        scroll.state.offset.y > 1.0,
+        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
     );
     needs_repaint
 }
@@ -4547,10 +4572,10 @@ fn paint_m3e_account_avatar(
         );
     }
     if active_or_hovered {
-        painter.circle_stroke(
+        painter.circle_filled(
             rect.center(),
-            (r - 1.0).max(2.0),
-            Stroke::new(1.8_f32, unorm_tint(palette.primary, alpha)),
+            r,
+            unorm_tint(palette.on_surface, alpha * 0.08),
         );
     }
 }
@@ -8161,15 +8186,7 @@ pub(super) fn paint_m3e_studio_icon(
     size: f32,
     fg: Color32,
 ) {
-    let s = size / 14.0;
-    for (y, knob_x) in [(-4.0, -2.0), (0.0, 3.0), (4.0, -1.0)] {
-        let row = center + vec2(0.0, y * s);
-        painter.line_segment(
-            [row - vec2(6.0 * s, 0.0), row + vec2(6.0 * s, 0.0)],
-            Stroke::new((1.0_f32 * s).max(1.0), fg),
-        );
-        painter.circle_filled(row + vec2(knob_x * s, 0.0), 1.7 * s, fg);
-    }
+    shapes::paint_material_symbol(painter, shapes::MaterialSymbol::Tune, center, size, fg);
 }
 
 fn top_settings_action(
@@ -8188,7 +8205,7 @@ fn top_settings_action(
     let galley = show_label.then(|| {
         ui.painter().layout_no_wrap(label.to_owned(), font_medium(ui.ctx(), 12.5), fg)
     });
-    let size = galley.as_ref().map_or(vec2(30.0, 30.0), |text| {
+    let size = galley.as_ref().map_or(vec2(32.0, 32.0), |text| {
         vec2(text.size().x + TOP_SETTINGS_ICON_WIDTH + 26.0, 32.0)
     });
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -8201,9 +8218,9 @@ fn top_settings_action(
         painter.galley(pos2(rect.left() + 13.0 + TOP_SETTINGS_ICON_WIDTH, rect.center().y - text.size().y * 0.5), text, fg);
     }
     if studio {
-        paint_m3e_studio_icon(painter, icon_center, 14.0, fg);
+        paint_m3e_studio_icon(painter, icon_center, 18.5, fg);
     } else {
-        vector::paint_icon(painter, IconKey::Gear, icon_center, 14.0, fg);
+        vector::paint_icon(painter, IconKey::Gear, icon_center, 18.5, fg);
     }
     response
 }
@@ -8226,29 +8243,16 @@ pub(super) fn render_window_ctrl_button(
 ) {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let hovered = resp.hovered();
-    let down = resp.is_pointer_button_down_on();
-
-    if hovered || down {
-        let fill = match kind {
-            WindowCtrlKind::Close => {
-                if down {
-                    Color32::from_rgb(0xB8, 0x0F, 0x1D)
-                } else {
-                    Color32::from_rgb(0xE8, 0x11, 0x23)
-                }
-            }
-            WindowCtrlKind::Fullscreen | WindowCtrlKind::Minimize | WindowCtrlKind::Maximize => {
-                unorm_tint(palette.on_surface, m3e_state_layer_alpha(&resp))
-            }
-        };
-        ui.painter().circle_filled(rect.center(), 14.0, fill);
+    let state_alpha = m3e_state_layer_alpha(&resp);
+    if state_alpha > 0.0 {
+        ui.painter().circle_filled(
+            rect.center(),
+            14.0,
+            unorm_tint(palette.on_surface, state_alpha),
+        );
     }
 
-    let fg = match kind {
-        WindowCtrlKind::Close if hovered || down => Color32::WHITE,
-        _ => palette.on_surface_variant,
-    };
+    let fg = palette.on_surface_variant;
     let c = rect.center();
     let stroke = Stroke::new(1.2_f32, fg);
     match kind {
@@ -8282,14 +8286,7 @@ pub(super) fn render_window_ctrl_button(
             }
         }
         WindowCtrlKind::Close => {
-            ui.painter().line_segment(
-                [pos2(c.x - 4.0, c.y - 4.0), pos2(c.x + 4.0, c.y + 4.0)],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [pos2(c.x + 4.0, c.y - 4.0), pos2(c.x - 4.0, c.y + 4.0)],
-                stroke,
-            );
+            vector::paint_icon(ui.painter(), IconKey::Close, c, 15.0, fg);
         }
     }
 
@@ -8878,37 +8875,20 @@ mod tests {
             "Edit & Pin ({edit_x}) must appear left of M3E Studio ({studio_x})"
         );
 
-        // Verify the 4 window control buttons (`Fullscreen`, `Minimize`, `Maximize`, `Close`)
-        // in the top bar right island render strictly left-to-right with Close rightmost.
-        let mut top_ctrl_xs: Vec<f32> = Vec::new();
-        for cs in &out.shapes {
-            if let egui::Shape::LineSegment { points, .. } = &cs.shape {
-                let y = points[0].y;
-                if y < 64.0 && points[0].x > studio_x + 20.0 {
-                    top_ctrl_xs.push((points[0].x + points[1].x) * 0.5);
-                }
-            }
-        }
-        let min_x = top_ctrl_xs
-            .iter()
-            .copied()
-            .fold(f32::INFINITY, f32::min);
-        let max_x = top_ctrl_xs
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            min_x > studio_x + 40.0 && max_x > min_x + 60.0,
-            "Window controls must span left-to-right after M3E Studio (studio_x={studio_x}, min_x={min_x}, max_x={max_x})"
-        );
-
-        // Verify exact left-to-right click order: Fullscreen -> Minimize -> Maximize -> Close.
+        // Verify the window glyphs and exact left-to-right click order.
         let right_island = shell.last_right_island_rect();
         let close_x = right_island.right() - 24.0;
         let max_btn_x = close_x - 34.0;
         let min_btn_x = max_btn_x - 34.0;
         let fs_btn_x = min_btn_x - 34.0;
-        assert!(fs_btn_x < min_btn_x && min_btn_x < max_btn_x && max_btn_x < close_x);
+        assert!(studio_x + 40.0 < fs_btn_x);
+        for x in [fs_btn_x, min_btn_x, max_btn_x, close_x] {
+            let center = pos2(x, right_island.center().y);
+            assert!(out.shapes.iter().any(|entry| {
+                let bounds = entry.shape.visual_bounding_rect();
+                bounds.center().distance(center) < 1.5 && (6.0..=20.0).contains(&bounds.width())
+            }), "expected window control glyph at {center:?}");
+        }
 
         let mut click_at = |x: f32| -> WindowActions {
             let mut acc = WindowActions::default();

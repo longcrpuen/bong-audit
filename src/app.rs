@@ -5206,6 +5206,12 @@ impl BongApp {
         }
 
         let active_hotkeys = self.shell.classic().appearance.m3e.hotkeys.clone();
+        self.m3e_shell.set_queue_shortcut_down(
+            m3e_active
+                && !hotkey_recording
+                && !search_owns_keyboard
+                && queue_shortcut_held(ctx, &active_hotkeys),
+        );
         for (action, repeat) in consume_shortcut_actions_with_config(
             ctx,
             &active_hotkeys,
@@ -5333,6 +5339,9 @@ impl BongApp {
                 }
                 ShortcutAction::ToggleQueue => {
                     if self.is_m3e_active() {
+                        if repeat && self.m3e_shell.queue_shortcut_targets_vibe(self.window_fullscreen) {
+                            continue;
+                        }
                         self.m3e_shell.toggle_queue_in_context(self.window_fullscreen);
                     } else {
                         let classic = self.shell.classic_mut();
@@ -6462,6 +6471,22 @@ fn map_hotkey_action(action: bong::config::HotkeyAction) -> ShortcutAction {
         H::OpenFullSettings => ShortcutAction::OpenFullSettings,
         H::ToggleQueue => ShortcutAction::ToggleQueue,
     }
+}
+
+pub(crate) fn queue_shortcut_held(ctx: &egui::Context, hotkeys: &bong::config::HotkeyConfig) -> bool {
+    if ctx.wants_keyboard_input() {
+        return false;
+    }
+    let binding = hotkeys.binding_for(bong::config::HotkeyAction::ToggleQueue);
+    crate::ui::hotkeys::parse_egui_key(&binding.key).is_some_and(|key| {
+        ctx.input(|i| {
+            i.focused
+                && i.key_down(key)
+                && (i.modifiers.ctrl || i.modifiers.command) == binding.ctrl
+                && i.modifiers.shift == binding.shift
+                && i.modifiers.alt == binding.alt
+        })
+    })
 }
 
 fn consume_shortcut_actions_with_config(

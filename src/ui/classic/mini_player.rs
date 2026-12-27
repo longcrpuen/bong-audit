@@ -8,7 +8,7 @@ use bong::audio::AudioState;
 use bong::config::{M3eConfig, PlayerSurfaceBgMode};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Layout, PointerButton, Pos2, Rect, RichText,
-    Sense, Stroke, UiBuilder, pos2, vec2,
+    Sense, UiBuilder, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
@@ -79,7 +79,7 @@ pub fn render_mini_player_with_bg(
 
     let display_track = state.active_track.as_ref().or(state.loading_track.as_ref());
     let has_track = state.active_track.is_some();
-    let hover_pill = unorm_ink(theme.is_light, 0.09);
+    let hover_pill = unorm_ink(theme.is_light, 0.08);
 
     let bg_mode = bg_opts
         .as_ref()
@@ -326,7 +326,7 @@ pub fn render_mini_player_with_bg(
                             } else {
                                 theme.on_surface_variant
                             };
-                            icons::paint_m3e_close_icon(p, c, 14.0, fg);
+                            icons::paint_close_icon(p, c, 16.0, fg);
                         },
                     );
                     if close_resp.hovered() {
@@ -348,7 +348,7 @@ pub fn render_mini_player_with_bg(
                             } else {
                                 theme.on_surface_variant
                             };
-                            icons::paint_m3e_restore_window_icon(p, c, 15.0, fg);
+                            icons::paint_restore_window_icon(p, c, 16.0, fg);
                         },
                     );
                     if restore_resp.hovered() {
@@ -361,14 +361,13 @@ pub fn render_mini_player_with_bg(
                     if let Some(ref track) = state.active_track {
                         let is_liked = liked_ids.contains(&track.id);
                         let pill_idx = ui.painter().add(egui::Shape::Noop);
-                        let (heart_act, heart_resp) = icons::borderless_heart_button_styled(
+                        let (heart_act, heart_resp) = icons::borderless_heart_button(
                             ui,
                             ("bong_mini_heart", track.id),
                             is_liked,
                             vec2(24.0, 24.0),
                             15.5,
                             theme,
-                            true,
                         );
                         if heart_resp.hovered() {
                             ui.painter().set(
@@ -407,7 +406,7 @@ pub fn render_mini_player_with_bg(
                                 icons::paint_m3e_backdrop_layers_icon(
                                     p,
                                     c,
-                                    14.5,
+                                    16.0,
                                     fg,
                                     theme.primary,
                                     active_bg,
@@ -621,12 +620,6 @@ fn paint_mini_corner_tooltip(
     let top = (anchor_rect.center().y - pill_h * 0.5).max(card_rect.top() + 6.0);
     let rect = Rect::from_min_size(pos2(left, top), vec2((right - left).max(16.0), pill_h));
     painter.rect_filled(rect, CornerRadius::same(7), theme.surface_container_highest);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(7),
-        Stroke::new(1.0_f32, unorm_ink(theme.is_light, 0.22)),
-        egui::StrokeKind::Inside,
-    );
     painter.galley(rect.center() - galley.size() * 0.5, galley, theme.on_surface);
 }
 
@@ -1014,7 +1007,7 @@ mod tests {
     }
 
     #[test]
-    fn mini_player_bg_icon_has_no_red_dot_and_tooltip_avoids_timestamp() {
+    fn mini_player_bg_icon_uses_tonal_layers_and_borderless_tooltip() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let mut latch = SeekLatchState::default();
@@ -1104,6 +1097,20 @@ mod tests {
         }
         assert!(!saw_red_dot, "Mini Player BG mode icon must not render a red recording dot");
         let tip = tip_rect.expect("expected BG mode hover tooltip");
+        let active_ink = crate::ui::color::mix_rgb(theme.on_surface, theme.primary, 0.35);
+        let icon_target = Rect::from_center_size(bg_hover, vec2(24.0, 24.0));
+        let layer_contours = out.shapes.iter().filter(|cs| {
+            matches!(&cs.shape, egui::Shape::Mesh(mesh)
+                if mesh.texture_id == egui::TextureId::default()
+                    && icon_target.contains_rect(mesh.calc_bounds())
+                    && mesh.vertices.iter().any(|vertex| vertex.color == active_ink))
+        }).count();
+        assert_eq!(layer_contours, 2, "BG selector must show two tonal Material Layers contours");
+        assert!(out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Rect(r)
+                if r.fill == theme.surface_container_highest && r.rect.contains_rect(tip)
+                    && r.stroke.is_empty())
+        }), "BG tooltip must use a borderless tonal pill");
         let time = time_rect.expect("expected playback timestamp");
         assert!(
             !tip.intersects(time),

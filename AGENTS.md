@@ -34,6 +34,28 @@
   MUST fill `64–70%` of interior block height with both `HH` and `MM` on the
   same tall condensed display axis.
 
+- **Rule D — Zero Hover & Tooltip Borders:** Use borderless tonal surfaces
+  and a +8% tonal hover state for Plain Tooltips, Playbar, Top Bar, Icon
+  Buttons, and Cards. Reserve outline strokes for selected swatch/preset
+  rings, Bento Edit drag/resize frames, keyboard focus rings, and the Queue
+  Vibe perimeter trace.
+- **Rule E — Pinned Chrome / Content-Only Tab Arrival:** Keep headers and
+  tab/filter bars outside `arrive::item` on Home, Explore, Library, Search,
+  Settings, and Artist. On sub-tab or filter changes, key only the inner
+  `content_since` and never call `arrive::page`.
+- **Rule F — Strict Overscan Zoom-In, Zero 2D Mirror-Flip & Zero Bake-Hitch:**
+  Scale Focus and backdrop transitions inward from 1.00x. Stage native
+  orientations off-canvas when the facing changes. Bake and upload the
+  destination before the frame the animation reaches `t >= 1.0`.
+- **Rule G — Shared Vector Icon Parity & Desktop Sizing Floor:** Use shared
+  Material Symbols vector paths (`IconKey`) across Top Bar, Playbar, Focus,
+  and Mini Player. Keep icons at least 18px in 30–34px circular Top Bar
+  buttons.
+- **Rule H — Unified Horizontal Scroll Sensitivity & Thin Edge Fades:**
+  Match Home and Recent & Recommended wheel sensitivity and avoid 2.0x
+  or higher gain on `smooth_scroll_delta`. Keep Studio and Queue drawer
+  edge fades at 5–6px with trailing bottom spacing.
+
 ## Verification
 
 Run `cargo test`, `cargo clippy --all-targets -- -D warnings`, and

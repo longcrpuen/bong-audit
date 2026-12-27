@@ -39,7 +39,7 @@ use crate::ui::m3e::controls::{
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     optical_safe_pad_x, optical_safe_pad_y,
 };
-use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::queue_list::{
     QUEUE_LIST_TOP_PAD, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, paint_queue_track_row,
     queue_row_responses, queue_row_rounding, queue_scroll_area,
@@ -1621,8 +1621,10 @@ pub struct BentoState {
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
     up_next_trace_progress: f32,
-    up_next_trace_alpha: f32,
-    up_next_trace_held: bool,
+    up_next_trace_alpha: Spring1D,
+    up_next_lock_pulse: Spring1D,
+    up_next_keyboard_held: bool,
+    up_next_pointer_held: bool,
     up_next_trace_active: bool,
     pub(super) up_next_focus_requested: bool,
     edit_drag: Option<EditDrag>,
@@ -1663,8 +1665,10 @@ impl Default for BentoState {
             queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, SpringSpec::new(180.0, 1.0)),
             up_next_trace_progress: 0.0,
-            up_next_trace_alpha: 0.0,
-            up_next_trace_held: false,
+            up_next_trace_alpha: Spring1D::new(0.0, FAST_EFFECTS),
+            up_next_lock_pulse: Spring1D::new(0.0, FAST_SPATIAL),
+            up_next_keyboard_held: false,
+            up_next_pointer_held: false,
             up_next_trace_active: false,
             up_next_focus_requested: false,
             edit_drag: None,
@@ -1684,53 +1688,65 @@ impl BentoState {
 
     pub(super) fn focus_up_next_card(&mut self) {
         self.queue_tab = QueueTab::UpNext;
-        self.up_next_flash.snap(1.0);
-        self.up_next_flash.set_target(0.0);
-        if !self.up_next_trace_held {
+        if !self.up_next_is_held() || !self.up_next_trace_active {
+            self.up_next_flash.snap(1.0);
+            self.up_next_flash.set_target(0.0);
             self.up_next_trace_progress = 0.0;
-        }
-        self.up_next_trace_alpha = 1.0;
-        self.up_next_trace_active = true;
-    }
-
-    pub(super) fn set_up_next_queue_btn_held(&mut self, held: bool) {
-        if held && !self.up_next_trace_held {
-            self.queue_tab = QueueTab::UpNext;
-            self.up_next_trace_held = true;
-            if !self.up_next_trace_active || self.up_next_trace_alpha < 0.1 {
-                self.up_next_trace_progress = 0.0;
-            }
-            self.up_next_trace_alpha = 1.0;
+            self.up_next_lock_pulse.snap(0.0);
+            self.up_next_trace_alpha.snap(1.0);
             self.up_next_trace_active = true;
-        } else if !held && self.up_next_trace_held {
-            self.up_next_trace_held = false;
         }
     }
 
-    pub(super) fn step_up_next_trace(&mut self, dt: f32) -> bool {
+    fn up_next_is_held(&self) -> bool {
+        self.up_next_keyboard_held || self.up_next_pointer_held
+    }
+
+    pub(super) fn set_up_next_keyboard_held(&mut self, held: bool) {
+        if held && !self.up_next_is_held() {
+            self.focus_up_next_card();
+        }
+        self.up_next_keyboard_held = held;
+    }
+
+    pub(super) fn set_up_next_pointer_held(&mut self, held: bool) {
+        if held && !self.up_next_is_held() {
+            self.focus_up_next_card();
+        }
+        self.up_next_pointer_held = held;
+    }
+
+    fn step_up_next_trace(&mut self, dt: f32) -> bool {
         if !self.up_next_trace_active {
             return false;
         }
         const TRACE_SECS: f32 = 0.50;
-        const FADE_SECS: f32 = 0.30;
         let step_dt = dt.clamp(0.0, 0.05);
+        let held = self.up_next_is_held();
         if self.up_next_trace_progress < 1.0 {
-            self.up_next_trace_progress = (self.up_next_trace_progress + step_dt / TRACE_SECS).min(1.0);
-            self.up_next_trace_alpha = 1.0;
+            self.up_next_trace_progress =
+                (self.up_next_trace_progress + step_dt / TRACE_SECS).min(1.0);
+            if self.up_next_trace_progress == 1.0 && held {
+                self.up_next_lock_pulse.set_target(1.0);
+            }
             return true;
         }
-        if self.up_next_trace_held {
-            self.up_next_trace_alpha = 1.0;
-            return false;
+        if held {
+            let animating = self.up_next_lock_pulse.step(step_dt);
+            if self.up_next_lock_pulse.value >= 1.0 {
+                self.up_next_lock_pulse.snap(1.0);
+                return false;
+            }
+            return animating;
         }
-        self.up_next_trace_alpha = (self.up_next_trace_alpha - step_dt / FADE_SECS).max(0.0);
-        if self.up_next_trace_alpha <= 0.001 {
-            self.up_next_trace_alpha = 0.0;
+        // Keep the lock width during release. Only its intensity and tint fade.
+        self.up_next_trace_alpha.set_target(0.0);
+        let needs_repaint = self.up_next_trace_alpha.step(step_dt);
+        if !needs_repaint {
             self.up_next_trace_progress = 0.0;
             self.up_next_trace_active = false;
-            return false;
         }
-        true
+        needs_repaint
     }
 
     #[cfg(test)]
@@ -3000,15 +3016,13 @@ fn render_player_card(
                     },
                 );
                 out.needs_repaint |= q_rep;
-                let was_locked_hold = up_next_visible
-                    && bento.up_next_trace_held
-                    && bento.up_next_trace_progress >= 0.999;
-                if up_next_visible {
-                    let is_held = q_resp.is_pointer_button_down_on();
-                    if is_held != bento.up_next_trace_held {
-                        bento.set_up_next_queue_btn_held(is_held);
-                        out.needs_repaint = true;
-                    }
+                let was_pointer_held = bento.up_next_pointer_held;
+                let pointer_held = up_next_visible
+                    && q_resp.is_pointer_button_down_on()
+                    && ui.input(|i| i.pointer.primary_down());
+                if pointer_held != was_pointer_held {
+                    bento.set_up_next_pointer_held(pointer_held);
+                    out.needs_repaint = true;
                 }
                 if q_resp
                     .on_hover_text(m3e_text(
@@ -3023,7 +3037,7 @@ fn render_player_card(
                 {
                     *child_interacted = true;
                     if up_next_visible {
-                        if !was_locked_hold {
+                        if !was_pointer_held {
                             bento.focus_up_next_card();
                         }
                         out.needs_repaint = true;
@@ -3806,7 +3820,7 @@ fn render_recent_recommended_card(
                     };
                     if delta.abs() > 0.5 {
                         bento.recent_scroll_vel =
-                            (bento.recent_scroll_vel + delta * 2.4).clamp(-1400.0, 1400.0);
+                            (bento.recent_scroll_vel + delta * 1.1).clamp(-900.0, 900.0);
                         out.needs_repaint = true;
                     }
                 }
@@ -3819,7 +3833,7 @@ fn render_recent_recommended_card(
             if bento.recent_scroll_vel.abs() > 4.0 {
                 let c_dt = dt.clamp(0.0, 0.05);
                 bento.recent_scroll_offset += bento.recent_scroll_vel * c_dt;
-                bento.recent_scroll_vel *= (-c_dt * 10.0).exp();
+                bento.recent_scroll_vel *= (-c_dt * 13.0).exp();
                 out.needs_repaint = true;
             } else {
                 bento.recent_scroll_vel = 0.0;
@@ -3952,7 +3966,7 @@ fn render_recent_recommended_card(
     );
 }
 
-fn up_next_card_visible(config: &M3eConfig) -> bool {
+pub(super) fn up_next_card_visible(config: &M3eConfig) -> bool {
     config.bento_widgets.iter().any(|widget| widget.id == WIDGET_UP_NEXT && widget.visible)
 }
 
@@ -3975,7 +3989,10 @@ fn render_queue_card(
     };
     let (surface, _, _) = safe_role.resolve(palette);
     let flash = bento.up_next_flash.value.clamp(0.0, 1.0);
-    let card_fill = mix_rgb(surface, palette.secondary_container, flash * 0.24);
+    let trace_alpha = bento.up_next_trace_alpha.value;
+    let lock = bento.up_next_lock_pulse.value.clamp(0.0, 1.0);
+    let flash_fill = mix_rgb(surface, palette.secondary_container, flash * 0.24);
+    let card_fill = mix_rgb(flash_fill, palette.primary, trace_alpha * lock * 0.06);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
 
     let radius = f32::from(card_r.nw);
@@ -4052,26 +4069,32 @@ fn render_queue_card(
             }
         },
     );
-    if bento.up_next_trace_active && bento.up_next_trace_alpha > 0.005 {
+    if bento.up_next_trace_active && trace_alpha > 0.005 {
         paint_rounded_rect_perimeter_trace(
             ui.painter(),
             card_rect,
             card_r,
             bento.up_next_trace_progress,
-            bento.up_next_trace_alpha,
+            trace_alpha,
+            2.5 + 0.5 * lock,
             palette,
         );
     }
 }
 
-/// Samples a rounded-rect perimeter clockwise starting at top-center and strokes `[0..progress]`
-/// with an M3E `primary` border plus a leading `tertiary` highlight tip.
+fn chasing_arc(progress: f32) -> (f32, f32) {
+    let tail = progress * 0.45;
+    (tail, tail + progress)
+}
+
+/// Strokes the clockwise arc and its leading highlight along the rounded perimeter.
 fn paint_rounded_rect_perimeter_trace(
     painter: &egui::Painter,
     rect: Rect,
     rounding: CornerRadius,
     progress: f32,
     alpha: f32,
+    width: f32,
     palette: &M3ePalette,
 ) {
     let p = progress.clamp(0.0, 1.0);
@@ -4080,17 +4103,17 @@ fn paint_rounded_rect_perimeter_trace(
         return;
     }
     let inset_rect = rect.shrink(1.25);
-    if p >= 0.999 {
+    if p >= 1.0 {
         painter.rect_stroke(
             rect,
             rounding,
-            Stroke::new(2.5_f32, unorm_tint(palette.primary, a)),
+            Stroke::new(width, unorm_tint(palette.primary, a)),
             StrokeKind::Inside,
         );
         return;
     }
     let max_r = (inset_rect.width().min(inset_rect.height()) * 0.5).max(1.0);
-    let r = f32::from(rounding.nw).clamp(0.0, max_r);
+    let r = (f32::from(rounding.nw) - 1.25).clamp(0.0, max_r);
     let (l, t, ri, b) = (inset_rect.left(), inset_rect.top(), inset_rect.right(), inset_rect.bottom());
     let mut pts = Vec::with_capacity(96);
     let push_seg = |pts: &mut Vec<Pos2>, from: Pos2, to: Pos2, steps: usize| {
@@ -4127,8 +4150,6 @@ fn paint_rounded_rect_perimeter_trace(
     if total <= 1.0 {
         return;
     }
-    let target_len = total * p;
-    let tip_start = (target_len - total * 0.18).max(0.0);
     let sample_at = |dist: f32| -> Pos2 {
         let idx = cum.partition_point(|&d| d < dist).clamp(1, pts.len() - 1);
         let d0 = cum[idx - 1];
@@ -4136,21 +4157,30 @@ fn paint_rounded_rect_perimeter_trace(
         let frac = if d1 > d0 { ((dist - d0) / (d1 - d0)).clamp(0.0, 1.0) } else { 0.0 };
         pos2(egui::lerp(pts[idx - 1].x..=pts[idx].x, frac), egui::lerp(pts[idx - 1].y..=pts[idx].y, frac))
     };
-    let mut main_pts: Vec<Pos2> = pts.iter().zip(&cum).filter(|(_, d)| **d <= target_len).map(|(pt, _)| *pt).collect();
-    main_pts.push(sample_at(target_len));
-    if main_pts.len() >= 2 {
-        painter.add(egui::Shape::line(main_pts, Stroke::new(2.5_f32, unorm_tint(palette.primary, a))));
-    }
-    let mut tip_pts: Vec<Pos2> = vec![sample_at(tip_start)];
-    for (pt, &d) in pts.iter().zip(&cum) {
-        if d > tip_start && d < target_len {
-            tip_pts.push(*pt);
+    let (tail, head) = chasing_arc(p);
+    let stroke_arc = |start: f32, end: f32, stroke: Stroke| {
+        let start = start * total;
+        let end = end * total;
+        let mut arc = vec![sample_at(start.rem_euclid(total))];
+        for lap in 0..=1 {
+            let offset = lap as f32 * total;
+            for (&point, &distance) in pts.iter().zip(&cum).take(pts.len() - 1) {
+                let distance = distance + offset;
+                if distance > start && distance < end {
+                    arc.push(point);
+                }
+            }
         }
-    }
-    tip_pts.push(sample_at(target_len));
-    if tip_pts.len() >= 2 {
-        painter.add(egui::Shape::line(tip_pts, Stroke::new(2.8_f32, unorm_tint(palette.tertiary, a))));
-    }
+        arc.push(sample_at(end.rem_euclid(total)));
+        painter.add(egui::Shape::line(arc, stroke));
+    };
+    stroke_arc(tail, head, Stroke::new(width, unorm_tint(palette.primary, a)));
+    let tip_alpha = ((1.0 - p) / 0.2).min(1.0) * a;
+    stroke_arc(
+        tail.max(head - 0.18),
+        head,
+        Stroke::new(width + 0.3, unorm_tint(palette.tertiary, tip_alpha)),
+    );
 }
 
 fn render_up_next_list(
@@ -8942,40 +8972,64 @@ mod tests {
     }
 
     #[test]
-    fn up_next_perimeter_trace_click_fades_and_hold_locks_until_release() {
+    fn up_next_chasing_arc_advances_and_wraps_clockwise() {
+        let (tail_early, head_early) = chasing_arc(0.25);
+        let (tail_late, head_late) = chasing_arc(0.80);
+        assert!(tail_late > tail_early && tail_early > 0.0);
+        assert!(head_late > 1.0 && head_late > head_early);
+        assert!((head_late - tail_late - 0.80).abs() < 1e-6);
+
         let mut bento = BentoState::default();
         bento.focus_up_next_card();
-        assert!(bento.up_next_trace_active);
         assert_eq!(bento.up_next_trace_progress, 0.0);
-        // Step through the 1-lap trace (~0.50s) and fade (~0.30s).
-        for _ in 0..15 {
-            assert!(bento.step_up_next_trace(0.04));
-        }
-        assert!((bento.up_next_trace_progress - 1.0).abs() < 1e-4);
-        assert!(bento.up_next_trace_alpha < 1.0);
-        for _ in 0..12 {
-            let _ = bento.step_up_next_trace(0.04);
+        for _ in 0..20 {
+            bento.step_up_next_trace(0.04);
         }
         assert!(!bento.up_next_trace_active);
-        assert_eq!(bento.up_next_trace_alpha, 0.0);
+    }
 
-        // Press-and-hold traces to 1.0 and locks until released.
-        bento.set_up_next_queue_btn_held(true);
-        for _ in 0..15 {
-            let _ = bento.step_up_next_trace(0.04);
+    #[test]
+    fn up_next_queue_key_locks_until_both_inputs_release() {
+        let ctx = egui::Context::default();
+        let hotkeys = bong::config::HotkeyConfig::default();
+        let mut bento = BentoState::default();
+        let update_key = |bento: &mut BentoState, pressed: bool| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Q,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| bento.set_up_next_keyboard_held(crate::app::queue_shortcut_held(ctx, &hotkeys)),
+            );
+            bento.up_next_keyboard_held
+        };
+        assert!(update_key(&mut bento, true));
+        assert!(bento.up_next_trace_active);
+        for _ in 0..24 {
+            bento.step_up_next_trace(0.04);
         }
-        assert!((bento.up_next_trace_progress - 1.0).abs() < 1e-4);
-        assert!((bento.up_next_trace_alpha - 1.0).abs() < 1e-4);
-        assert!(!bento.step_up_next_trace(0.04), "locked held border must not spin repaint");
-        assert!((bento.up_next_trace_alpha - 1.0).abs() < 1e-4);
+        assert_eq!(bento.up_next_trace_progress, 1.0);
+        assert_eq!(bento.up_next_lock_pulse.value, 1.0);
+        assert_eq!(bento.up_next_trace_alpha.value, 1.0);
+        assert!(!bento.step_up_next_trace(0.04));
 
-        bento.set_up_next_queue_btn_held(false);
+        bento.set_up_next_pointer_held(true);
+        assert!(!update_key(&mut bento, false));
+        assert!(!bento.step_up_next_trace(0.04));
+        bento.set_up_next_pointer_held(false);
         assert!(bento.step_up_next_trace(0.05));
-        assert!(bento.up_next_trace_alpha < 1.0);
-        for _ in 0..10 {
-            let _ = bento.step_up_next_trace(0.05);
+        assert!((0.0..1.0).contains(&bento.up_next_trace_alpha.value));
+        for _ in 0..5 {
+            bento.step_up_next_trace(0.05);
         }
         assert!(!bento.up_next_trace_active);
+        assert!(!bento.step_up_next_trace(0.05));
     }
 
     #[test]

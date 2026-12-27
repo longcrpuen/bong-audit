@@ -1987,12 +1987,6 @@ pub fn m3e_upward_tooltip_styled(
         CornerRadius::same(8)
     };
     painter.rect_filled(rect, radius, bg);
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0_f32, palette.outline_variant),
-        StrokeKind::Inside,
-    );
     painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
     rect
 }
@@ -2044,7 +2038,7 @@ pub fn m3e_nav_pill_tab_label(
         } else {
             inactive_icon
         };
-        paint_icon(painter, icon_key, pos2(icon_x, rect.center().y), 16.5, fg);
+        paint_icon(painter, icon_key, pos2(icon_x, rect.center().y), 19.0, fg);
         if t_col > 0.15 {
             let label_alpha = ((t_col - 0.15) / 0.85).clamp(0.0, 1.0);
             let text_left = rect.left() + 33.0;
@@ -2581,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn upward_tooltip_uses_dark_tonal_surface_with_outline() {
+    fn upward_tooltip_uses_borderless_dark_tonal_surface() {
         let ctx = egui::Context::default();
         let pal = test_palette();
         let anchor = Rect::from_min_size(pos2(120.0, 200.0), vec2(40.0, 32.0));
@@ -2598,13 +2592,13 @@ mod tests {
             matches!(&cs.shape, Shape::Rect(r) if r.fill == pal.surface_container_highest)
         });
         let has_outline = out.shapes.iter().any(|cs| {
-            matches!(&cs.shape, Shape::Rect(r) if r.stroke.color == pal.outline_variant && r.stroke.width >= 0.9)
+            matches!(&cs.shape, Shape::Rect(r) if !r.stroke.is_empty())
         });
         let has_inverse_flash = out.shapes.iter().any(|cs| {
             matches!(&cs.shape, Shape::Rect(r) if r.fill == pal.inverse_surface)
         });
         assert!(has_tonal_bg, "tooltip must use surface_container_highest background");
-        assert!(has_outline, "tooltip must paint 1px outline_variant border");
+        assert!(!has_outline, "tooltip must have zero border stroke");
         assert!(!has_inverse_flash, "tooltip must not flash inverse_surface");
     }
 

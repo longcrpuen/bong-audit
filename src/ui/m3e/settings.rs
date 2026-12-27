@@ -557,7 +557,7 @@ pub fn render_m3e_settings_drawer(
                                 left: side_pad,
                                 right: right_pad,
                                 top: 6,
-                                bottom: 14,
+                                bottom: 16,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -649,7 +649,7 @@ pub fn render_m3e_settings_drawer(
                         ui.painter(),
                         scroll.inner_rect,
                         input.palette.surface_container_low,
-                        11.0,
+                        5.0,
                         can_up,
                         can_down,
                         CornerRadius {
@@ -726,15 +726,6 @@ pub fn render_m3e_full_settings_view(
             crate::ui::hotkeys::CaptureResult::None => {}
         }
     }
-    // Always stamp arrive group BEFORE ScrollArea so Frame 1 visibility probe never returns None.
-    let arrive_since = crate::ui::arrive::group(
-        ui,
-        (
-            "m3e_full_settings",
-            drawer_state.active_tab,
-            drawer_state.arrive_epoch,
-        ),
-    );
     let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
     let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
         Frame::new()
@@ -750,7 +741,6 @@ pub fn render_m3e_full_settings_view(
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 14.0;
 
-                crate::ui::arrive::item(ui, arrive_since, 0, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
                     .fill(unorm_tint(p.surface_container_low, 0.90))
                     .corner_radius(hdr_card_r)
@@ -806,16 +796,18 @@ pub fn render_m3e_full_settings_view(
                                 drawer_state.arrive_epoch =
                                     drawer_state.arrive_epoch.wrapping_add(1);
                                 drawer_state.reset_scroll_next_frame = true;
-                                crate::ui::arrive::page(
-                                    ui.ctx(),
-                                    ui.input(|i| i.time)
-                                        + drawer_state.arrive_epoch as f64 * 1e-6,
-                                );
                             }
                         }
                     });
-                });
 
+                let arrive_since = crate::ui::arrive::group(
+                    ui,
+                    (
+                        "m3e_full_settings_content",
+                        drawer_state.active_tab,
+                        drawer_state.arrive_epoch,
+                    ),
+                );
                 let avail_w = ui.available_width().max(260.0);
                 let col_gap = 16.0;
                 match drawer_state.active_tab {

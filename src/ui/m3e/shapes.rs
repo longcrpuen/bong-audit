@@ -1397,14 +1397,17 @@ enum BackdropHeroShape {
     Sunny,
 }
 
-fn radial_wave_points(center: Pos2, base: f32, amp: f32, lobes: usize, deg: f32) -> Vec<Pos2> {
-    let steps = (lobes * 16).max(96);
-    (0..steps)
-        .map(|i| {
-            let t = TAU * i as f32 / steps as f32;
-            center + Vec2::angled(t + deg.to_radians()) * (base + amp * (lobes as f32 * t).cos())
-        })
-        .collect()
+fn radial_wave_polygon(inner_ratio: f32, lobes: f32) -> ShapePolygon {
+    let base = (1.0 + inner_ratio) * 0.5;
+    let amplitude = (1.0 - inner_ratio) * 0.5;
+    ShapePolygon {
+        points: std::array::from_fn(|i| {
+            let angle = TAU * i as f32 / SHAPE_POINTS as f32;
+            let r = base + amplitude * (lobes * angle).cos();
+            let (sin, cos) = angle.sin_cos();
+            [r * cos, r * sin]
+        }),
+    }
 }
 
 impl BackdropHeroShape {
@@ -1426,24 +1429,23 @@ impl BackdropHeroShape {
         }
     }
 
-    fn build(self, center: Pos2, r_out: f32, r_in: f32, rot_deg: f32) -> Vec<Pos2> {
-        let base = (r_out + r_in) * 0.5;
-        let amp = (r_out - r_in) * 0.5;
+    fn polygon(self, inner_ratio: f32) -> ShapePolygon {
         match self {
-            Self::Cookie12 => radial_wave_points(center, base, amp, 12, rot_deg),
-            Self::Cookie9 => radial_wave_points(center, base, amp, 9, rot_deg),
-            Self::SoftBurst => {
-                let poly = rotate_polygon(M3eShapeKind::SoftBurst.polygon(), rot_deg.to_radians());
-                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
-            }
-            Self::Flower => {
-                let poly = rotate_polygon(M3eShapeKind::Flower.polygon(), rot_deg.to_radians());
-                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
-            }
-            Self::Sunny => {
-                let poly = rotate_polygon(M3eShapeKind::VerySunny.polygon(), rot_deg.to_radians());
-                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
-            }
+            Self::Cookie12 => radial_wave_polygon(inner_ratio, 12.0),
+            Self::Cookie9 => radial_wave_polygon(inner_ratio, 9.0),
+            _ => *self.to_shape_kind().polygon(),
+        }
+    }
+
+    fn morph(self, to: Self, inner_ratio: f32, progress: f32) -> ShapePolygon {
+        if self == to {
+            self.polygon(inner_ratio)
+        } else if matches!(self, Self::Cookie12 | Self::Cookie9)
+            || matches!(to, Self::Cookie12 | Self::Cookie9)
+        {
+            morph_shapes(&self.polygon(inner_ratio), &to.polygon(inner_ratio), progress)
+        } else {
+            ShapePolygon::lerp(self.to_shape_kind(), to.to_shape_kind(), progress)
         }
     }
 }
@@ -1477,28 +1479,23 @@ impl BackdropSecondaryShape {
         }
     }
 
-    fn build(self, center: Pos2, r_out: f32, rot_deg: f32) -> Vec<Pos2> {
+    fn polygon(self) -> ShapePolygon {
         match self {
-            Self::Clover4 => {
-                let r_in = r_out * 0.68;
-                radial_wave_points(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 4, rot_deg)
-            }
-            Self::Clover8 => {
-                let r_in = r_out * 0.78;
-                radial_wave_points(center, (r_out + r_in) * 0.5, (r_out - r_in) * 0.5, 8, rot_deg)
-            }
-            Self::PuffyDiamond => {
-                let poly = rotate_polygon(M3eShapeKind::PuffyDiamond.polygon(), rot_deg.to_radians());
-                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
-            }
-            Self::Cookie6Sided => {
-                let poly = rotate_polygon(M3eShapeKind::Cookie6Sided.polygon(), rot_deg.to_radians());
-                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
-            }
-            Self::Arch => {
-                let poly = rotate_polygon(M3eShapeKind::Arch.polygon(), rot_deg.to_radians());
-                poly.points.iter().map(|&[x, y]| pos2(center.x + x * r_out, center.y + y * r_out)).collect()
-            }
+            Self::Clover4 => radial_wave_polygon(0.68, 4.0),
+            Self::Clover8 => radial_wave_polygon(0.78, 8.0),
+            _ => *self.to_shape_kind().polygon(),
+        }
+    }
+
+    fn morph(self, to: Self, progress: f32) -> ShapePolygon {
+        if self == to {
+            self.polygon()
+        } else if matches!(self, Self::Clover4 | Self::Clover8)
+            || matches!(to, Self::Clover4 | Self::Clover8)
+        {
+            morph_shapes(&self.polygon(), &to.polygon(), progress)
+        } else {
+            ShapePolygon::lerp(self.to_shape_kind(), to.to_shape_kind(), progress)
         }
     }
 }
@@ -1570,32 +1567,175 @@ fn resolve_opaque_backdrop_params(seed: u64) -> OpaqueBackdropParams {
     }
 }
 
+/// Material Symbols Rounded glyphs shared by the M3E chrome and Mini Player.
+/// Paths are from google/material-design-icons (Apache-2.0), normalized to 24px.
+pub(crate) enum MaterialSymbol {
+    Layers,
+    Tune,
+}
+
+pub(crate) fn paint_material_symbol(
+    painter: &Painter,
+    symbol: MaterialSymbol,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    use super::art_geometry::{PathSegment::{Cubic, Line}, Polygon, sample_path};
+
+    static LAYERS: OnceLock<Vec<Polygon>> = OnceLock::new();
+    static TUNE: OnceLock<Vec<Polygon>> = OnceLock::new();
+    let contour = |start, path: &[_]| Polygon::new(sample_path(start, path));
+    let glyph = match symbol {
+        MaterialSymbol::Layers => LAYERS.get_or_init(|| vec![
+            contour([-7.975, 2.85], &[
+                Cubic([-8.2417, 2.65], [-8.3708, 2.3875], [-8.3625, 2.0625]),
+                Cubic([-8.3542, 1.7375], [-8.2167, 1.475], [-7.95, 1.275]),
+                Cubic([-7.7667, 1.1417], [-7.5667, 1.075], [-7.35, 1.075]),
+                Cubic([-7.1333, 1.075], [-6.9333, 1.1417], [-6.75, 1.275]),
+                Line([0.0, 6.5]),
+                Line([6.75, 1.275]),
+                Cubic([6.9333, 1.1417], [7.1333, 1.075], [7.35, 1.075]),
+                Cubic([7.5667, 1.075], [7.7667, 1.1417], [7.95, 1.275]),
+                Cubic([8.2167, 1.475], [8.3542, 1.7375], [8.3625, 2.0625]),
+                Cubic([8.3708, 2.3875], [8.2417, 2.65], [7.975, 2.85]),
+                Line([1.225, 8.1]),
+                Cubic([0.8583, 8.3833], [0.45, 8.525], [0.0, 8.525]),
+                Cubic([-0.45, 8.525], [-0.8583, 8.3833], [-1.225, 8.1]),
+            ]),
+            contour([-1.225, 3.05], &[
+                Line([-6.975, -1.425]),
+                Cubic([-7.4917, -1.825], [-7.75, -2.35], [-7.75, -3.0]),
+                Cubic([-7.75, -3.65], [-7.4917, -4.175], [-6.975, -4.575]),
+                Line([-1.225, -9.05]),
+                Cubic([-0.8583, -9.3333], [-0.45, -9.475], [0.0, -9.475]),
+                Cubic([0.45, -9.475], [0.8583, -9.3333], [1.225, -9.05]),
+                Line([6.975, -4.575]),
+                Cubic([7.4917, -4.175], [7.75, -3.65], [7.75, -3.0]),
+                Cubic([7.75, -2.35], [7.4917, -1.825], [6.975, -1.425]),
+                Line([1.225, 3.05]),
+                Cubic([0.8583, 3.3333], [0.45, 3.475], [0.0, 3.475]),
+                Cubic([-0.45, 3.475], [-0.8583, 3.3333], [-1.225, 3.05]),
+            ]),
+        ]),
+        MaterialSymbol::Tune => TUNE.get_or_init(|| vec![
+            contour([0.0, 9.0], &[
+                Cubic([-0.2833, 9.0], [-0.5208, 8.9042], [-0.7125, 8.7125]),
+                Cubic([-0.9042, 8.5208], [-1.0, 8.2833], [-1.0, 8.0]),
+                Line([-1.0, 4.0]),
+                Cubic([-1.0, 3.7167], [-0.9042, 3.4792], [-0.7125, 3.2875]),
+                Cubic([-0.5208, 3.0958], [-0.2833, 3.0], [0.0, 3.0]),
+                Cubic([0.2833, 3.0], [0.5208, 3.0958], [0.7125, 3.2875]),
+                Cubic([0.9042, 3.4792], [1.0, 3.7167], [1.0, 4.0]),
+                Line([1.0, 5.0]),
+                Line([8.0, 5.0]),
+                Cubic([8.2833, 5.0], [8.5208, 5.0958], [8.7125, 5.2875]),
+                Cubic([8.9042, 5.4792], [9.0, 5.7167], [9.0, 6.0]),
+                Cubic([9.0, 6.2833], [8.9042, 6.5208], [8.7125, 6.7125]),
+                Cubic([8.5208, 6.9042], [8.2833, 7.0], [8.0, 7.0]),
+                Line([1.0, 7.0]),
+                Line([1.0, 8.0]),
+                Cubic([1.0, 8.2833], [0.9042, 8.5208], [0.7125, 8.7125]),
+                Cubic([0.5208, 8.9042], [0.2833, 9.0], [0.0, 9.0]),
+            ]),
+            contour([-8.0, 7.0], &[
+                Cubic([-8.2833, 7.0], [-8.5208, 6.9042], [-8.7125, 6.7125]),
+                Cubic([-8.9042, 6.5208], [-9.0, 6.2833], [-9.0, 6.0]),
+                Cubic([-9.0, 5.7167], [-8.9042, 5.4792], [-8.7125, 5.2875]),
+                Cubic([-8.5208, 5.0958], [-8.2833, 5.0], [-8.0, 5.0]),
+                Line([-4.0, 5.0]),
+                Cubic([-3.7167, 5.0], [-3.4792, 5.0958], [-3.2875, 5.2875]),
+                Cubic([-3.0958, 5.4792], [-3.0, 5.7167], [-3.0, 6.0]),
+                Cubic([-3.0, 6.2833], [-3.0958, 6.5208], [-3.2875, 6.7125]),
+                Cubic([-3.4792, 6.9042], [-3.7167, 7.0], [-4.0, 7.0]),
+            ]),
+            contour([-4.0, 3.0], &[
+                Cubic([-4.2833, 3.0], [-4.5208, 2.9042], [-4.7125, 2.7125]),
+                Cubic([-4.9042, 2.5208], [-5.0, 2.2833], [-5.0, 2.0]),
+                Line([-5.0, 1.0]),
+                Line([-8.0, 1.0]),
+                Cubic([-8.2833, 1.0], [-8.5208, 0.9042], [-8.7125, 0.7125]),
+                Cubic([-8.9042, 0.5208], [-9.0, 0.2833], [-9.0, 0.0]),
+                Cubic([-9.0, -0.2833], [-8.9042, -0.5208], [-8.7125, -0.7125]),
+                Cubic([-8.5208, -0.9042], [-8.2833, -1.0], [-8.0, -1.0]),
+                Line([-5.0, -1.0]),
+                Line([-5.0, -2.0]),
+                Cubic([-5.0, -2.2833], [-4.9042, -2.5208], [-4.7125, -2.7125]),
+                Cubic([-4.5208, -2.9042], [-4.2833, -3.0], [-4.0, -3.0]),
+                Cubic([-3.7167, -3.0], [-3.4792, -2.9042], [-3.2875, -2.7125]),
+                Cubic([-3.0958, -2.5208], [-3.0, -2.2833], [-3.0, -2.0]),
+                Line([-3.0, 2.0]),
+                Cubic([-3.0, 2.2833], [-3.0958, 2.5208], [-3.2875, 2.7125]),
+                Cubic([-3.4792, 2.9042], [-3.7167, 3.0], [-4.0, 3.0]),
+            ]),
+            contour([0.0, 1.0], &[
+                Cubic([-0.2833, 1.0], [-0.5208, 0.9042], [-0.7125, 0.7125]),
+                Cubic([-0.9042, 0.5208], [-1.0, 0.2833], [-1.0, 0.0]),
+                Cubic([-1.0, -0.2833], [-0.9042, -0.5208], [-0.7125, -0.7125]),
+                Cubic([-0.5208, -0.9042], [-0.2833, -1.0], [0.0, -1.0]),
+                Line([8.0, -1.0]),
+                Cubic([8.2833, -1.0], [8.5208, -0.9042], [8.7125, -0.7125]),
+                Cubic([8.9042, -0.5208], [9.0, -0.2833], [9.0, 0.0]),
+                Cubic([9.0, 0.2833], [8.9042, 0.5208], [8.7125, 0.7125]),
+                Cubic([8.5208, 0.9042], [8.2833, 1.0], [8.0, 1.0]),
+            ]),
+            contour([4.0, -3.0], &[
+                Cubic([3.7167, -3.0], [3.4792, -3.0958], [3.2875, -3.2875]),
+                Cubic([3.0958, -3.4792], [3.0, -3.7167], [3.0, -4.0]),
+                Line([3.0, -8.0]),
+                Cubic([3.0, -8.2833], [3.0958, -8.5208], [3.2875, -8.7125]),
+                Cubic([3.4792, -8.9042], [3.7167, -9.0], [4.0, -9.0]),
+                Cubic([4.2833, -9.0], [4.5208, -8.9042], [4.7125, -8.7125]),
+                Cubic([4.9042, -8.5208], [5.0, -8.2833], [5.0, -8.0]),
+                Line([5.0, -7.0]),
+                Line([8.0, -7.0]),
+                Cubic([8.2833, -7.0], [8.5208, -6.9042], [8.7125, -6.7125]),
+                Cubic([8.9042, -6.5208], [9.0, -6.2833], [9.0, -6.0]),
+                Cubic([9.0, -5.7167], [8.9042, -5.4792], [8.7125, -5.2875]),
+                Cubic([8.5208, -5.0958], [8.2833, -5.0], [8.0, -5.0]),
+                Line([5.0, -5.0]),
+                Line([5.0, -4.0]),
+                Cubic([5.0, -3.7167], [4.9042, -3.4792], [4.7125, -3.2875]),
+                Cubic([4.5208, -3.0958], [4.2833, -3.0], [4.0, -3.0]),
+            ]),
+            contour([-8.0, -5.0], &[
+                Cubic([-8.2833, -5.0], [-8.5208, -5.0958], [-8.7125, -5.2875]),
+                Cubic([-8.9042, -5.4792], [-9.0, -5.7167], [-9.0, -6.0]),
+                Cubic([-9.0, -6.2833], [-8.9042, -6.5208], [-8.7125, -6.7125]),
+                Cubic([-8.5208, -6.9042], [-8.2833, -7.0], [-8.0, -7.0]),
+                Line([0.0, -7.0]),
+                Cubic([0.2833, -7.0], [0.5208, -6.9042], [0.7125, -6.7125]),
+                Cubic([0.9042, -6.5208], [1.0, -6.2833], [1.0, -6.0]),
+                Cubic([1.0, -5.7167], [0.9042, -5.4792], [0.7125, -5.2875]),
+                Cubic([0.5208, -5.0958], [0.2833, -5.0], [0.0, -5.0]),
+            ]),
+        ]),
+    };
+    let scale = size / 24.0;
+    for contour in glyph {
+        painter.add(Shape::mesh(contour.mesh(
+            |point| center + point.to_vec2() * scale,
+            &[],
+            color,
+        )));
+    }
+}
+
+pub(super) const BACKDROP_VIEWBOX: Vec2 = vec2(1600.0, 900.0);
+
 /// Single polygon layer emitted by the opaque HCT backdrop builder.
 pub(super) struct OpaqueBackdropLayer {
     pub points: Vec<Pos2>,
     pub color: Color32,
 }
 
-/// Builds the opaque base color and ordered `xMidYMid slice` polygon layers for `rect`.
-pub(super) fn build_opaque_backdrop_layers(
-    rect: Rect,
-    palette: &M3ePalette,
-    seed: u64,
-) -> (Color32, Vec<OpaqueBackdropLayer>) {
-    use super::art_geometry::{
-        PathSegment::{Cubic, Line},
-        sample_path,
-    };
-
-    let (is_dark, _) = hash_backdrop_palette(palette);
-    let base_col = opaque_backdrop_base(palette, is_dark);
-    let p = resolve_opaque_backdrop_params(seed);
+fn backdrop_role_colors(palette: &M3ePalette, perm: usize, is_dark: bool) -> [Color32; 8] {
     let roles = [
         palette.primary_container,
         palette.secondary_container,
         palette.tertiary_container,
     ];
-    let perms: [[usize; 3]; 6] = [
+    let perms = [
         [0, 1, 2],
         [1, 0, 2],
         [0, 2, 1],
@@ -1603,38 +1743,68 @@ pub(super) fn build_opaque_backdrop_layers(
         [1, 2, 0],
         [2, 1, 0],
     ];
-    let [rp, rs, rt] = perms[p.role_perm];
-    let role_a = roles[rp];
-    let role_b = roles[rs];
-    let role_c = roles[rt];
+    let [rp, rs, rt] = perms[perm];
+    let (a, b, c) = (roles[rp], roles[rs], roles[rt]);
+    [
+        opaque_hct_step(b, 11.0, 91.0, 0.048, is_dark),
+        opaque_hct_step(a, 10.0, 92.0, 0.052, is_dark),
+        opaque_hct_step(a, 14.0, 88.0, 0.062, is_dark),
+        opaque_hct_step(b, 18.0, 84.0, 0.068, is_dark),
+        opaque_hct_step(c, 21.0, 81.0, 0.072, is_dark),
+        opaque_hct_step(a, 16.0, 86.0, 0.066, is_dark),
+        opaque_hct_step(c, 23.0, 79.0, 0.078, is_dark),
+        opaque_hct_step(b, 15.0, 87.0, 0.058, is_dark),
+    ]
+}
 
-    // Every single color is 100% opaque (alpha = 255) HCT tonal step.
-    let c_top_wave = opaque_hct_step(role_b, 11.0, 91.0, 0.048, is_dark);
-    let c_wave1 = opaque_hct_step(role_a, 10.0, 92.0, 0.052, is_dark);
-    let c_wave2 = opaque_hct_step(role_a, 14.0, 88.0, 0.062, is_dark);
-    let c_wave3 = opaque_hct_step(role_b, 18.0, 84.0, 0.068, is_dark);
-    let c_wave4 = opaque_hct_step(role_c, 21.0, 81.0, 0.072, is_dark);
-    let c_hero_out = opaque_hct_step(role_a, 16.0, 86.0, 0.066, is_dark);
-    let c_hero_in = opaque_hct_step(role_c, 23.0, 79.0, 0.078, is_dark);
-    let c_secondary = opaque_hct_step(role_b, 15.0, 87.0, 0.058, is_dark);
+fn mix_backdrop_tones(from: Color32, to: Color32, t: f32) -> Color32 {
+    if t <= 0.0 || from == to {
+        return from;
+    }
+    if t >= 1.0 {
+        return to;
+    }
+    let (l0, c0, h0) = rgb_to_oklch(from.r(), from.g(), from.b());
+    let (l1, c1, h1) = rgb_to_oklch(to.r(), to.g(), to.b());
+    let hue_delta = (h1 - h0 + 180.0).rem_euclid(360.0) - 180.0;
+    let color = oklch_to_color(
+        egui::lerp(l0..=l1, t),
+        egui::lerp(c0..=c1, t),
+        (h0 + t * hue_delta).rem_euclid(360.0),
+    );
+    Color32::from_rgb(color.r(), color.g(), color.b())
+}
 
-    // `xMidYMid slice` cover mapping from 1600×900 viewBox into `rect`.
-    let scale = (rect.width() / 1600.0).max(rect.height() / 900.0);
-    let ox = rect.left() + (rect.width() - 1600.0 * scale) * 0.5;
-    let oy = rect.top() + (rect.height() - 900.0 * scale) * 0.5;
-    let map = |pt: Pos2| -> Pos2 {
-        let vx = if p.flip_x { 1600.0 - pt.x } else { pt.x };
-        pos2(ox + vx * scale, oy + pt.y * scale)
+/// Builds both the raster and live geometry with the same normalized coordinates and layers.
+fn backdrop_geometry(
+    rect: Rect,
+    from: OpaqueBackdropParams,
+    to: OpaqueBackdropParams,
+    t: f32,
+    colors: [Color32; 8],
+    translate_x: f32,
+) -> Vec<OpaqueBackdropLayer> {
+    use super::art_geometry::{
+        PathSegment::{Cubic, Line},
+        sample_path,
     };
 
+    let scale = (rect.width() / BACKDROP_VIEWBOX.x).max(rect.height() / BACKDROP_VIEWBOX.y);
+    let origin = rect.center() - BACKDROP_VIEWBOX * (scale * 0.5);
     let mut layers = Vec::with_capacity(8);
-    let mut push = |raw_pts: Vec<Pos2>, color: Color32| {
-        let pts = raw_pts.into_iter().map(map).collect();
-        layers.push(OpaqueBackdropLayer {
-            points: pts,
-            color: Color32::from_rgb(color.r(), color.g(), color.b()),
-        });
+    let mut push = |raw_points: Vec<Pos2>, color_index: usize| {
+        let depth = match color_index {
+            0 | 1 => 0.75,
+            2..=4 => 1.0,
+            _ => 1.25,
+        };
+        let points = raw_points.into_iter().map(|pt| {
+            let x = if from.flip_x { BACKDROP_VIEWBOX.x - pt.x } else { pt.x };
+            origin + vec2(x * scale + translate_x * depth, pt.y * scale)
+        }).collect();
+        layers.push(OpaqueBackdropLayer { points, color: colors[color_index] });
     };
+    let wave_drift = |a, b| egui::lerp(a..=b, t);
 
     // 1) topWave (upper-left counter-wave)
     push(
@@ -1646,11 +1816,11 @@ pub(super) fn build_opaque_backdrop_layers(
                 Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
             ],
         ),
-        c_top_wave,
+        0,
     );
 
     // 2) wave1 (bottom S-curve outer)
-    let d1 = p.dy1;
+    let d1 = wave_drift(from.dy1, to.dy1);
     push(
         sample_path(
             [-80.0, 650.0 + d1],
@@ -1661,11 +1831,11 @@ pub(super) fn build_opaque_backdrop_layers(
                 Line([-80.0, 940.0]),
             ],
         ),
-        c_wave1,
+        1,
     );
 
     // 3) wave2 (bottom S-curve mid)
-    let d2 = p.dy2;
+    let d2 = wave_drift(from.dy2, to.dy2);
     push(
         sample_path(
             [-80.0, 770.0 + d2],
@@ -1676,11 +1846,11 @@ pub(super) fn build_opaque_backdrop_layers(
                 Line([-80.0, 940.0]),
             ],
         ),
-        c_wave2,
+        2,
     );
 
     // 4) wave3 (bottom S-curve lower-right crest)
-    let d3 = p.dy3;
+    let d3 = wave_drift(from.dy3, to.dy3);
     push(
         sample_path(
             [560.0, 940.0],
@@ -1689,40 +1859,67 @@ pub(super) fn build_opaque_backdrop_layers(
                 Line([1680.0, 940.0]),
             ],
         ),
-        c_wave3,
+        3,
     );
 
     // 5) optional wave4 (strictly below wave3 when parametric tier_count == 4)
-    if p.tier_count == 4 {
-        let d4 = p.dy4;
+    if from.tier_count == 4 || to.tier_count == 4 {
+        let lift = wave_drift(
+            if from.tier_count == 4 { 0.0 } else { 420.0 },
+            if to.tier_count == 4 { 0.0 } else { 420.0 },
+        );
+        let d4 = wave_drift(from.dy4, to.dy4) + lift;
+        let bottom = 940.0 + lift;
         push(
             sample_path(
-                [860.0, 940.0],
+                [860.0, bottom],
                 &[
                     Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
-                    Line([1680.0, 940.0]),
+                    Line([1680.0, bottom]),
                 ],
             ),
-            c_wave4,
+            4,
         );
     }
 
-    // 6) Hero Shape (top-right, 2 concentric opaque tiers at (1425, 150))
+    let blob = |poly: ShapePolygon, center: Pos2, radius: f32, rotation_deg: f32| {
+        rotate_polygon(&poly, rotation_deg.to_radians())
+            .points
+            .into_iter()
+            .map(|[x, y]| center + vec2(x, y) * radius)
+            .collect()
+    };
     let hero_center = pos2(1425.0, 150.0);
+    let hero_rot = wave_drift(from.hero_rot_deg, to.hero_rot_deg);
     push(
-        p.hero_shape.build(hero_center, 330.0, 288.0, p.hero_rot_deg),
-        c_hero_out,
+        blob(from.hero_shape.morph(to.hero_shape, 288.0 / 330.0, t), hero_center, 330.0, hero_rot),
+        5,
     );
     push(
-        p.hero_shape.build(hero_center, 178.0, 152.0, p.hero_rot_deg + 15.0),
-        c_hero_in,
+        blob(from.hero_shape.morph(to.hero_shape, 152.0 / 178.0, t), hero_center, 178.0, hero_rot + 15.0),
+        6,
     );
+    push(
+        blob(
+            from.sec_shape.morph(to.sec_shape, t),
+            pos2(165.0, 780.0),
+            285.0,
+            wave_drift(from.sec_rot_deg, to.sec_rot_deg),
+        ),
+        7,
+    );
+    layers
+}
 
-    // 7) Secondary Shape (bottom-left anchor at (165, 780))
-    let sec_center = pos2(165.0, 780.0);
-    push(p.sec_shape.build(sec_center, 285.0, p.sec_rot_deg), c_secondary);
-
-    (base_col, layers)
+pub(super) fn build_opaque_backdrop_layers(
+    rect: Rect,
+    palette: &M3ePalette,
+    seed: u64,
+) -> (Color32, Vec<OpaqueBackdropLayer>) {
+    let (is_dark, _) = hash_backdrop_palette(palette);
+    let p = resolve_opaque_backdrop_params(seed);
+    let layers = backdrop_geometry(rect, p, p, 0.0, backdrop_role_colors(palette, p.role_perm, is_dark), 0.0);
+    (opaque_backdrop_base(palette, is_dark), layers)
 }
 
 /// Paints the locked Bản 1 (`100% Opaque HCT`) backdrop normalized to `viewBox 0 0 1600 900`
@@ -1786,8 +1983,7 @@ pub fn paint_opaque_hct_backdrop(
     }
 }
 
-/// Paints a live hybrid vector morph between two Bản 1 opaque HCT backdrop seeds,
-/// interpolating wave offsets, flip-x, colors, and blob polygons via `ShapePolygon::lerp`.
+/// Paints the live seed transition with the cached backdrop's cover mapping and layer geometry.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_morphed_opaque_hct_backdrop(
     painter: &Painter,
@@ -1799,183 +1995,51 @@ pub(super) fn paint_morphed_opaque_hct_backdrop(
     t: f32,
     overlay_tint_a: u8,
 ) {
-    use super::art_geometry::{
-        PathSegment::{Cubic, Line},
-        Polygon, rounded_rect, sample_path,
-    };
+    use super::art_geometry::{Polygon, rounded_rect};
 
     if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
     }
     let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
     let (is_dark, _) = hash_backdrop_palette(palette);
-    let tint_mix = |col: Color32| -> Color32 {
-        let opaque = Color32::from_rgb(col.r(), col.g(), col.b());
-        if overlay_tint_a > 0 {
-            mix_rgb(opaque, palette.surface, f32::from(overlay_tint_a) / 255.0)
-        } else {
-            opaque
+    let tint = |color| mix_rgb(color, palette.surface, f32::from(overlay_tint_a) / 255.0);
+    let base = tint(opaque_backdrop_base(palette, is_dark));
+    clipped.rect_filled(clip_rect, CornerRadius::ZERO, base);
+    let clip_poly = rounded_rect(clip_rect, [0.0; 4]);
+    let paint_layers = |layers: Vec<OpaqueBackdropLayer>| {
+        for layer in layers {
+            let mesh = Polygon::new(layer.points).mesh(|pt| pt, &clip_poly, tint(layer.color));
+            if !mesh.indices.is_empty() {
+                clipped.add(Shape::mesh(mesh));
+            }
         }
     };
-    let base_col = tint_mix(opaque_backdrop_base(palette, is_dark));
-    clipped.rect_filled(clip_rect, CornerRadius::ZERO, base_col);
 
     let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let e = 1.0 - inv * inv * inv;
-    let p0 = resolve_opaque_backdrop_params(from_seed);
-    let p1 = resolve_opaque_backdrop_params(to_seed);
+    let eased = t * t * (3.0 - 2.0 * t);
+    let mut p0 = resolve_opaque_backdrop_params(from_seed);
+    let mut p1 = resolve_opaque_backdrop_params(to_seed);
+    let c0 = backdrop_role_colors(palette, p0.role_perm, is_dark);
+    let c1 = backdrop_role_colors(palette, p1.role_perm, is_dark);
 
-    let role_colors = |perm_idx: usize| -> [Color32; 8] {
-        let roles = [
-            palette.primary_container,
-            palette.secondary_container,
-            palette.tertiary_container,
-        ];
-        const PERMS: [[usize; 3]; 6] = [
-            [0, 1, 2],
-            [1, 0, 2],
-            [0, 2, 1],
-            [2, 0, 1],
-            [1, 2, 0],
-            [2, 1, 0],
-        ];
-        let [rp, rs, rt] = PERMS[perm_idx % PERMS.len()];
-        let (role_a, role_b, role_c) = (roles[rp], roles[rs], roles[rt]);
-        [
-            tint_mix(opaque_hct_step(role_b, 11.0, 91.0, 0.048, is_dark)),
-            tint_mix(opaque_hct_step(role_a, 10.0, 92.0, 0.052, is_dark)),
-            tint_mix(opaque_hct_step(role_a, 14.0, 88.0, 0.062, is_dark)),
-            tint_mix(opaque_hct_step(role_b, 18.0, 84.0, 0.068, is_dark)),
-            tint_mix(opaque_hct_step(role_c, 21.0, 81.0, 0.072, is_dark)),
-            tint_mix(opaque_hct_step(role_a, 16.0, 86.0, 0.066, is_dark)),
-            tint_mix(opaque_hct_step(role_c, 23.0, 79.0, 0.078, is_dark)),
-            tint_mix(opaque_hct_step(role_b, 15.0, 87.0, 0.058, is_dark)),
-        ]
-    };
-    let c0 = role_colors(p0.role_perm);
-    let c1 = role_colors(p1.role_perm);
-    let mix_c = |i: usize| -> Color32 { mix_rgb(c0[i], c1[i], e) };
-
-    let scale = (rect.width() / 1600.0).max(rect.height() / 900.0);
-    let ox = rect.left() + (rect.width() - 1600.0 * scale) * 0.5;
-    let oy = rect.top() + (rect.height() - 900.0 * scale) * 0.5;
-    let flip0 = if p0.flip_x { 1.0_f32 } else { 0.0 };
-    let flip1 = if p1.flip_x { 1.0_f32 } else { 0.0 };
-    let flip_t = egui::lerp(flip0..=flip1, e);
-    let map = |pt: Pos2| -> Pos2 {
-        let vx = egui::lerp(pt.x..=(1600.0 - pt.x), flip_t);
-        pos2(ox + vx * scale, oy + pt.y * scale)
-    };
-    let clip_poly = rounded_rect(clip_rect, [0.0; 4]);
-    let emit = |raw_pts: Vec<Pos2>, color: Color32| {
-        let pts: Vec<Pos2> = raw_pts.into_iter().map(map).collect();
-        let mesh = Polygon::new(pts).mesh(|pt| pt, &clip_poly, color);
-        if !mesh.indices.is_empty() {
-            clipped.add(Shape::mesh(mesh));
+    if p0.flip_x == p1.flip_x {
+        let colors = std::array::from_fn(|i| mix_backdrop_tones(c0[i], c1[i], eased));
+        paint_layers(backdrop_geometry(rect, p0, p1, eased, colors, 0.0));
+    } else {
+        // Clear even the slowest layer at the viewport edge and allow for cropped cover geometry.
+        let cover_width = rect.width().max(rect.height() * BACKDROP_VIEWBOX.x / BACKDROP_VIEWBOX.y);
+        let travel = cover_width * 1.65;
+        if t < 1.0 {
+            p0.hero_rot_deg += 18.0 * eased;
+            p0.sec_rot_deg += 14.0 * eased;
+            paint_layers(backdrop_geometry(rect, p0, p0, 0.0, c0, travel * eased));
         }
-    };
-    let emit_blob = |poly: &ShapePolygon, center: Pos2, radius: f32, rot_deg: f32, color: Color32| {
-        let rot = rot_deg.to_radians();
-        let (s, c) = rot.sin_cos();
-        let stride = SHAPE_POINTS / polygon_lod_points((radius * scale * 2.0).max(64.0));
-        let pts: Vec<Pos2> = poly
-            .points
-            .iter()
-            .step_by(stride)
-            .map(|&[x, y]| {
-                let rx = (x * c - y * s) * radius;
-                let ry = (x * s + y * c) * radius;
-                map(pos2(center.x + rx, center.y + ry))
-            })
-            .collect();
-        let mesh = Polygon::new(pts).mesh(|pt| pt, &clip_poly, color);
-        if !mesh.indices.is_empty() {
-            clipped.add(Shape::mesh(mesh));
+        if t > 0.0 {
+            p1.hero_rot_deg -= 18.0 * (1.0 - eased);
+            p1.sec_rot_deg -= 14.0 * (1.0 - eased);
+            paint_layers(backdrop_geometry(rect, p1, p1, 0.0, c1, -travel * (1.0 - eased)));
         }
-    };
-
-    // 1) topWave
-    emit(
-        sample_path(
-            [-80.0, -40.0],
-            &[
-                Line([860.0, -40.0]),
-                Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
-                Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
-            ],
-        ),
-        mix_c(0),
-    );
-    // 2) wave1
-    let d1 = egui::lerp(p0.dy1..=p1.dy1, e);
-    emit(
-        sample_path(
-            [-80.0, 650.0 + d1],
-            &[
-                Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
-                Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [1680.0, 85.0 + d1]),
-                Line([1680.0, 940.0]),
-                Line([-80.0, 940.0]),
-            ],
-        ),
-        mix_c(1),
-    );
-    // 3) wave2
-    let d2 = egui::lerp(p0.dy2..=p1.dy2, e);
-    emit(
-        sample_path(
-            [-80.0, 770.0 + d2],
-            &[
-                Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
-                Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [1680.0, 225.0 + d2]),
-                Line([1680.0, 940.0]),
-                Line([-80.0, 940.0]),
-            ],
-        ),
-        mix_c(2),
-    );
-    // 4) wave3
-    let d3 = egui::lerp(p0.dy3..=p1.dy3, e);
-    emit(
-        sample_path(
-            [560.0, 940.0],
-            &[
-                Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [1680.0, 420.0 + d3]),
-                Line([1680.0, 940.0]),
-            ],
-        ),
-        mix_c(3),
-    );
-    // 5) optional wave4 smoothly entering/exiting from below viewport
-    if p0.tier_count == 4 || p1.tier_count == 4 {
-        let d4_0 = if p0.tier_count == 4 { p0.dy4 } else { 360.0 };
-        let d4_1 = if p1.tier_count == 4 { p1.dy4 } else { 360.0 };
-        let d4 = egui::lerp(d4_0..=d4_1, e);
-        emit(
-            sample_path(
-                [860.0, 940.0],
-                &[
-                    Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
-                    Line([1680.0, 940.0]),
-                ],
-            ),
-            mix_c(4),
-        );
     }
-
-    // 6) Hero Shape (2 concentric tiers) + subtle mid-morph pulse
-    let pulse = 1.0 + 0.04 * (PI * e).sin();
-    let hero_poly = ShapePolygon::lerp(p0.hero_shape.to_shape_kind(), p1.hero_shape.to_shape_kind(), e);
-    let hero_rot = egui::lerp(p0.hero_rot_deg..=p1.hero_rot_deg, e);
-    let hero_center = pos2(1425.0, 150.0);
-    emit_blob(&hero_poly, hero_center, 330.0 * pulse, hero_rot, mix_c(5));
-    emit_blob(&hero_poly, hero_center, 178.0 * pulse, hero_rot + 15.0, mix_c(6));
-
-    // 7) Secondary Shape
-    let sec_poly = ShapePolygon::lerp(p0.sec_shape.to_shape_kind(), p1.sec_shape.to_shape_kind(), e);
-    let sec_rot = egui::lerp(p0.sec_rot_deg..=p1.sec_rot_deg, e);
-    emit_blob(&sec_poly, pos2(165.0, 780.0), 285.0 * pulse, sec_rot, mix_c(7));
 }
 
 /// Paints the locked Bản 1 (`100% Opaque HCT`) app backdrop over `viewport_rect`.
@@ -3812,6 +3876,44 @@ fn resample_uniform(raw: &[[f32; 2]]) -> ShapePolygon {
 mod tests {
     use super::*;
     use crate::ui::m3e::color::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast, generate_palette};
+
+    #[test]
+    fn backdrop_morph_endpoint_matches_static_geometry_in_both_orientations() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let viewport = Rect::from_min_size(pos2(12.0, 36.0), vec2(700.0, 480.0));
+        let rect = super::super::backdrop_cache::overscan_rect(viewport, 1.10);
+        let from = 0;
+        for flip in [false, true] {
+            let target = (1..100).find(|&seed| resolve_opaque_backdrop_params(seed).flip_x == flip).unwrap();
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_morphed_opaque_hct_backdrop(
+                    &painter, rect, viewport, &palette, from, target, 1.0, 0,
+                );
+            });
+            let morphed = frame.shapes.into_iter().filter_map(|shape| match shape.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            }).collect::<Vec<_>>();
+            // Compare the live endpoint against the static builder with the same clip.
+            use super::super::art_geometry::{Polygon, rounded_rect};
+            let (_, static_layers) = build_opaque_backdrop_layers(rect, &palette, target);
+            let clip = rounded_rect(viewport, [0.0; 4]);
+            let expected = static_layers.into_iter().map(|layer| {
+                Polygon::new(layer.points).mesh(|point| point, &clip, layer.color)
+            }).filter(|mesh| !mesh.indices.is_empty()).collect::<Vec<_>>();
+            assert_eq!(morphed.len(), expected.len());
+            for (actual, expected) in morphed.iter().zip(expected) {
+                assert_eq!(actual.as_ref(), &expected);
+            }
+        }
+    }
 
     #[test]
     fn all_shape_contours_bound_the_turn_per_resampled_vertex() {
