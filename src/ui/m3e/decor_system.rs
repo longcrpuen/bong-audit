@@ -1,11 +1,8 @@
 //! Wave UI-2c.3 App-Wide Block Decor System & Pure-Tonal Player Surface Helpers.
 //!
-//! - `Default` mode: curated canonical corner shapes across cards + 4 smooth cubic-Bézier
-//!   semantic representational M3E vector icons on Listening Stats tiles (`Today` Headphones,
-//!   `Week` Audio Waveform, `Streak` Flame, `Tracks` Music Note).
-//! - `Random` mode: deterministic `(block_decor_seed, block_id)` hashing selects BOTH a
-//!   randomized `M3eShapeKind` AND a randomized `BlockDecorAnchor` (`TopRight`, `BottomRight`,
-//!   `TopLeft`, `BottomLeft`, `EdgeMid`) with safe text-contrast opacity.
+//! Non-Stats blocks use the shared seed for their shape and anchor. Listening Stats
+//! uses semantic icons in Default mode and seeded shared shapes in Random mode.
+//!
 //! - Pure-tonal `AlbumArtTonal` backdrop painter shared by Focus View & Mini Player
 //!   (zero blur shaders, strict D3D11 UNORM colors).
 
@@ -21,10 +18,10 @@ use crate::ui::m3e::art_geometry::{AA_FEATHER_PX, PathSegment, Polygon, rounded_
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio, extract_dominant_seed};
 use crate::ui::m3e::shapes::{
     paint_opaque_hct_backdrop, paint_rounded_clipped_shape_rotated, M3eShapeKind,
-    OFFICIAL_M3E_SHAPES,
+    OFFICIAL_M3E_SHAPES, SHAPE_POINTS, polygon_lod_points,
 };
 
-/// Anchor positions selectable across both curated defaults and `BlockDecorMode::Random`.
+/// Seeded anchor positions for oversized decorative shapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockDecorAnchor {
     TopRight,
@@ -105,11 +102,10 @@ impl StatsDecorKind {
     }
 }
 
-/// Bumps `config.block_decor_seed` (avoiding `0` after wrap) and switches mode to `Random`.
+/// Advances the shared seed, preserving the Listening Stats decor mode.
 pub fn reroll_block_decor(config: &mut M3eConfig) {
     let next = config.block_decor_seed.wrapping_add(1);
     config.block_decor_seed = if next == 0 { 1 } else { next };
-    config.block_decor_mode = BlockDecorMode::Random;
 }
 
 #[inline]
@@ -136,56 +132,29 @@ fn splitmix_f32(state: &mut u64) -> f32 {
     ((splitmix_next(state) >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
-/// Resolves the shape, anchor, rect, rotation, and text-safe opacity multiplier for any block.
-pub fn resolve_block_decor(
-    card_rect: Rect,
-    block_id: &str,
-    mode: BlockDecorMode,
-    seed: u64,
-    default_shape: M3eShapeKind,
-    default_anchor: BlockDecorAnchor,
-    default_rot: f32,
-) -> ResolvedBlockDecor {
+/// Resolves seeded decorative geometry for a non-Stats block.
+pub fn resolve_block_decor(card_rect: Rect, block_id: &str, seed: u64) -> ResolvedBlockDecor {
     let min_dim = card_rect.width().min(card_rect.height());
     let max_dim = card_rect.width().max(card_rect.height());
-    match mode {
-        BlockDecorMode::Default => {
-            let dim_w = (max_dim * 0.58).clamp(112.0, max_dim * 0.72);
-            let dim_h = (min_dim * 0.66).clamp(92.0, min_dim * 0.78);
-            let (nx, ny) = default_anchor.normalized_center(false);
-            let cx = card_rect.left() + card_rect.width() * nx;
-            let cy = card_rect.top() + card_rect.height() * ny;
-            ResolvedBlockDecor {
-                shape: default_shape,
-                anchor: default_anchor,
-                rect: Rect::from_center_size(pos2(cx, cy), vec2(dim_w, dim_h)),
-                rotation_rad: default_rot,
-                alpha_scale: 1.0,
-            }
-        }
-        BlockDecorMode::Random => {
-            let mut rng = fnv1a_block_seed(block_id, seed);
-            let shape = OFFICIAL_M3E_SHAPES
-                [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
-            let anchor = BlockDecorAnchor::ALL
-                [(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
-            let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
-            let scale = 0.54 + splitmix_f32(&mut rng) * 0.16;
-            let dim_w = (max_dim * scale).clamp(112.0, max_dim * 0.72);
-            let dim_h = (min_dim * (scale + 0.08)).clamp(92.0, min_dim * 0.78);
-            let rot = (splitmix_f32(&mut rng) - 0.5) * 0.72;
-            let (nx, ny) = anchor.normalized_center(flip_edge_left);
-            let cx = card_rect.left() + card_rect.width() * nx;
-            let cy = card_rect.top() + card_rect.height() * ny;
-            let alpha_scale = if anchor.is_text_side() { 0.72 } else { 1.0 };
-            ResolvedBlockDecor {
-                shape,
-                anchor,
-                rect: Rect::from_center_size(pos2(cx, cy), vec2(dim_w, dim_h)),
-                rotation_rad: rot,
-                alpha_scale,
-            }
-        }
+    let mut rng = fnv1a_block_seed(block_id, seed);
+    let shape = OFFICIAL_M3E_SHAPES
+        [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
+    let anchor = BlockDecorAnchor::ALL
+        [(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
+    let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
+    let scale = 0.54 + splitmix_f32(&mut rng) * 0.16;
+    let dim_w = (max_dim * scale).max(112.0).min(max_dim * 0.72);
+    let dim_h = (min_dim * (scale + 0.08)).max(92.0).min(min_dim * 0.78);
+    let rotation_rad = (splitmix_f32(&mut rng) - 0.5) * 0.72;
+    let (nx, ny) = anchor.normalized_center(flip_edge_left);
+    let center = card_rect.min + card_rect.size() * vec2(nx, ny);
+    let alpha_scale = if anchor.is_text_side() { 0.72 } else { 1.0 };
+    ResolvedBlockDecor {
+        shape,
+        anchor,
+        rect: Rect::from_center_size(center, vec2(dim_w, dim_h)),
+        rotation_rad,
+        alpha_scale,
     }
 }
 
@@ -219,43 +188,14 @@ pub fn paint_resolved_block_decor(
 pub fn resolve_playbar_decor_specs(
     left_host: Rect,
     right_host: Rect,
-    mode: BlockDecorMode,
     seed: u64,
     palette: &M3ePalette,
 ) -> [(M3eShapeKind, Rect, f32, Color32, Rect); 2] {
-    let canonical = [
-        (
-            M3eShapeKind::SoftBurst,
-            Rect::from_center_size(
-                pos2(left_host.left() + 68.0, left_host.bottom() - 8.0),
-                vec2(92.0, 92.0),
-            ),
-            0.22_f32,
-            unorm_tint(palette.primary, 0.065),
-            left_host,
-        ),
-        (
-            M3eShapeKind::Clover4,
-            Rect::from_center_size(
-                pos2(right_host.left() + 92.0, right_host.bottom() - 6.0),
-                vec2(70.0, 70.0),
-            ),
-            0.44_f32,
-            unorm_tint(palette.secondary, 0.05),
-            right_host,
-        ),
-    ];
-
-    if mode == BlockDecorMode::Default {
-        return canonical;
-    }
-
     let specs = [
-        ("playbar_0", left_host, 92.0_f32, canonical[0].3, false),
-        ("playbar_2", right_host, 70.0_f32, canonical[1].3, true),
+        ("playbar_0", left_host, 92.0_f32, unorm_tint(palette.primary, 0.065)),
+        ("playbar_2", right_host, 70.0_f32, unorm_tint(palette.secondary, 0.05)),
     ];
-
-    specs.map(|(block_id, host, size, color, clamp_left_half)| {
+    specs.map(|(block_id, host, size, color)| {
         let mut rng = fnv1a_block_seed(block_id, seed);
         let shape = OFFICIAL_M3E_SHAPES
             [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
@@ -264,13 +204,10 @@ pub fn resolve_playbar_decor_specs(
         let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
         let (nx, ny) = anchor.normalized_center(flip_edge_left);
         let rot = (splitmix_f32(&mut rng) - 0.5) * 1.1;
-        let max_offset_x = if clamp_left_half {
-            (host.width() * 0.42).max(28.0)
-        } else {
-            (host.width() - 28.0).max(28.0)
-        };
+        // Both specs may share one host. Leave its right half free for controls.
+        let max_offset_x = (host.width() * 0.42).max(28.0);
         let center = pos2(
-            host.left() + (host.width() * nx).clamp(28.0, max_offset_x),
+            host.left() + egui::lerp(28.0..=max_offset_x, nx),
             host.top() + host.height() * ny,
         );
         (
@@ -447,13 +384,18 @@ pub fn paint_stats_tile_decor(
             let rot = (splitmix_f32(&mut rng) - 0.5) * 0.9;
             let (nx, ny) = anchor.normalized_center(false);
 
-            static POLYGONS: [OnceLock<Polygon>; M3eShapeKind::ALL.len()] =
-                [const { OnceLock::new() }; M3eShapeKind::ALL.len()];
-            let points = kind.polygon().points.map(|[x, y]| pos2(x, y));
-            let poly = POLYGONS[kind as usize].get_or_init(|| Polygon::new(points.to_vec()));
+            static POLYGONS: [[OnceLock<Polygon>; M3eShapeKind::ALL.len()]; 3] =
+                [const { [const { OnceLock::new() }; M3eShapeKind::ALL.len()] }; 3];
+            let stride = SHAPE_POINTS / polygon_lod_points(budget.max_elem());
+            let points = || kind.polygon().points.iter().step_by(stride).map(|&[x, y]| pos2(x, y));
+            let poly = POLYGONS[stride.trailing_zeros() as usize][kind as usize]
+                .get_or_init(|| Polygon::new(points().collect()));
             let (sin_r, cos_r) = rot.sin_cos();
             let rotate = |p: Pos2| pos2(p.x * cos_r - p.y * sin_r, p.x * sin_r + p.y * cos_r);
-            let bounds = Rect::from_points(&points.map(rotate));
+            let bounds = points().map(rotate).fold(Rect::NOTHING, |mut bounds, p| {
+                bounds.extend_with(p);
+                bounds
+            });
             let scale = (budget / bounds.size()).min_elem();
             let center = bounds.center();
             let safe_left = tile_rect.left() + tile_rect.width() * 0.56 + AA_FEATHER_PX;
@@ -548,38 +490,14 @@ mod tests {
     #[test]
     fn resolve_block_decor_is_deterministic_and_varies_both_shape_and_anchor_across_seeds() {
         let card = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 180.0));
-        let a = resolve_block_decor(
-            card,
-            "player_controls",
-            BlockDecorMode::Random,
-            7,
-            M3eShapeKind::Cookie9,
-            BlockDecorAnchor::BottomRight,
-            0.2,
-        );
-        let b = resolve_block_decor(
-            card,
-            "player_controls",
-            BlockDecorMode::Random,
-            7,
-            M3eShapeKind::Cookie9,
-            BlockDecorAnchor::BottomRight,
-            0.2,
-        );
+        let a = resolve_block_decor(card, "player_controls", 7);
+        let b = resolve_block_decor(card, "player_controls", 7);
         assert_eq!(a, b);
 
         let mut shapes = HashSet::new();
         let mut anchors = HashSet::new();
         for seed in 0..80_u64 {
-            let r = resolve_block_decor(
-                card,
-                "player_controls",
-                BlockDecorMode::Random,
-                seed,
-                M3eShapeKind::Cookie9,
-                BlockDecorAnchor::BottomRight,
-                0.2,
-            );
+            let r = resolve_block_decor(card, "player_controls", seed);
             shapes.insert(r.shape);
             anchors.insert(r.anchor);
             if r.anchor.is_text_side() {
@@ -595,29 +513,22 @@ mod tests {
             "expected all 5 anchors across seeds, got {anchors:?}"
         );
 
-        let def = resolve_block_decor(
-            card,
-            "player_controls",
-            BlockDecorMode::Default,
-            999,
-            M3eShapeKind::Cookie9,
-            BlockDecorAnchor::BottomRight,
-            0.2,
-        );
-        assert_eq!(def.shape, M3eShapeKind::Cookie9);
-        assert_eq!(def.anchor, BlockDecorAnchor::BottomRight);
-        assert_eq!(def.rotation_rad, 0.2);
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 54.0));
+        let decor = resolve_block_decor(compact, "heatmap", 7);
+        assert!(decor.rect.is_positive());
+        assert!(decor.rect.height() <= compact.height());
     }
 
     #[test]
-    fn reroll_block_decor_switches_to_random_and_advances_seed() {
+    fn reroll_block_decor_advances_seed_and_preserves_stats_mode() {
         let mut cfg = M3eConfig::default();
         assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
         assert_eq!(cfg.block_decor_seed, 0);
         reroll_block_decor(&mut cfg);
-        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
         assert_eq!(cfg.block_decor_seed, 1);
 
+        cfg.block_decor_mode = BlockDecorMode::Random;
         cfg.block_decor_seed = u64::MAX;
         reroll_block_decor(&mut cfg);
         assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
@@ -804,21 +715,11 @@ mod tests {
         let pal = sample_palette(true);
         let left = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 74.0));
         let right = Rect::from_min_size(pos2(440.0, 0.0), vec2(620.0, 74.0));
-        let def = resolve_playbar_decor_specs(left, right, BlockDecorMode::Default, 0, &pal);
-        assert_eq!(def[0].0, M3eShapeKind::SoftBurst);
-        assert_eq!(def[1].0, M3eShapeKind::Clover4);
-        assert_eq!(def[0].3, unorm_tint(pal.primary, 0.065));
-        assert_eq!(def[1].3, unorm_tint(pal.secondary, 0.05));
-        assert!(
-            def[1].1.center().x <= right.left() + right.width() * 0.42 + 0.5,
-            "right-side playbar button zone must remain clear of ghost cookie"
-        );
-
         let mut seen = HashSet::new();
         for seed in 1..20_u64 {
-            let r = resolve_playbar_decor_specs(left, right, BlockDecorMode::Random, seed, &pal);
-            assert_eq!(r[0].3, def[0].3);
-            assert_eq!(r[1].3, def[1].3);
+            let r = resolve_playbar_decor_specs(left, right, seed, &pal);
+            assert_eq!(r[0].3, unorm_tint(pal.primary, 0.065));
+            assert_eq!(r[1].3, unorm_tint(pal.secondary, 0.05));
             assert!(
                 r[1].1.center().x <= right.left() + right.width() * 0.42 + 0.5,
                 "random playbar decor must stay clear of right-side playbar buttons"

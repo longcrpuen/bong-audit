@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bong::audio::AudioState;
 use bong::config::{
-    AppLanguage, AudioDspConfig, BlockDecorMode, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
+    AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
     M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eConfig,
     M3eWidgetPlacement,
 };
@@ -28,7 +28,7 @@ use egui::{
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::queue::{
-    m3e_segmented_row_rounding, paint_scroll_edge_fades, queue_row_symmetric_dissolve_alpha,
+    m3e_segmented_row_rounding, paint_scroll_edge_fades,
     M3E_SEGMENTED_ROW_GAP,
 };
 use crate::ui::classic::vector::{IconKey, paint_icon};
@@ -46,12 +46,11 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
-    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon, SubmergedShape,
+    ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon,
     TimeOfDay, paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
-    paint_submerged_shape,
 };
 use super::decor_system::{
-    BlockDecorAnchor, StatsDecorKind, paint_resolved_block_decor, paint_stats_tile_decor,
+    StatsDecorKind, paint_resolved_block_decor, paint_stats_tile_decor,
     resolve_block_decor,
 };
 use super::shell::{
@@ -69,7 +68,6 @@ pub const BENTO_ROWS: u8 = M3E_GRID_ROWS;
 pub const BENTO_GUTTER: f32 = 14.0;
 pub const BENTO_OUTER_MARGIN_X: f32 = 24.0;
 pub const BENTO_OUTER_MARGIN_Y: f32 = 14.0;
-pub const BENTO_SCROLLBAR_GUTTER_PX: f32 = 14.0;
 
 pub const WIDGET_HERO_ART: &str = "hero_art";
 pub const WIDGET_PLAYER_CONTROLS: &str = "player_controls";
@@ -1757,81 +1755,6 @@ fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32) -> f32 {
     }
 }
 
-#[cfg(test)]
-#[inline]
-fn fnv1a_widget_seed(widget_id: &str, seed: u64) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325_u64 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for b in widget_id.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h
-}
-
-#[cfg(test)]
-#[inline]
-fn next_decor_u64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-#[cfg(test)]
-#[inline]
-fn next_decor_f32(state: &mut u64) -> f32 {
-    ((next_decor_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
-}
-
-/// Deterministically selects at most 1 oversized smooth edge-bleeding `MaterialShape`
-/// for large Bento cards (`Hero`, `Recent & Recommended`, `Up Next`, `Player Controls`),
-/// eliminating all small polka-dot / dalmatian watermarks on sub-tiles.
-#[cfg(test)]
-pub(crate) fn select_seeded_block_decor_slots(
-    card_rect: Rect,
-    widget_id: &str,
-    seed: u64,
-    level: M3eBlockDecorLevel,
-) -> Vec<(M3eShapeKind, Rect, f32, usize)> {
-    let min_dim = card_rect.width().min(card_rect.height());
-    let max_dim = card_rect.width().max(card_rect.height());
-    if level == M3eBlockDecorLevel::Off || min_dim < 120.0 {
-        return Vec::new();
-    }
-    let allowed_large_card = matches!(
-        widget_id,
-        WIDGET_HERO_ART | WIDGET_PLAYER_CONTROLS | WIDGET_QUICK_PICKS | WIDGET_UP_NEXT
-    );
-    if !allowed_large_card {
-        return Vec::new();
-    }
-    let mut rng = fnv1a_widget_seed(widget_id, seed);
-    use super::shapes::OFFICIAL_M3E_SHAPES;
-    let s_idx = (next_decor_u64(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize;
-    let kind = OFFICIAL_M3E_SHAPES[s_idx];
-
-    let scale = 0.54 + next_decor_f32(&mut rng) * 0.16;
-    let dim_w = (max_dim * scale).clamp(112.0, max_dim * 0.72);
-    let dim_h = (min_dim * (scale + 0.08)).clamp(92.0, min_dim * 0.78);
-    let rot = (next_decor_f32(&mut rng) - 0.5) * 0.64;
-    let anchor = (next_decor_u64(&mut rng) as usize) % 4;
-    let (nx, ny) = match anchor {
-        0 => (0.86, 0.84), // BottomRight
-        1 => (0.14, 0.84), // BottomLeft
-        2 => (0.86, 0.16), // TopRight
-        _ => (0.14, 0.16), // TopLeft
-    };
-    let cx = card_rect.left() + card_rect.width() * nx;
-    let cy = card_rect.top() + card_rect.height() * ny;
-    vec![(
-        kind,
-        Rect::from_center_size(pos2(cx, cy), vec2(dim_w, dim_h)),
-        rot,
-        0,
-    )]
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_seeded_block_decor(
     painter: &egui::Painter,
@@ -1839,9 +1762,8 @@ fn paint_seeded_block_decor(
     card_r: CornerRadius,
     level: M3eBlockDecorLevel,
     widget_id: &str,
-    mode: BlockDecorMode,
     seed: u64,
-    inks: [Color32; 3],
+    ink: Color32,
     base_alpha: f32,
 ) {
     let min_dim = card_rect.width().min(card_rect.height());
@@ -1850,23 +1772,8 @@ fn paint_seeded_block_decor(
     if alpha <= 0.005 || min_dim < 120.0 {
         return;
     }
-    let (default_shape, default_anchor, default_rot) = match widget_id {
-        WIDGET_PLAYER_CONTROLS => (M3eShapeKind::Cookie9, BlockDecorAnchor::BottomRight, 0.18),
-        WIDGET_QUICK_PICKS => (M3eShapeKind::Clover4, BlockDecorAnchor::TopRight, -0.22),
-        WIDGET_HERO_ART => (M3eShapeKind::SoftBurst, BlockDecorAnchor::BottomRight, 0.14),
-        WIDGET_UP_NEXT => (M3eShapeKind::Flower, BlockDecorAnchor::BottomRight, -0.16),
-        _ => return,
-    };
-    let resolved = resolve_block_decor(
-        card_rect,
-        widget_id,
-        mode,
-        seed,
-        default_shape,
-        default_anchor,
-        default_rot,
-    );
-    paint_resolved_block_decor(painter, card_rect, card_r, resolved, inks[0], alpha);
+    let resolved = resolve_block_decor(card_rect, widget_id, seed);
+    paint_resolved_block_decor(painter, card_rect, card_r, resolved, ink, alpha);
 }
 
 #[inline]
@@ -2266,6 +2173,16 @@ fn render_living_album_disc(
     let dt = ui.input(|i| i.stable_dt);
     let is_playing = input.audio.is_playing;
 
+    paint_seeded_block_decor(
+        ui.painter(),
+        zone_rect,
+        card_corner_radius(config),
+        config.block_decor_level,
+        WIDGET_HERO_ART,
+        config.block_decor_seed,
+        input.palette.primary,
+        0.07,
+    );
     let inner_rect = zone_rect.shrink(8.0);
     let is_wide =
         inner_rect.width() / inner_rect.height().max(1.0) >= 1.7 && inner_rect.width() >= 280.0;
@@ -2689,9 +2606,8 @@ fn render_player_card(
         card_r,
         config.block_decor_level,
         WIDGET_PLAYER_CONTROLS,
-        config.block_decor_mode,
         config.block_decor_seed,
-        [palette.primary, palette.tertiary, palette.secondary],
+        palette.primary,
         0.075,
     );
     let wave_alpha = block_decor_alpha(config.block_decor_level, 0.11);
@@ -3713,9 +3629,8 @@ fn render_recent_recommended_card(
         card_r,
         config.block_decor_level,
         WIDGET_QUICK_PICKS,
-        config.block_decor_mode,
         config.block_decor_seed,
-        [palette.secondary, palette.primary, palette.tertiary],
+        palette.secondary,
         0.065,
     );
 
@@ -4135,8 +4050,8 @@ fn render_up_next_list(
         return;
     }
 
-    queue_scroll_with_clean_bounds(ui, "bento_up_next_scroll", input.audio.queue.len(), card_fill, |ui, alpha| {
-        let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
+    queue_scroll_with_clean_bounds(ui, "bento_up_next_scroll", card_fill, |ui| {
+        let row_w = ui.available_width().max(40.0);
         for (idx, track) in input.audio.queue.iter().enumerate() {
             let is_active = input.audio.queue_index == Some(idx);
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, BENTO_QUEUE_ROW_H), Sense::hover());
@@ -4174,7 +4089,7 @@ fn render_up_next_list(
             let row_hovered = row_resp.hovered()
                 || menu_active
                 || remove_resp.as_ref().is_some_and(Response::hovered);
-            out.needs_repaint |= paint_queue_track_row(
+            paint_queue_track_row(
                 ui,
                 row_rect,
                 track,
@@ -4182,13 +4097,13 @@ fn render_up_next_list(
                 row_hovered,
                 m3e_segmented_row_rounding(idx, input.audio.queue.len(), row_rect.height(), is_active),
                 remove_resp.as_ref(),
-                None,
+                input.audio.is_playing,
+                false,
                 input.artwork,
                 palette,
                 card_fill,
-                alpha(row_rect),
                 ui.id().with(("bento_queue_txt", idx)),
-            ).needs_repaint;
+            );
         }
     });
 }
@@ -4212,8 +4127,8 @@ fn render_liked_list(
     }
 
     let liked_slice = &input.liked_tracks[..input.liked_tracks.len().min(120)];
-    queue_scroll_with_clean_bounds(ui, "bento_liked_scroll", liked_slice.len(), card_fill, |ui, alpha| {
-        let row_w = (ui.available_width() - BENTO_SCROLLBAR_GUTTER_PX).max(40.0);
+    queue_scroll_with_clean_bounds(ui, "bento_liked_scroll", card_fill, |ui| {
+        let row_w = ui.available_width().max(40.0);
         for (idx, track) in liked_slice.iter().enumerate() {
             let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_w, BENTO_QUEUE_ROW_H), Sense::hover());
@@ -4244,7 +4159,7 @@ fn render_liked_list(
                 &mut out.view_actions,
                 &mut out.player_actions.open_external_url,
             );
-            out.needs_repaint |= paint_queue_track_row(
+            paint_queue_track_row(
                 ui,
                 row_rect,
                 track,
@@ -4252,13 +4167,13 @@ fn render_liked_list(
                 row_resp.hovered() || menu_active,
                 m3e_segmented_row_rounding(idx, liked_slice.len(), row_rect.height(), is_active),
                 None,
-                None,
+                input.audio.is_playing,
+                false,
                 input.artwork,
                 palette,
                 card_fill,
-                alpha(row_rect),
                 ui.id().with(("bento_liked_txt", idx)),
-            ).needs_repaint;
+            );
         }
     });
 }
@@ -4269,31 +4184,27 @@ const BENTO_QUEUE_LIST_PAD: f32 = 12.0;
 pub(super) fn queue_scroll_with_clean_bounds(
     ui: &mut Ui,
     id: &str,
-    row_count: usize,
     card_fill: Color32,
-    render_rows: impl FnOnce(&mut Ui, &dyn Fn(Rect) -> f32),
+    render_rows: impl FnOnce(&mut Ui),
 ) {
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
     let scroll = m3e_vertical_scroll(ui, id, false, |ui| {
-        let viewport = ui.clip_rect();
-        let offset = (viewport.top() - ui.cursor().top()).max(0.0);
-        let content_h = row_count as f32 * BENTO_QUEUE_ROW_H
-            + row_count.saturating_sub(1) as f32 * M3E_SEGMENTED_ROW_GAP
-            + 2.0 * BENTO_QUEUE_LIST_PAD;
-        let can_scroll_up = offset > 1.0;
-        let can_scroll_down = offset + viewport.height() < content_h - 1.0;
-        let alpha = |row: Rect| queue_row_symmetric_dissolve_alpha(
-            row.top(), row.height(), viewport.top(), viewport.bottom(), can_scroll_up, can_scroll_down,
-        );
         ui.add_space(BENTO_QUEUE_LIST_PAD);
         ui.spacing_mut().item_spacing.y = M3E_SEGMENTED_ROW_GAP;
-        render_rows(ui, &alpha);
+        render_rows(ui);
         // The final row already advanced the cursor by one row gap.
         ui.add_space(BENTO_QUEUE_LIST_PAD - M3E_SEGMENTED_ROW_GAP);
     });
     ui.visuals_mut().clip_rect_margin = clip_margin;
-    paint_scroll_edge_fades(ui.painter(), scroll.inner_rect, card_fill, 2.0);
+    paint_scroll_edge_fades(
+        ui.painter(),
+        scroll.inner_rect,
+        card_fill,
+        18.0,
+        scroll.state.offset.y > 1.0,
+        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
+    );
 }
 
 pub(super) fn up_next_row_responses(
@@ -4304,7 +4215,7 @@ pub(super) fn up_next_row_responses(
 ) -> (Response, Option<Response>) {
     let remove = (!active).then(|| {
         let rect = Rect::from_center_size(
-            pos2(row_rect.right() - 18.0, row_rect.center().y),
+            pos2(row_rect.right() - 21.0, row_rect.center().y),
             vec2(24.0, 24.0),
         );
         ui.interact(rect, id.with("remove"), Sense::click())
@@ -4320,10 +4231,43 @@ pub(super) fn up_next_row_responses(
     (row, remove)
 }
 
-#[derive(Default)]
-pub(super) struct SegmentedRowOutput {
-    pub(super) needs_repaint: bool,
-    pub(super) artist_clicked: bool,
+/// Shared tonal hierarchy for the Vibe, Global, and Focus queue rows.
+pub(super) fn queue_row_colors(
+    palette: &M3ePalette,
+    card_fill: Color32,
+    active: bool,
+    hovered: bool,
+) -> (Color32, Color32, Color32) {
+    if active {
+        (palette.primary_container, palette.on_primary_container, palette.on_primary_container)
+    } else {
+        let fill = mix_rgb(card_fill, palette.on_surface, if hovered { 0.08 } else { 0.03 });
+        (fill, palette.on_surface, palette.on_surface_variant)
+    }
+}
+
+pub(super) fn paint_queue_playback_marker(
+    ui: &Ui,
+    thumb_rect: Rect,
+    is_playing: bool,
+    palette: &M3ePalette,
+    alpha: f32,
+) {
+    let center = thumb_rect.center();
+    let ink = unorm_tint(palette.on_primary_container, alpha);
+    ui.painter().circle_filled(center, 13.0, unorm_tint(palette.primary_container, alpha));
+    if !is_playing {
+        paint_icon(ui.painter(), IconKey::MusicNote, center, 15.0, ink);
+        return;
+    }
+
+    let time = ui.input(|i| i.time) as f32;
+    for (x, rate, phase) in [(-5.0, 4.1, 0.0), (0.0, 3.3, 1.9), (5.0, 4.7, 3.7)] {
+        let height = 9.0 + 4.5 * (time * rate + phase).sin();
+        let rect = Rect::from_min_size(pos2(center.x + x - 1.5, center.y + 7.0 - height), vec2(3.0, height));
+        ui.painter().rect_filled(rect, 1.5, ink);
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4335,41 +4279,19 @@ pub(super) fn paint_queue_track_row(
     hovered: bool,
     rounding: CornerRadius,
     remove_resp: Option<&Response>,
-    global_playback: Option<bool>,
+    is_playing: bool,
+    artist_link: bool,
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
     card_fill: Color32,
-    alpha: f32,
     id: egui::Id,
-) -> SegmentedRowOutput {
-    let mut out = SegmentedRowOutput::default();
-    if alpha <= 0.0 || !ui.is_rect_visible(row_rect) {
-        return out;
+) -> bool {
+    if !ui.is_rect_visible(row_rect) {
+        return false;
     }
     let thumb_rounding = CornerRadius::same(8);
-    let (row_bg, title_fg, sub_fg) = if is_active {
-        (
-            palette.secondary_container,
-            palette.on_secondary_container,
-            palette.on_secondary_container,
-        )
-    } else {
-        let rest = if card_fill == palette.surface_container_high {
-            palette.surface_container_highest
-        } else {
-            palette.surface_container_high
-        };
-        (
-            mix_rgb(rest, palette.on_surface, if hovered { 0.08 } else { 0.0 }),
-            palette.on_surface,
-            palette.on_surface_variant,
-        )
-    };
-    ui.painter()
-        .rect_filled(row_rect, rounding, unorm_tint(row_bg, alpha));
-    let title_fg = unorm_tint(title_fg, alpha);
-    let sub_fg = unorm_tint(sub_fg, alpha);
-
+    let (row_bg, title_fg, sub_fg) = queue_row_colors(palette, card_fill, is_active, hovered);
+    ui.painter().rect_filled(row_rect, rounding, row_bg);
     let thumb_rect = Rect::from_center_size(
         pos2(row_rect.left() + 26.0, row_rect.center().y),
         vec2(40.0, 40.0),
@@ -4381,85 +4303,42 @@ pub(super) fn paint_queue_track_row(
         track.artwork_url.as_deref(),
         artwork,
         palette,
-        alpha,
+        1.0,
     );
-
-    if let Some(is_playing) = global_playback.filter(|_| is_active) {
-        ui.painter().rect_filled(
-            thumb_rect,
-            thumb_rounding,
-            crate::ui::color::unorm_black(0.45 * alpha),
-        );
-        if is_playing {
-            crate::ui::classic::icons::paint_equalizer_bars(
-                ui,
-                id.with("eq"),
-                thumb_rect.shrink(9.0),
-                true,
-            );
-        } else {
-            paint_icon(
-                ui.painter(),
-                IconKey::MusicNote,
-                thumb_rect.center(),
-                15.0,
-                unorm_tint(Color32::WHITE, alpha),
-            );
-        }
+    if is_active {
+        paint_queue_playback_marker(ui, thumb_rect, is_playing, palette, 1.0);
     }
 
-    let show_remove = hovered && remove_resp.is_some() && !is_active;
-    let rm_t = if global_playback.is_some() {
-        if show_remove {
-            1.0
-        } else {
-            0.0
-        }
-    } else {
-        ui.ctx()
-            .animate_bool_with_time(id.with("remove_fade"), show_remove, 0.14)
-    };
-    out.needs_repaint = rm_t > 0.005 && rm_t < 0.995;
-    let dur_right = row_rect.right() - 12.0;
+    let dur_right = row_rect.right() - 16.0;
     let dur_str = format_duration_ms(track.duration_ms);
     let dur_galley = ui
         .painter()
         .layout_no_wrap(dur_str, font_mono_bold(ui.ctx(), 11.5), Color32::PLACEHOLDER);
     let remove_left = remove_resp.map_or(dur_right, |response| response.rect.left());
     let right_slot_left = (dur_right - dur_galley.size().x).min(remove_left) - 10.0;
-    if rm_t < 0.98 {
-        let dur_col = crate::ui::color::lerp_color(Color32::TRANSPARENT, sub_fg, 1.0 - rm_t);
-        let dur_x = dur_right - dur_galley.size().x;
+    if let Some(remove) = remove_resp.filter(|_| hovered && !is_active) {
+        if remove.hovered() {
+            ui.painter().circle_filled(
+                remove.rect.center(),
+                11.0,
+                unorm_tint(palette.on_surface, 0.10),
+            );
+        }
+        paint_icon(ui.painter(), IconKey::Close, remove.rect.center(), 10.5, sub_fg);
+    } else {
         ui.painter().galley(
-            pos2(dur_x, row_rect.center().y - dur_galley.size().y * 0.5),
+            pos2(dur_right - dur_galley.size().x, row_rect.center().y - dur_galley.size().y * 0.5),
             dur_galley,
-            dur_col,
+            sub_fg,
         );
     }
-    if let Some(r_resp) = remove_resp.filter(|_| rm_t > 0.02) {
-            let rr = r_resp.rect;
-            if r_resp.hovered() {
-                ui.painter().circle_filled(
-                    rr.center(),
-                    11.0,
-                    unorm_tint(palette.on_surface, 0.10 * rm_t * alpha),
-                );
-            }
-            paint_icon(
-                ui.painter(),
-                IconKey::Close,
-                rr.center(),
-                10.5,
-                unorm_tint(palette.on_surface_variant, rm_t * alpha),
-            );
-    }
-
     let text_left = thumb_rect.right() + 12.0;
     let text_right = right_slot_left.max(text_left);
     let text_rect = Rect::from_min_max(
         pos2(text_left, row_rect.top() + 5.0),
         pos2(text_right, row_rect.bottom() - 5.0),
     );
+    let mut artist_clicked = false;
     crate::ui::classic::queue::child_no_advance(
         ui,
         UiBuilder::new()
@@ -4478,14 +4357,14 @@ pub(super) fn paint_queue_track_row(
                 .truncate()
                 .selectable(false),
             );
-            if global_playback.is_some() {
-                out.artist_clicked = super::controls::render_artist_link(
+            if artist_link {
+                artist_clicked = super::controls::render_artist_link(
                     ui,
                     &track.artist,
                     sub_fg,
-                    palette.primary,
+                    if is_active { title_fg } else { palette.primary },
                     is_active,
-                    alpha,
+                    1.0,
                 )
                 .clicked();
             } else {
@@ -4501,7 +4380,7 @@ pub(super) fn paint_queue_track_row(
             }
         },
     );
-    out
+    artist_clicked
 }
 
 fn paint_track_thumb(
@@ -4670,30 +4549,8 @@ fn render_heatmap_widget(
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     if config.block_decor_level != M3eBlockDecorLevel::Off {
         let alpha = block_decor_alpha(config.block_decor_level, 0.08);
-        match config.block_decor_mode {
-            BlockDecorMode::Default => {
-                paint_submerged_shape(
-                    ui.painter(),
-                    card_rect,
-                    card_r,
-                    SubmergedShape::Heatmap,
-                    unorm_tint(card_fg, alpha * 0.55),
-                    unorm_tint(card_fg, alpha * 0.80),
-                );
-            }
-            BlockDecorMode::Random => {
-                let resolved = resolve_block_decor(
-                    card_rect,
-                    WIDGET_HEATMAP,
-                    BlockDecorMode::Random,
-                    config.block_decor_seed,
-                    M3eShapeKind::ClamShell,
-                    BlockDecorAnchor::BottomRight,
-                    0.0,
-                );
-                paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, card_fg, alpha);
-            }
-        }
+        let resolved = resolve_block_decor(card_rect, WIDGET_HEATMAP, config.block_decor_seed);
+        paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, card_fg, alpha);
     }
     let radius = f32::from(card_r.nw);
     let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
@@ -4911,22 +4768,12 @@ fn stats_tile_decor_fill(tile_bg: Color32, tile_fg: Color32, is_dark: bool) -> C
 }
 
 #[cfg(test)]
-const STATS_DECOR_SHAPES: [(SubmergedShape, M3eShapeKind); 4] = [
-    (SubmergedShape::Today, M3eShapeKind::Flower),
-    (SubmergedShape::Week, M3eShapeKind::ClamShell),
-    (SubmergedShape::Streak, M3eShapeKind::Arch),
-    (SubmergedShape::Tracks, M3eShapeKind::Heart),
+const STATS_DECOR_SHAPES: [(StatsDecorKind, M3eShapeKind); 4] = [
+    (StatsDecorKind::Today, M3eShapeKind::Flower),
+    (StatsDecorKind::Week, M3eShapeKind::ClamShell),
+    (StatsDecorKind::Streak, M3eShapeKind::Arch),
+    (StatsDecorKind::Tracks, M3eShapeKind::Heart),
 ];
-
-fn stats_decor_kind_for(stat: SubmergedShape) -> Option<StatsDecorKind> {
-    match stat {
-        SubmergedShape::Today => Some(StatsDecorKind::Today),
-        SubmergedShape::Week => Some(StatsDecorKind::Week),
-        SubmergedShape::Streak => Some(StatsDecorKind::Streak),
-        SubmergedShape::Tracks => Some(StatsDecorKind::Tracks),
-        SubmergedShape::Heatmap | SubmergedShape::Note => None,
-    }
-}
 
 /// Paints the expressive backdrop through the tile's rounded clip with a 1px AA fringe.
 #[cfg(test)]
@@ -4934,22 +4781,20 @@ fn paint_stats_tile_organic_decor(
     painter: &egui::Painter,
     tile_rect: Rect,
     tile_r: CornerRadius,
-    stat: SubmergedShape,
+    stat: StatsDecorKind,
     tile_colors: [Color32; 2],
     is_dark: bool,
 ) {
-    if let Some(kind) = stats_decor_kind_for(stat) {
-        paint_stats_tile_decor(
-            painter,
-            tile_rect,
-            tile_r,
-            kind,
-            tile_colors,
-            is_dark,
-            BlockDecorMode::Default,
-            0,
-        );
-    }
+    paint_stats_tile_decor(
+        painter,
+        tile_rect,
+        tile_r,
+        stat,
+        tile_colors,
+        is_dark,
+        bong::config::BlockDecorMode::Default,
+        0,
+    );
 }
 
 fn stats_grid_dims(layout_rect: Rect, card_r: CornerRadius) -> (usize, usize) {
@@ -5026,10 +4871,10 @@ fn render_stats_widget(
                 AppLanguage::En => "tracks",
             };
             let items = [
-                (SubmergedShape::Today, today_parts),
-                (SubmergedShape::Week, last7_parts),
-                (SubmergedShape::Streak, vec![(streak_num, streak_unit)]),
-                (SubmergedShape::Tracks, vec![(stats.total_tracks.to_string(), total_unit)]),
+                (StatsDecorKind::Today, today_parts),
+                (StatsDecorKind::Week, last7_parts),
+                (StatsDecorKind::Streak, vec![(streak_num, streak_unit)]),
+                (StatsDecorKind::Tracks, vec![(stats.total_tracks.to_string(), total_unit)]),
             ];
 
             let avail_w = ui.available_width();
@@ -5120,18 +4965,16 @@ fn render_stats_widget(
                             (pair_galleys, pair_w, val_h) = build_pair_galleys(fit_size);
                         }
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
-                            if let Some(kind) = stats_decor_kind_for(*shape) {
-                                paint_stats_tile_decor(
-                                    ui.painter(),
-                                    tile_rect,
-                                    tile_r,
-                                    kind,
-                                    [tile_bg, tile_fg],
-                                    input.is_dark,
-                                    config.block_decor_mode,
-                                    config.block_decor_seed,
-                                );
-                            }
+                            paint_stats_tile_decor(
+                                ui.painter(),
+                                tile_rect,
+                                tile_r,
+                                *shape,
+                                [tile_bg, tile_fg],
+                                input.is_dark,
+                                config.block_decor_mode,
+                                config.block_decor_seed,
+                            );
                         }
                         let total_txt_h = (lbl_g.size().y + 1.0 + val_h).min(text_budget_h);
                         let content_top = text_rect.top();
@@ -5764,35 +5607,8 @@ fn render_note_widget(
     };
     let wash = block_decor_alpha(config.block_decor_level, 0.11);
     if wash > 0.0 {
-        let tone = if input.is_dark {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
-        match config.block_decor_mode {
-            BlockDecorMode::Default => {
-                paint_submerged_shape(
-                    ui.painter(),
-                    card_rect,
-                    card_r,
-                    SubmergedShape::Note,
-                    unorm_tint(tone, wash * 0.65),
-                    unorm_tint(tone, wash),
-                );
-            }
-            BlockDecorMode::Random => {
-                let resolved = resolve_block_decor(
-                    card_rect,
-                    WIDGET_NOTE,
-                    BlockDecorMode::Random,
-                    config.block_decor_seed,
-                    M3eShapeKind::Pill,
-                    BlockDecorAnchor::BottomRight,
-                    0.0,
-                );
-                paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, tone, wash);
-            }
-        }
+        let resolved = resolve_block_decor(card_rect, WIDGET_NOTE, config.block_decor_seed);
+        paint_resolved_block_decor(ui.painter(), card_rect, card_r, resolved, card_fg, wash);
     }
     let accent = [
         palette.tertiary,
@@ -8002,10 +7818,9 @@ mod tests {
         let rec_hints = find_text_rects(&out.shapes, "Hover to Morph");
         assert!(rec_hints.is_empty(), "Hover to Morph pill must be removed");
 
-        // 2) Up Next: row width reserves exact 14px right scrollbar gutter inside padded width.
+        // 2) Up Next rows fill the padded card width.
         let expected_inner_w = up_next_rect.width()
-            - 2.0 * crate::ui::m3e::controls::optical_safe_pad_x(28.0)
-            - BENTO_SCROLLBAR_GUTTER_PX;
+            - 2.0 * crate::ui::m3e::controls::optical_safe_pad_x(28.0);
         let mut up_next_row_widths = Vec::new();
         fn collect_up_next_rows(shape: &egui::Shape, up_next_rect: Rect, out: &mut Vec<f32>) {
             match shape {
@@ -8525,18 +8340,10 @@ mod tests {
     #[test]
     fn seeded_block_decor_selects_distinct_shapes_and_anchors_across_cards() {
         let card = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 180.0));
-        let s1 = select_seeded_block_decor_slots(card, WIDGET_PLAYER_CONTROLS, 42, M3eBlockDecorLevel::Expressive);
-        let s2 = select_seeded_block_decor_slots(card, WIDGET_QUICK_PICKS, 42, M3eBlockDecorLevel::Expressive);
-        assert_eq!(s1.len(), 1);
-        assert_eq!(s2.len(), 1);
-        assert_ne!(
-            s1[0].0, s2[0].0,
-            "different large cards must receive varied seeded MaterialShapes"
-        );
-        // Sub-tiles and smaller widgets must receive ZERO block decor watermarks.
-        assert!(select_seeded_block_decor_slots(card, WIDGET_STATS, 42, M3eBlockDecorLevel::Expressive).is_empty());
-        let small = Rect::from_min_size(Pos2::ZERO, vec2(150.0, 90.0));
-        assert!(select_seeded_block_decor_slots(small, WIDGET_PLAYER_CONTROLS, 42, M3eBlockDecorLevel::Expressive).is_empty());
+        let player = resolve_block_decor(card, WIDGET_PLAYER_CONTROLS, 42);
+        let picks = resolve_block_decor(card, WIDGET_QUICK_PICKS, 42);
+        assert_ne!(player, picks);
+        assert_ne!(player, resolve_block_decor(card, WIDGET_PLAYER_CONTROLS, 43));
     }
 
     #[test]
@@ -9188,7 +8995,7 @@ mod tests {
     }
 
     #[test]
-    fn bento_up_next_scroll_reserves_14px_right_gutter() {
+    fn bento_up_next_timestamps_clear_the_scrollbar_and_paint_a_bottom_fade() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
         let palette = generate_palette(
@@ -9276,56 +9083,100 @@ mod tests {
         }
         assert!(dur_right_max > 0.0, "expected rendered 1:02:17 duration label");
         assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Rect(row)
-            if row.rect.height() == BENTO_QUEUE_ROW_H && row.fill == palette.surface_container_highest
+            if row.rect.height() == BENTO_QUEUE_ROW_H && row.fill == mix_rgb(palette.surface_container_high, palette.on_surface, 0.03)
         )), "segmented rows must remain distinct on the surface_container_high card");
         let safe_pad_x = crate::ui::m3e::controls::optical_safe_pad_x(28.0);
         let inner_right = card_rect.right() - safe_pad_x;
         assert!(
-            inner_right - dur_right_max >= BENTO_SCROLLBAR_GUTTER_PX + 10.0,
-            "duration right {dur_right_max} violated 14px gutter against inner_right {inner_right}"
+            (inner_right - dur_right_max - 16.0).abs() < 1.0,
+            "duration right {dur_right_max} must clear the floating scrollbar at inner_right {inner_right}"
         );
         let has_edge_fade_mesh = out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Mesh(m) => {
-                m.vertices.len() == 8
+                m.vertices.len() == 4
                     && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)
                     && m.vertices.iter().any(|v| v.color.a() == 255)
             }
             _ => false,
         });
-        assert!(!has_edge_fade_mesh, "scroll edge fades must be completely removed from Vibe Queue");
+        assert!(has_edge_fade_mesh, "a scrolling queue should paint a bottom gradient at rest");
     }
 
     #[test]
-    fn both_queue_tabs_keep_symmetric_padding_and_dissolve() {
+    fn queue_row_swaps_the_remove_icon_and_duration_on_hover() {
+        let ctx = egui::Context::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), runtime.handle().clone());
+        let track = Track {
+            id: 1, title: "Queue track".into(), artist: "Queue artist".into(),
+            duration_ms: 3_739_000, artwork_url: None, waveform_url: None,
+            permalink_url: String::new(), transcodings: Vec::new(),
+        };
+        let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(300.0, BENTO_QUEUE_ROW_H));
+        for dark in [false, true] {
+            let palette = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, dark);
+            let card = palette.surface_container_high;
+            let active = queue_row_colors(&palette, card, true, false);
+            assert_eq!(active, (palette.primary_container, palette.on_primary_container, palette.on_primary_container));
+            assert_ne!(queue_row_colors(&palette, card, false, false).0, queue_row_colors(&palette, card, false, true).0);
+            let icon = ctx.run(egui::RawInput::default(), |ctx| {
+                paint_icon(&ctx.layer_painter(egui::LayerId::background()), IconKey::Close,
+                    pos2(row.right() - 21.0, row.center().y), 10.5, palette.on_surface_variant);
+            });
+            assert!(!icon.shapes.is_empty());
+            for hovered in [false, true, false] {
+                let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let id = ui.id().with("queue_hover_swap");
+                        let (_, remove) = up_next_row_responses(ui, row, id, false);
+                        paint_queue_track_row(ui, row, &track, false, hovered, CornerRadius::same(8),
+                            remove.as_ref(), false, false, &mut artwork, &palette, card, id);
+                    });
+                });
+                let has_duration = frame.shapes.iter().any(|entry| matches!(
+                    &entry.shape, Shape::Text(text) if text.galley.text() == "1:02:19"
+                ));
+                let has_remove = frame.shapes.iter().any(|entry| icon.shapes.iter().any(|sample| sample.shape == entry.shape));
+                assert_eq!((has_duration, has_remove), (!hovered, hovered));
+            }
+        }
+    }
+
+    #[test]
+    fn both_queue_tabs_keep_padded_rows_and_use_conditional_edge_fades() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 200.0));
         let card_fill = Color32::from_rgb(32, 42, 52);
         for id in ["bento_up_next_scroll", "bento_liked_scroll"] {
-            let mut clip = Rect::NOTHING;
-            let frame = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let mut state = egui::scroll_area::State::default();
-                    state.offset.y = 55.0;
-                    state.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
-                    queue_scroll_with_clean_bounds(ui, id, 12, card_fill, |content, alpha| {
-                        clip = content.clip_rect();
-                        let row = |y| Rect::from_center_size(pos2(clip.center().x, y), vec2(120.0, BENTO_QUEUE_ROW_H));
-                        let top = alpha(row(clip.top() + 12.0));
-                        let bottom = alpha(row(clip.bottom() - 12.0));
-                        assert!(top > 0.0 && top < 1.0 && (top - bottom).abs() < 1e-5);
-                        assert_eq!(alpha(row(clip.center().y)), 1.0);
-                        let (_, first) = content.allocate_space(vec2(120.0, BENTO_QUEUE_ROW_H));
-                        assert_eq!(first.top() - clip.top() + 55.0, BENTO_QUEUE_LIST_PAD);
+            for offset in [0.0, 55.0] {
+                let mut clip = Rect::NOTHING;
+                let frame = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut state = egui::scroll_area::State::default();
+                        state.offset.y = offset;
+                        state.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
+                        queue_scroll_with_clean_bounds(ui, id, card_fill, |content| {
+                            clip = content.clip_rect();
+                            let (_, first) = content.allocate_space(vec2(120.0, BENTO_QUEUE_ROW_H));
+                            assert_eq!(first.top() - clip.top() + offset, BENTO_QUEUE_LIST_PAD);
+                            content.painter().rect_filled(first, 0, Color32::WHITE);
+                            content.allocate_space(vec2(120.0, 500.0));
+                        });
                     });
                 });
-            });
-            let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
-                Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 2.0 => Some(rect.rect),
-                _ => None,
-            }).collect();
-            assert_eq!(caps.len(), 2, "{id}");
-            assert_eq!(caps[0].top(), clip.top());
-            assert_eq!(caps[1].bottom(), clip.bottom());
+                assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::Rect(rect) if rect.fill == Color32::WHITE && rect.rect.height() == BENTO_QUEUE_ROW_H
+                )));
+                let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
+                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 3.5 => Some(rect.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(caps.len(), if offset == 0.0 { 1 } else { 2 }, "{id}");
+                assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 1.5);
+                if offset > 0.0 {
+                    assert_eq!(caps[0].top(), clip.top() - 1.5);
+                }
+            }
         }
     }
 

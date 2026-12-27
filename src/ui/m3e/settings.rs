@@ -624,6 +624,8 @@ pub fn render_m3e_settings_drawer(
                         scroll.inner_rect,
                         input.palette.surface_container_low,
                         20.0,
+                        scroll.state.offset.y > 1.0,
+                        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
                     );
                 });
         });
@@ -5166,9 +5168,9 @@ mod tests {
 
         for (lang, labels) in [
             (AppLanguage::En, ["Balanced", "Expressive", "Calm Tonal", "Focus View Background",
-                "Mini Player Background", "Block Decor Mode", "Randomize Shapes & Positions"]),
+                "Mini Player Background", "Listening Stats Decor", "Randomize Shapes & Positions"]),
             (AppLanguage::Vi, ["Cân bằng", "Biểu cảm", "Dịu nhẹ", "Nền Focus View",
-                "Nền Mini Player", "Chế độ họa tiết khối", "Đổi hình & vị trí"]),
+                "Nền Mini Player", "Họa tiết Thống kê", "Đổi hình & vị trí"]),
         ] {
             let mut bounds = Rect::NOTHING;
             let mut render = || ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
@@ -5214,33 +5216,12 @@ mod tests {
                 "drawer header must have no hairline divider"
             );
 
-            let fades: Vec<_> = frame
-                .shapes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| match &entry.shape {
-                    Shape::Mesh(mesh)
-                        if mesh.vertices.len() == 4
-                            && mesh.indices.len() == 6
-                            && mesh.vertices[0].color == palette.surface_container_low
-                            && mesh.vertices[2].color == Color32::TRANSPARENT =>
-                    {
-                        Some((index, mesh, entry.clip_rect))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let [(top_index, top, clip), (bottom_index, bottom, _)] = fades.as_slice() else {
-                panic!("expected exactly two Studio edge fades");
-            };
-            assert!((top.vertices[2].pos.y - clip.top() - 20.0).abs() < 0.01);
-            assert!((clip.bottom() - bottom.vertices[2].pos.y - 20.0).abs() < 0.01);
-            for (&index, edge) in [(top_index, clip.top()), (bottom_index, clip.bottom() - 2.0)] {
-                assert!(matches!(&frame.shapes[index - 1].shape, Shape::Rect(cap)
-                    if cap.fill == palette.surface_container_low
-                        && cap.rect.top() == edge && cap.rect.height() == 2.0));
-            }
-
+            assert!(!frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Mesh(mesh) if mesh.vertices.len() == 4 && mesh.indices.len() == 6
+                    && mesh.vertices[0].color == palette.surface_container_low
+                    && mesh.vertices[2].color == Color32::TRANSPARENT
+                    && mesh.vertices[2].pos.y > mesh.vertices[0].pos.y
+            )), "Studio must have no top fade at the initial scroll position");
             let strategy_title = tr(lang, "Chiến lược màu Bento", "Bento Color Strategy");
             let strategy_top = frame.shapes.iter().find_map(|entry| match &entry.shape {
                 Shape::Text(text) if text.galley.text() == strategy_title => Some(text.pos.y),

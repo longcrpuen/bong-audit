@@ -136,57 +136,35 @@ pub(crate) fn queue_row_dissolve_alpha(row_top: f32, row_h: f32, cutoff_y: f32) 
     }
 }
 
-pub(crate) fn queue_row_symmetric_dissolve_alpha(
-    row_top: f32,
-    row_h: f32,
-    viewport_top: f32,
-    viewport_bottom: f32,
-    can_scroll_up: bool,
-    can_scroll_down: bool,
-) -> f32 {
-    let fade_h = QUEUE_DISSOLVE_H.min(((viewport_bottom - viewport_top) * 0.35).max(1.0));
-    let row_mid = row_top + row_h * 0.5;
-    let top_alpha = if !can_scroll_up || row_mid >= viewport_top + fade_h {
-        1.0
-    } else if row_mid <= viewport_top {
-        0.0
-    } else {
-        let t = ((row_mid - viewport_top) / fade_h).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let bottom_alpha = if !can_scroll_down || row_mid <= viewport_bottom - fade_h {
-        1.0
-    } else if row_mid >= viewport_bottom {
-        0.0
-    } else {
-        let t = ((viewport_bottom - row_mid) / fade_h).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    top_alpha.min(bottom_alpha)
-}
-
-/// Seals a rounded card's scroll clip with its opaque surface color on both edges.
-/// Row-dissolved lists can request just the caps with a fade height of two points.
+/// Paints opaque scroll-edge seals and gradients only where content continues offscreen.
 pub(crate) fn paint_scroll_edge_fades(
     painter: &egui::Painter,
     clip_rect: Rect,
     card_bg: Color32,
     fade_h: f32,
+    can_scroll_up: bool,
+    can_scroll_down: bool,
 ) {
     const CAP: f32 = 2.0;
+    const OUTWARD_SEAL: f32 = 1.5;
     if clip_rect.height() < 2.0 * CAP || !clip_rect.is_positive() {
         return;
     }
     let fade_h = fade_h.min(clip_rect.height() * 0.5);
-    let painter = painter.with_clip_rect(clip_rect);
     let card_bg = Color32::from_rgb(card_bg.r(), card_bg.g(), card_bg.b());
-    for (edge, direction) in [(clip_rect.top(), 1.0), (clip_rect.bottom(), -1.0)] {
+    for (active, edge, direction) in [
+        (can_scroll_up, clip_rect.top(), 1.0),
+        (can_scroll_down, clip_rect.bottom(), -1.0),
+    ] {
+        if !active {
+            continue;
+        }
         let cap_end = edge + CAP * direction;
         let cap = Rect::from_two_pos(
-            pos2(clip_rect.left(), edge),
+            pos2(clip_rect.left(), edge - OUTWARD_SEAL * direction),
             pos2(clip_rect.right(), cap_end),
         );
-        painter.rect_filled(cap, 0, card_bg);
+        painter.add(egui::epaint::RectShape::filled(cap, 0, card_bg).with_round_to_pixels(false));
         if fade_h > CAP {
             let mut mesh = egui::Mesh::default();
             let fade_end = edge + fade_h * direction;
@@ -198,6 +176,40 @@ pub(crate) fn paint_scroll_edge_fades(
             mesh.add_triangle(1, 3, 2);
             painter.add(egui::Shape::mesh(mesh));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
+    let ctx = egui::Context::default();
+    let viewport = Rect::from_min_max(pos2(30.0, 30.25), pos2(130.0, 130.75));
+    let color = Color32::from_rgb(30, 40, 50);
+    for (up, down) in [(false, true), (true, false), (true, true), (false, false)] {
+        let parent = viewport.expand(1.0);
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(parent);
+            paint_scroll_edge_fades(&painter, viewport, color, 18.0, up, down);
+        });
+        let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| {
+            assert_eq!(entry.clip_rect, parent);
+            match &entry.shape {
+                Shape::Rect(cap) => {
+                    assert_eq!(cap.fill, color);
+                    Some((cap.rect.top(), cap.rect.bottom()))
+                }
+                _ => None,
+            }
+        }).collect();
+        let mut expected = Vec::new();
+        if up {
+            expected.push((viewport.top() - 1.5, viewport.top() + 2.0));
+        }
+        if down {
+            expected.push((viewport.bottom() - 2.0, viewport.bottom() + 1.5));
+        }
+        assert_eq!(caps, expected);
+        assert_eq!(frame.shapes.len(), 2 * expected.len());
     }
 }
 
@@ -1525,41 +1537,6 @@ mod tests {
             let mid = queue_row_dissolve_alpha(cutoff_y - 48.0, 56.0, cutoff_y);
             assert!(mid > 0.0 && mid < 1.0);
         }
-
-        // Symmetric queue dissolve bounds check:
-        let v_top = 100.0_f32;
-        let v_bottom = 420.0_f32;
-        assert_eq!(
-            queue_row_symmetric_dissolve_alpha(v_top, 56.0, v_top, v_bottom, false, true),
-            1.0
-        );
-        let top_scrolled =
-            queue_row_symmetric_dissolve_alpha(v_top, 56.0, v_top, v_bottom, true, true);
-        assert!(top_scrolled > 0.0 && top_scrolled < 1.0);
-        assert_eq!(
-            queue_row_symmetric_dissolve_alpha(
-                v_bottom - 56.0,
-                56.0,
-                v_top,
-                v_bottom,
-                true,
-                false
-            ),
-            1.0
-        );
-        let bottom_overflow = queue_row_symmetric_dissolve_alpha(
-            v_bottom - 56.0,
-            56.0,
-            v_top,
-            v_bottom,
-            true,
-            true,
-        );
-        assert!(bottom_overflow > 0.0 && bottom_overflow < 1.0);
-        assert_eq!(
-            queue_row_symmetric_dissolve_alpha(230.0, 56.0, v_top, v_bottom, true, true),
-            1.0
-        );
 
         let docked = BongTheme::from_appearance(
             &AppearanceConfig {

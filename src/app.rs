@@ -100,6 +100,8 @@ pub enum ShortcutAction {
     ToggleMute,
     ToggleQueue,
     ToggleFocusView,
+    ToggleM3eStudio,
+    OpenFullSettings,
     FocusSearch,
     ToggleMiniPlayer,
     ToggleFullscreen,
@@ -5192,6 +5194,27 @@ impl BongApp {
 
         for (action, repeat) in consume_shortcut_actions_with_repeat(ctx, search_owns_keyboard) {
             match action {
+                ShortcutAction::ToggleM3eStudio => {
+                    if m3e_active && !repeat {
+                        self.m3e_shell.toggle_settings();
+                        ctx.request_repaint();
+                    }
+                }
+                ShortcutAction::OpenFullSettings => {
+                    if m3e_active && !repeat {
+                        let detail_open =
+                            self.playlist_page.is_some() || self.artist_page.is_some();
+                        if self.m3e_shell.toggle_full_settings(detail_open) {
+                            self.pending_toggle_fullscreen |= self.window_fullscreen;
+                            self.apply_views_actions(ctx, state, ViewsActions {
+                                close_playlist_page: self.playlist_page.is_some(),
+                                close_artist_page: self.artist_page.is_some(),
+                                ..Default::default()
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
+                }
                 ShortcutAction::FocusSearch => {
                     if m3e_active {
                         self.m3e_shell.close_focus();
@@ -6386,6 +6409,19 @@ fn consume_shortcut_actions_with_repeat(
         if wants_kb || search_owns_keyboard || focus_search {
             return;
         }
+        for (key, action) in [
+            (egui::Key::E, ShortcutAction::ToggleM3eStudio),
+            (egui::Key::Comma, ShortcutAction::OpenFullSettings),
+        ] {
+            let first_press = i.events.iter().any(|event| matches!(
+                event,
+                egui::Event::Key { key: pressed_key, pressed: true, repeat: false, modifiers, .. }
+                    if *pressed_key == key && modifiers.matches_logically(egui::Modifiers::CTRL)
+            ));
+            if i.consume_key(egui::Modifiers::CTRL, key) {
+                actions.push((action, !first_press));
+            }
+        }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::M) {
             actions.push((ShortcutAction::ToggleMiniPlayer, false));
         }
@@ -6745,6 +6781,51 @@ mod tests {
                 assert!(ctx.input(|i| i.key_pressed(egui::Key::Space)));
             },
         );
+    }
+
+    #[test]
+    fn studio_and_settings_shortcuts_respect_keyboard_focus_and_ignore_auto_repeat() {
+        let ctx = egui::Context::default();
+        for (key, action) in [
+            (egui::Key::E, ShortcutAction::ToggleM3eStudio),
+            (egui::Key::Comma, ShortcutAction::OpenFullSettings),
+        ] {
+            for (repeat, search_owns_keyboard, text_focus) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let raw = egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key, physical_key: None, pressed: true, repeat,
+                        modifiers: egui::Modifiers::CTRL,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if text_focus {
+                            ui.text_edit_singleline(&mut String::new()).request_focus();
+                        } else {
+                            ctx.memory_mut(|memory| {
+                                if let Some(id) = memory.focused() {
+                                    memory.surrender_focus(id);
+                                }
+                            });
+                        }
+                        let actions = consume_shortcut_actions_with_repeat(ctx, search_owns_keyboard);
+                        if search_owns_keyboard || text_focus {
+                            assert!(actions.is_empty());
+                            assert!(ctx.input(|input| input.key_pressed(key)));
+                        } else {
+                            // egui infers repeat from its held-key state.
+                            assert_eq!(actions, [(action, repeat)]);
+                        }
+                    });
+                });
+            }
+        }
     }
 
     #[test]

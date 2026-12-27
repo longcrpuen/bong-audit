@@ -27,8 +27,7 @@ use egui::{
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::preset::ThemeMode;
 use crate::ui::classic::queue::{
-    m3e_segmented_row_rounding, queue_row_symmetric_dissolve_alpha, M3E_SEGMENTED_ROW_GAP,
-    QUEUE_DISSOLVE_H,
+    m3e_segmented_row_rounding, paint_scroll_edge_fades, M3E_SEGMENTED_ROW_GAP,
 };
 use crate::ui::classic::shelf::{self, SmoothShelf};
 use crate::ui::classic::vector::{self, IconKey};
@@ -327,6 +326,7 @@ pub struct M3eShellState {
     listening_stats: bong::db::ListeningStatsSnapshot,
     bento_state: BentoState,
     settings_open: bool,
+    settings_return_destination: M3eDestination,
     settings_drawer_state: M3eSettingsDrawerState,
     palette_cache: PaletteMemoCache,
     focus_album_palette_cache: PaletteMemoCache,
@@ -388,6 +388,7 @@ impl Default for M3eShellState {
             listening_stats: bong::db::ListeningStatsSnapshot::default(),
             bento_state: BentoState::default(),
             settings_open: false,
+            settings_return_destination: M3eDestination::Home,
             settings_drawer_state: M3eSettingsDrawerState::default(),
             palette_cache: PaletteMemoCache::new(),
             focus_album_palette_cache: PaletteMemoCache::new(),
@@ -451,7 +452,28 @@ impl M3eShellState {
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
-            self.queue_drawer_open = false;
+            self.close_queue();
+        }
+    }
+
+    fn open_full_settings(&mut self) {
+        self.close_settings();
+        self.close_focus();
+        if self.destination != M3eDestination::Settings {
+            self.settings_return_destination = self.destination;
+            self.destination = M3eDestination::Settings;
+        }
+    }
+
+    /// Returns whether the shortcut entered Settings.
+    pub fn toggle_full_settings(&mut self, detail_open: bool) -> bool {
+        if self.destination == M3eDestination::Settings && !self.focus_view_open && !detail_open {
+            self.close_settings();
+            self.destination = self.settings_return_destination;
+            false
+        } else {
+            self.open_full_settings();
+            true
         }
     }
 
@@ -1063,6 +1085,10 @@ impl M3eShellState {
                     let prev_views = std::mem::take(&mut out.view_actions);
                     out.view_actions = merge_views_actions(prev_views, bento_out.view_actions);
                 } else {
+                    if self.last_queue_drawer_rect.is_some() {
+                        // Leave breathing room between the page scrollbar and the docked sheet.
+                        ui.set_max_width((ui.available_width() - 8.0).max(1.0));
+                    }
                     let content_rect = ui.available_rect_before_wrap();
                     ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
 
@@ -1364,9 +1390,7 @@ impl M3eShellState {
                 &mut out.view_actions,
             )
         {
-            self.settings_open = false;
-            self.focus_view_open = false;
-            self.destination = M3eDestination::Settings;
+            self.open_full_settings();
             if input.window_fullscreen {
                 out.win_actions.toggle_fullscreen = true;
             }
@@ -1788,9 +1812,7 @@ impl M3eShellState {
             self.settings_open = false;
         }
         if settings_out.open_full_settings {
-            self.settings_open = false;
-            self.focus_view_open = false;
-            self.destination = M3eDestination::Settings;
+            self.open_full_settings();
             if input.window_fullscreen {
                 out.win_actions.toggle_fullscreen = true;
             }
@@ -1931,21 +1953,26 @@ impl M3eShellState {
             font_medium(ui.ctx(), 12.5),
             palette.on_surface,
         );
-        let studio_g = ui.painter().layout_no_wrap(
-            i18n::m3e_text(lang, M3eTextKey::M3eSettings).to_string(),
-            font_medium(ui.ctx(), 12.5),
-            palette.on_surface,
-        );
-        let edit_btn_w = edit_g.size().x + 22.0;
-        let studio_btn_w = studio_g.size().x + 22.0;
+        let studio_label = i18n::m3e_text(lang, M3eTextKey::M3eSettings);
+        let settings_label = M3eDestination::Settings.label(lang);
+        let edit_btn_w = edit_g.size().x + 26.0;
+        let action_width = |label: &str| {
+            let galley = ui.painter().layout_no_wrap(
+                label.to_owned(), font_medium(ui.ctx(), 12.5), palette.on_surface,
+            );
+            galley.size().x + TOP_SETTINGS_ICON_WIDTH + 26.0
+        };
+        let studio_btn_w = action_width(studio_label);
+        let settings_btn_w = action_width(settings_label);
         let compute_right_w = |compact: bool| -> f32 {
             let loader_part = if bg_loading { 24.0 + 6.0 } else { 0.0 };
             let acct_part = 30.0 + 6.0;
             let edit_part = (if compact { 30.0 } else { edit_btn_w }) + 6.0;
             let studio_part = (if compact { 30.0 } else { studio_btn_w }) + 6.0;
-            let div_part = 2.0 + 6.0;
+            let settings_part = (if compact { 30.0 } else { settings_btn_w }) + 6.0;
+            let div_part = 6.0;
             let win_ctrls_part = 28.0 * 4.0 + 6.0 * 3.0;
-            (20.0 + loader_part + acct_part + edit_part + studio_part + div_part + win_ctrls_part)
+            (20.0 + loader_part + acct_part + edit_part + studio_part + settings_part + div_part + win_ctrls_part)
                 .ceil()
         };
 
@@ -2244,7 +2271,7 @@ impl M3eShellState {
         }
         self.search_pill_had_focus_last_frame = ctx.memory(|m| m.has_focus(edit_id));
 
-        // 3) Right Action Island flush-right: `[Loader?] [Account] [Edit & Pin] [M3E Studio] | [Fullscreen] [Min] [Max] [Close]`.
+        // 3) Right Action Island flush-right: `[Loader?] [Account] [Edit & Pin] [M3E Studio] [Settings] | [Fullscreen] [Min] [Max] [Close]`.
         crate::ui::classic::queue::child_no_advance(
             ui,
             UiBuilder::new()
@@ -2401,53 +2428,29 @@ impl M3eShellState {
                                 ui.ctx().request_repaint();
                             }
 
-                            let studio_clicked = if compact_actions {
-                                let (sr, sr_resp) =
-                                    ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-                                let mut sr_resp =
-                                    sr_resp.on_hover_cursor(CursorIcon::PointingHand);
-                                if !self.settings_open && !sr_resp.clicked() {
-                                    sr_resp = sr_resp.on_hover_text(i18n::m3e_text(
-                                        lang,
-                                        M3eTextKey::M3eSettings,
-                                    ));
-                                }
-                                let (bg, fg) = if self.settings_open {
-                                    (palette.primary_container, palette.on_primary_container)
-                                } else {
-                                    (palette.surface_container_high, palette.on_surface)
-                                };
-                                ui.painter().circle_filled(
-                                    sr.center(),
-                                    15.0,
-                                    mix_rgb(bg, fg, m3e_state_layer_alpha(&sr_resp)),
-                                );
-                                vector::paint_icon(
-                                    ui.painter(),
-                                    IconKey::Gear,
-                                    sr.center(),
-                                    14.0,
-                                    fg,
-                                );
-                                sr_resp.clicked()
-                            } else {
-                                m3e_pill_action_button(
-                                    ui,
-                                    i18n::m3e_text(lang, M3eTextKey::M3eSettings),
-                                    self.settings_open,
-                                    palette.primary_container,
-                                    palette.on_primary_container,
-                                    palette.surface_container_high,
-                                    palette.on_surface,
-                                    32.0,
-                                )
-                                .clicked()
-                            };
-                            if studio_clicked {
+                            let studio = top_settings_action(
+                                ui, palette, !compact_actions,
+                                studio_label, self.settings_open, true,
+                            );
+                            if studio.on_hover_text("M3E Studio (Ctrl+E)").clicked() {
                                 self.toggle_settings();
                                 ui.ctx().request_repaint();
                             }
 
+                            let settings_active = self.destination == M3eDestination::Settings
+                                && input.playlist_page.is_none()
+                                && input.artist_page.is_none();
+                            let settings = top_settings_action(
+                                ui, palette, !compact_actions,
+                                settings_label, settings_active, false,
+                            );
+                            let settings_tip = i18n::tr(lang, "Cài đặt (Ctrl+,)", "Settings (Ctrl+,)");
+                            if settings.on_hover_text(settings_tip).clicked() {
+                                self.open_full_settings();
+                                self.navigate_to(M3eDestination::Settings, classic, input, out);
+                                out.win_actions.toggle_fullscreen |= input.window_fullscreen;
+                                ui.ctx().request_repaint();
+                            }
                             ui.add_space(6.0);
 
                             render_window_ctrl_button(
@@ -2700,7 +2703,6 @@ impl M3eShellState {
             let decor_specs = super::decor_system::resolve_playbar_decor_specs(
                 left_host,
                 right_host,
-                classic.appearance.m3e.block_decor_mode,
                 classic.appearance.m3e.block_decor_seed,
                 palette,
             );
@@ -3868,8 +3870,7 @@ fn render_global_queue_body(
 ) -> bool {
     let list_id = Id::new("m3e_global_queue_list");
     let queue = &input.state.queue;
-    let gutter = super::focus::QUEUE_SCROLLBAR_GUTTER_PX;
-    let autoplay_w = (ui.available_width() - gutter).max(60.0);
+    let autoplay_w = ui.available_width().max(60.0);
     let mut needs_repaint = false;
     ui.allocate_ui_with_layout(
         vec2(autoplay_w, 28.0),
@@ -3936,10 +3937,9 @@ fn render_global_queue_body(
     queue_scroll_with_clean_bounds(
         ui,
         "m3e_global_queue_scroll",
-        queue.len(),
         palette.surface_container_low,
-        |ui, alpha| {
-            let row_w = (ui.available_width() - gutter).max(60.0);
+        |ui| {
+            let row_w = ui.available_width().max(60.0);
             let rows = rows(ui.cursor().top());
             for (idx, track) in queue.iter().enumerate() {
                 let (rect, _) =
@@ -3964,7 +3964,7 @@ fn render_global_queue_body(
                     actions,
                     open_external_url,
                 );
-                let painted = paint_queue_track_row(
+                let artist_clicked = paint_queue_track_row(
                     ui,
                     rect,
                     track,
@@ -3972,17 +3972,16 @@ fn render_global_queue_body(
                     ui.rect_contains_pointer(rect) || menu_active,
                     m3e_segmented_row_rounding(idx, queue.len(), rect.height(), active),
                     remove.as_ref(),
-                    Some(input.state.is_playing),
+                    input.state.is_playing,
+                    true,
                     input.artwork,
                     palette,
                     palette.surface_container_low,
-                    alpha(rect),
                     id,
                 );
-                needs_repaint |= painted.needs_repaint;
                 if remove.as_ref().is_some_and(egui::Response::clicked) {
                     actions.remove_queue_index = Some(idx);
-                } else if painted.artist_clicked {
+                } else if artist_clicked {
                     actions.open_artist_by_name =
                         Some((track.artist.clone(), track.permalink_url.clone()));
                 } else if row.clicked() && !menu_active {
@@ -4419,113 +4418,27 @@ pub(super) fn render_m3e_track_context_menu(
     true
 }
 
-const PAGE_DISSOLVE_ID: &str = "m3e_page_dissolve";
-type PageItemPaint = (std::ops::Range<usize>, Rect);
-
-struct PageDissolveItem {
-    ctx: egui::Context,
-    layer: egui::LayerId,
-    bounds: Rect,
-    start: usize,
-}
-
-impl Drop for PageDissolveItem {
-    fn drop(&mut self) {
-        let end = self.ctx.graphics_mut(|graphics| graphics.entry(self.layer).next_idx().0);
-        if self.start == end {
-            return;
-        }
-        self.ctx.data_mut(|data| {
-            data.get_temp_mut_or_default::<Vec<PageItemPaint>>(Id::new(PAGE_DISSOLVE_ID))
-                .push((self.start..end, self.bounds));
-        });
-    }
-}
-
-fn page_dissolve_item(ui: &Ui, bounds: Rect) -> Option<PageDissolveItem> {
-    let viewport = ui.ctx().data(|data| data.get_temp::<Rect>(Id::new(PAGE_DISSOLVE_ID)))?;
-    if !viewport.intersects(bounds)
-        || (bounds.top() >= viewport.top() + QUEUE_DISSOLVE_H
-            && bounds.bottom() <= viewport.bottom() - QUEUE_DISSOLVE_H)
-    {
-        return None;
-    }
-    let ctx = ui.ctx().clone();
-    let layer = ui.layer_id();
-    let start = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx().0);
-    Some(PageDissolveItem { ctx, layer, bounds, start })
-}
-
-fn m3e_page_scroll(ui: &mut Ui, id: &str, reset_scroll: bool, add_contents: impl FnOnce(&mut Ui)) {
-    use egui::layers::ShapeIdx;
-
+fn m3e_page_scroll(
+    ui: &mut Ui,
+    id: &str,
+    reset_scroll: bool,
+    background: Color32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
     ui.add_space(PLAYBAR_CONTENT_GAP_PX);
-    let viewport_top = ui.cursor().top();
-    let layer = ui.layer_id();
-    let ctx = ui.ctx().clone();
-    let key = Id::new(PAGE_DISSOLVE_ID);
-    let mut shape_indices = 0..0;
-    let mut rendered_offset = 0.0;
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
-    let scroll = m3e_vertical_scroll(ui, id, reset_scroll, |ui| {
-        let viewport = ui.clip_rect();
-        rendered_offset = (viewport_top - ui.cursor().top()).max(0.0);
-        ctx.data_mut(|data| data.insert_temp(key, viewport));
-        shape_indices.start = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx().0);
-        add_contents(ui);
-        shape_indices.end = ctx.graphics_mut(|graphics| graphics.entry(layer).next_idx().0);
-    });
+    let scroll = m3e_vertical_scroll(ui, id, reset_scroll, add_contents);
     ui.visuals_mut().clip_rect_margin = clip_margin;
-    let mut items = ctx.data_mut(|data| {
-        data.remove::<Rect>(key);
-        data.remove_temp::<Vec<PageItemPaint>>(key).unwrap_or_default()
-    });
-    items.sort_unstable_by_key(|(range, _)| range.start);
-    let mut items = items.into_iter().peekable();
-    let mut item = None;
-    let viewport = scroll.inner_rect.intersect(ui.clip_rect());
-    let can_scroll_up = rendered_offset > 1.0;
-    let can_scroll_down = rendered_offset + viewport.height() < scroll.content_size.y - 1.0;
-
-    // Fade page content in place so its existing clip, layer and hit targets stay intact.
-    ctx.graphics_mut(|graphics| {
-        let list = graphics.entry(layer);
-        for index in shape_indices {
-            if items.peek().is_some_and(|(range, _)| range.start == index) {
-                item = items.next();
-            }
-            list.mutate_shape(ShapeIdx(index), |entry| {
-                entry.clip_rect = entry.clip_rect.intersect(viewport);
-                if !(can_scroll_up || can_scroll_down) {
-                    return;
-                }
-                let mut bounds = item.as_ref().filter(|(range, _)| range.contains(&index))
-                    .map_or_else(|| entry.shape.visual_bounding_rect(), |(_, bounds)| *bounds);
-                // Use the visible portion of tall cards and section surfaces to avoid
-                // dissolving the entire card while the viewport is inside it.
-                if bounds.height() > QUEUE_DISSOLVE_H * 2.0 {
-                    bounds = bounds.intersect(viewport);
-                }
-                if !bounds.is_positive() {
-                    return;
-                }
-                let alpha = queue_row_symmetric_dissolve_alpha(
-                    bounds.top(), bounds.height(), viewport.top(), viewport.bottom(),
-                    can_scroll_up, can_scroll_down,
-                );
-                if alpha < 1.0 {
-                    egui::epaint::shape_transform::adjust_colors(&mut entry.shape, move |color| {
-                        if *color != Color32::PLACEHOLDER {
-                            *color = crate::ui::color::lerp_color(Color32::TRANSPARENT, *color, alpha);
-                        }
-                    });
-                }
-            });
-        }
-    });
+    paint_scroll_edge_fades(
+        ui.painter(),
+        scroll.inner_rect,
+        background,
+        30.0,
+        false,
+        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
+    );
 }
-
 fn m3e_page_content_margin(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::new()
         .inner_margin(Margin::symmetric(22, 0))
@@ -4743,7 +4656,7 @@ fn render_home_tab(
     }
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
-    m3e_page_scroll(ui, "m3e_home_scroll", reset_scroll, |ui| {
+    m3e_page_scroll(ui, "m3e_home_scroll", reset_scroll, palette.bg_base, |ui| {
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 16.0;
 
@@ -5282,7 +5195,6 @@ fn render_home_single_tracks_grid(
         if !ui.is_rect_visible(row_rect) {
             continue;
         }
-        let _dissolve = page_dissolve_item(ui, row_rect);
         let cells: [Option<Rect>; 2] = if two_cols {
             let (l, r) = split_two_column_row(row_rect, gap);
             [Some(l), Some(r)]
@@ -5506,7 +5418,6 @@ fn render_m3e_shelf_card(
             if !ui.is_rect_visible(cell_rect) {
                 return;
             }
-            let _dissolve = page_dissolve_item(ui, cell_rect);
             ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
 
             if let Some((drag, list_id, drag_idx, track)) = drag_source {
@@ -5783,7 +5694,7 @@ fn render_explore_tab(
     open_external_url: &mut Option<String>,
 ) -> bool {
     let mut needs_repaint = false;
-    m3e_page_scroll(ui, "m3e_explore_scroll", reset_scroll, |ui| {
+    m3e_page_scroll(ui, "m3e_explore_scroll", reset_scroll, palette.bg_base, |ui| {
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -5901,7 +5812,6 @@ fn render_explore_tab(
                                 ui.add_space(6.0);
                                 continue;
                             }
-                            let _dissolve = page_dissolve_item(ui, full_row_rect);
                             let (left_rect, right_rect) =
                                 split_two_column_row(full_row_rect, gap);
                             for (col, cell_rect) in [left_rect, right_rect].into_iter().enumerate() {
@@ -6352,7 +6262,7 @@ fn render_search_tab(
 ) {
     let since = crate::ui::arrive::group(ui, "m3e_search_group");
 
-    m3e_page_scroll(ui, "m3e_search_scroll", reset_scroll, |ui| {
+    m3e_page_scroll(ui, "m3e_search_scroll", reset_scroll, palette.bg_base, |ui| {
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6600,7 +6510,7 @@ fn render_library_tab(
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
-    m3e_page_scroll(ui, "m3e_library_scroll", reset_scroll, |ui| {
+    m3e_page_scroll(ui, "m3e_library_scroll", reset_scroll, palette.bg_base, |ui| {
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6829,7 +6739,7 @@ fn render_playlist_detail_view(
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_pl_detail", page.playlist.id));
-    m3e_page_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, |ui| {
+    m3e_page_scroll(ui, "m3e_pl_detail_scroll", reset_scroll, palette.bg_base, |ui| {
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -6961,7 +6871,7 @@ fn render_artist_detail_view(
     open_external_url: &mut Option<String>,
 ) {
     let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
-    m3e_page_scroll(ui, "m3e_art_detail_scroll", reset_scroll, |ui| {
+    m3e_page_scroll(ui, "m3e_art_detail_scroll", reset_scroll, palette.bg_base, |ui| {
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -7124,7 +7034,6 @@ fn render_spacious_track_rows(
         if !ui.is_rect_visible(row_rect) {
             return;
         }
-        let _dissolve = page_dissolve_item(ui, row_rect);
         let bg = if is_active {
             palette.secondary_container
         } else if resp.hovered() {
@@ -7323,7 +7232,6 @@ fn render_playlist_rows(
         if !ui.is_rect_visible(row_rect) {
             return;
         }
-        let _dissolve = page_dissolve_item(ui, row_rect);
         let thumb_rect = Rect::from_center_size(
             pos2(row_rect.left() + 26.0, row_rect.center().y),
             vec2(40.0, 40.0),
@@ -7424,7 +7332,6 @@ fn render_artist_rows(
         if !ui.is_rect_visible(row_rect) {
             return;
         }
-        let _dissolve = page_dissolve_item(ui, row_rect);
         if resp.hovered() {
             ui.painter().rect_filled(
                 row_rect,
@@ -7743,6 +7650,48 @@ pub fn render_m3e_loading_skeleton(
             palette,
         );
     }
+}
+
+const TOP_SETTINGS_ICON_WIDTH: f32 = 20.0;
+
+fn top_settings_action(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    show_label: bool,
+    label: &str,
+    active: bool,
+    studio: bool,
+) -> egui::Response {
+    let (bg, fg) = if active {
+        (palette.primary_container, palette.on_primary_container)
+    } else {
+        (palette.surface_container_high, palette.on_surface)
+    };
+    let galley = show_label.then(|| {
+        ui.painter().layout_no_wrap(label.to_owned(), font_medium(ui.ctx(), 12.5), fg)
+    });
+    let size = galley.as_ref().map_or(vec2(30.0, 30.0), |text| {
+        vec2(text.size().x + TOP_SETTINGS_ICON_WIDTH + 26.0, 32.0)
+    });
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    painter.rect_filled(rect, size.y * 0.5, mix_rgb(bg, fg, m3e_state_layer_alpha(&response)));
+    let mut icon_center = rect.center();
+    if let Some(text) = galley {
+        icon_center.x = rect.left() + 20.0;
+        painter.galley(pos2(rect.left() + 13.0 + TOP_SETTINGS_ICON_WIDTH, rect.center().y - text.size().y * 0.5), text, fg);
+    }
+    if studio {
+        for (y, knob_x) in [(-4.0, -2.0), (0.0, 3.0), (4.0, -1.0)] {
+            let center = icon_center + vec2(0.0, y);
+            painter.line_segment([center - vec2(6.0, 0.0), center + vec2(6.0, 0.0)], Stroke::new(1.0_f32, fg));
+            painter.circle_filled(center + vec2(knob_x, 0.0), 1.7, fg);
+        }
+    } else {
+        vector::paint_icon(painter, IconKey::Gear, icon_center, 14.0, fg);
+    }
+    response
 }
 
 #[derive(Clone, Copy)]
@@ -9021,6 +8970,46 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_studio_and_settings_open_separate_destinations() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.shell.toggle_queue_drawer();
+        let (frame, _) = h.step(&ctx, screen, 0.0, Vec::new(), false);
+        let action_center = |label| {
+            frame.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text() == label && text.pos.y < TOP_BAR_H =>
+                    Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).expect(label)
+        };
+        let studio = action_center("M3E Studio");
+        let settings = action_center(M3eDestination::Settings.label(h.classic.appearance.language));
+        assert!(studio.x < settings.x);
+        assert_eq!(studio.y, settings.y);
+        h.click(&ctx, screen, studio, 0.05);
+        assert!(h.shell.is_settings_open());
+        assert!(!h.shell.is_queue_open());
+        assert_eq!(h.shell.destination, M3eDestination::Home);
+        h.click(&ctx, screen, settings, 0.1);
+        assert!(!h.shell.is_settings_open());
+        assert_eq!(h.shell.destination, M3eDestination::Settings);
+        assert!(!h.shell.toggle_full_settings(false));
+        assert_eq!(h.shell.destination, M3eDestination::Home);
+        assert!(h.shell.toggle_full_settings(false));
+        assert_eq!(h.shell.destination, M3eDestination::Settings);
+        h.shell.toggle_focus();
+        assert!(h.shell.toggle_full_settings(false));
+        assert!(!h.shell.is_focus_open());
+        assert_eq!(h.shell.destination, M3eDestination::Settings);
+        assert!(h.shell.toggle_full_settings(true));
+        assert_eq!(h.shell.destination, M3eDestination::Settings);
+        assert!(!h.shell.toggle_full_settings(false));
+        assert_eq!(h.shell.destination, M3eDestination::Home);
+    }
+
+    #[test]
     fn drawers_do_not_overlap_top_chrome_or_mini_dock_and_are_mutually_exclusive() {
         let mut h = TestShellHarness::new(M3eDestination::Home);
         let ctx = egui::Context::default();
@@ -9098,7 +9087,7 @@ mod tests {
         let _ = h.step(&ctx, s_1920, 0.048, Vec::new(), true);
         let w_1920 = h.shell.last_right_island_rect().width();
 
-        assert!(w_1280 > 180.0 && w_1920 < 480.0, "w_1280={w_1280}, w_1920={w_1920}");
+        assert!(w_1280 > 180.0 && w_1920 < 540.0, "w_1280={w_1280}, w_1920={w_1920}");
         assert!(
             (w_1920 - w_1280).abs() < 2.0,
             "right island stretched on maximize: 1280={w_1280} vs 1920={w_1920}"
@@ -9740,7 +9729,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_lists_reserve_scrollbar_right_gutter_from_timestamps_and_remove_buttons() {
+    fn queue_timestamps_keep_clear_of_the_floating_scrollbar() {
         let mut h = TestShellHarness::new(M3eDestination::Home);
         let mut tracks = Vec::new();
         for i in 0..16 {
@@ -9792,9 +9781,9 @@ mod tests {
         let dur_rects = collect_text_rects(&full.shapes, "51:59");
         assert!(!dur_rects.is_empty());
         for dr in dur_rects {
-            // Queue sheet body right is drawer_rect.right() - 14.0; gutter adds another 14.0 px.
+            // The sheet body has 14 points of edge padding and the timestamp has 16.
             assert!(
-                dr.right() <= drawer_rect.right() - 14.0 - super::super::focus::QUEUE_SCROLLBAR_GUTTER_PX + 1.0,
+                dr.right() <= drawer_rect.right() - 14.0 - 16.0 + 1.0,
                 "Queue Sheet timestamp overlapped scrollbar gutter: dr={dr:?}, drawer={drawer_rect:?}"
             );
         }
@@ -9811,7 +9800,7 @@ mod tests {
         let focus_body_right = screen.right() - 28.0 - 14.0;
         for dr in dur_rects_focus {
             assert!(
-                dr.right() <= focus_body_right - super::super::focus::QUEUE_SCROLLBAR_GUTTER_PX + 1.0,
+                dr.right() <= focus_body_right - 16.0 + 1.0,
                 "Focus Up Next timestamp overlapped scrollbar gutter: dr={dr:?}, body_right={focus_body_right}"
             );
         }
@@ -12699,6 +12688,43 @@ mod tests {
             find_label_center(&cs.shape, "Open Full Settings", &mut btn_pos);
         }
         let btn_pos = btn_pos.expect("Open Full Settings button in Quick Studio");
+        let pal = *h.shell.palette_cache.current();
+        let fades = |frame: &egui::FullOutput| {
+            frame.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Mesh(mesh) if mesh.vertices.len() == 4
+                    && mesh.vertices[0].color == pal.surface_container_low
+                    && mesh.vertices[2].color == Color32::TRANSPARENT =>
+                {
+                    Some(mesh.vertices[2].pos.y > mesh.vertices[0].pos.y)
+                }
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(fades(&frame), [false], "only the bottom edge fades at the top of Studio");
+
+        t += 0.016;
+        let _ = h.step(&ctx, screen, t, vec![
+            egui::Event::PointerMoved(btn_pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -120.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ], false);
+        t += 0.2;
+        let (scrolled, _) = h.step(&ctx, screen, t, Vec::new(), false);
+        assert_eq!(fades(&scrolled), [true, false]);
+
+        t += 0.016;
+        let _ = h.step(&ctx, screen, t, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 600.0),
+            modifiers: egui::Modifiers::NONE,
+        }], false);
+        for _ in 0..20 {
+            t += 0.016;
+            let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        }
 
         t += 0.05;
         let _ = h.click(&ctx, screen, btn_pos, t);
@@ -13038,19 +13064,19 @@ mod tests {
                 assert_eq!(bar.width(), screen.width());
             }
             let bottom_cap = frame.shapes.iter().find_map(|entry| match &entry.shape {
-                Shape::Rect(cap) if cap.rect.height() == 2.0 && cap.rect.width() > 100.0
+                Shape::Rect(cap) if cap.rect.height() == 3.5 && cap.rect.width() > 100.0
                     && drawer.contains_rect(cap.rect) && cap.rect.center().y > drawer.center().y =>
                 {
                     Some(cap.rect.bottom())
                 }
                 _ => None,
             }).expect("opaque bottom cap for the queue viewport");
-            assert!((drawer.bottom() - bottom_cap - 12.0).abs() < 0.5, "{style:?}");
+            assert!((drawer.bottom() - bottom_cap - 10.5).abs() < 0.5, "{style:?}");
         }
     }
 
     #[test]
-    fn page_scroll_clips_at_equal_playbar_and_top_bar_gaps_and_dissolves_items() {
+    fn page_scroll_keeps_items_opaque_and_paints_one_bottom_gradient() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 500.0));
         let color = Color32::from_rgb(120, 150, 180);
@@ -13066,12 +13092,11 @@ mod tests {
                 let mut state = egui::scroll_area::State::default();
                 state.offset.y = 55.0;
                 state.store(ctx, ui.make_persistent_id(Id::new("test_page_scroll")));
-                m3e_page_scroll(ui, "test_page_scroll", false, |ui| {
+                m3e_page_scroll(ui, "test_page_scroll", false, Color32::BLACK, |ui| {
                     let (_, space) = ui.allocate_space(vec2(200.0, 900.0));
                     assert!((space.top() - top + 55.0).abs() < 0.01);
                     for y in [top + 12.0, (top + bottom) * 0.5, bottom - 12.0] {
                         let item = Rect::from_center_size(pos2(110.0, y), vec2(100.0, 40.0));
-                        let _dissolve = page_dissolve_item(ui, item);
                         ui.painter().rect_filled(item, 0, color);
                         ui.painter().rect_filled(item.shrink(4.0).translate(vec2(4.0, 6.0)), 0, color);
                     }
@@ -13087,8 +13112,16 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(paints.len(), 6);
-        assert!(paints[0] > 0 && paints[0] < 255);
-        assert_eq!(paints, [paints[0], paints[0], 255, 255, paints[0], paints[0]]);
+        assert_eq!(paints, [255; 6]);
+        let fades: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Mesh(mesh) if mesh.vertices.len() == 4 => Some(mesh),
+            _ => None,
+        }).collect();
+        let [fade] = fades.as_slice() else { panic!("expected one bottom gradient") };
+        assert!((fade.vertices[0].pos.y - (bottom - 2.0)).abs() < 0.01);
+        assert!((fade.vertices[3].pos.y - (bottom - 30.0)).abs() < 0.01);
+        assert_eq!(fade.vertices[0].color, Color32::BLACK);
+        assert_eq!(fade.vertices[3].color, Color32::TRANSPARENT);
         let bar = compute_floating_playbar_rect(screen, style);
         assert_eq!(bar.top() - bottom, top - TOP_BAR_H);
     }

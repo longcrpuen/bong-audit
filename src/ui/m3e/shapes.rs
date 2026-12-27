@@ -1,6 +1,6 @@
-//! Curated Android 16 Material 3 Expressive (M3E) 160-point resampled shape engine (Wave UI-1d..2c).
+//! Curated Android 16 Material 3 Expressive (M3E) 192-point resampled shape engine (Wave UI-1d..2c).
 //!
-//! Every shape is precomputed once into a static 160-point unit polygon with:
+//! Every shape is precomputed once into a static 192-point unit polygon with:
 //! - Zero sharp corners
 //! - Consistent clockwise screen-space winding (`signed_area > 0`)
 //! - Aligned 12 o'clock starting phase (`index 0` at `-PI / 2`)
@@ -754,7 +754,7 @@ impl M3eShapeKind {
 /// Selects polygon vertex LOD (`48` / `96` / `192`) from the shape's pixel extent.
 #[inline]
 pub(crate) fn polygon_lod_points(max_dim_px: f32) -> usize {
-    if max_dim_px < 48.0 {
+    if max_dim_px <= 96.0 {
         48
     } else if max_dim_px < 140.0 {
         96
@@ -1733,292 +1733,6 @@ pub fn paint_m3e_backdrop(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SubmergedCacheKey {
-    width: u32,
-    height: u32,
-    rounding: CornerRadius,
-    shape: SubmergedShape,
-    layer: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum SubmergedShape {
-    Today,
-    Week,
-    Streak,
-    Tracks,
-    Heatmap,
-    Note,
-}
-
-thread_local! {
-    static SUBMERGED_LRU: RefCell<BoundedMeshLru<SubmergedCacheKey, 64>> =
-        RefCell::new(BoundedMeshLru::new());
-}
-
-/// Evaluates normalized top-edge Y (`0.0 = top`, `1.0 = bottom`) of a smooth cubic-Bézier
-/// submerged wave crest across `u` in `0.0..=1.0`.
-fn submerged_wave_crest_y(crest: [f32; 4], layer: u8, u: f32) -> f32 {
-    let shift = if layer == 0 { 0.0_f32 } else { 0.11_f32 };
-    let [y0, y1, y2, y3] = crest;
-    let cb = CubicBezier {
-        p0: [0.0, (y0 + shift).clamp(0.18, 0.88)],
-        p1: [0.34, (y1 + shift).clamp(0.18, 0.88)],
-        p2: [0.66, (y2 + shift).clamp(0.18, 0.88)],
-        p3: [1.0, (y3 + shift).clamp(0.18, 0.88)],
-    };
-    cb.eval(u.clamp(0.0, 1.0))[1]
-}
-
-fn build_submerged_wave_mesh(
-    w: f32,
-    h: f32,
-    corner_radius: CornerRadius,
-    crest: [f32; 4],
-    layer: u8,
-) -> ClippedMeshParts {
-    let local_rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
-    let clip_rect = local_rect.shrink(0.5);
-    let segs = 40usize;
-    let mut raw = Vec::with_capacity(segs + 24);
-    let mut max_crest_y = clip_rect.top();
-    for i in 0..=segs {
-        let u = i as f32 / segs as f32;
-        let x = clip_rect.left() + clip_rect.width() * u;
-        let y = clip_rect.top() + clip_rect.height() * submerged_wave_crest_y(crest, layer, u);
-        max_crest_y = max_crest_y.max(y);
-        raw.push(pos2(x, y));
-    }
-    let first_crest_y = raw[0].y;
-    let last_crest_y = raw[raw.len() - 1].y;
-    // Trace bottom-right and bottom-left rounded corners only below the crest endpoints
-    // so short tiles with large corner radii never fold upward.
-    let r_se = f32::from(corner_radius.se)
-        .min(clip_rect.width() * 0.5)
-        .min(clip_rect.height() * 0.5);
-    let r_sw = f32::from(corner_radius.sw)
-        .min(clip_rect.width() * 0.5)
-        .min(clip_rect.height() * 0.5);
-    let se_c = pos2(clip_rect.right() - r_se, clip_rect.bottom() - r_se);
-    let se_start_a = if r_se > 1e-3 && last_crest_y > se_c.y {
-        ((last_crest_y - se_c.y) / r_se).clamp(0.0, 1.0).asin()
-    } else {
-        0.0
-    };
-    for s in 0..=8 {
-        let a = se_start_a + (FRAC_PI_2 - se_start_a) * (s as f32 / 8.0);
-        raw.push(pos2(se_c.x + r_se * a.cos(), se_c.y + r_se * a.sin()));
-    }
-    let sw_c = pos2(clip_rect.left() + r_sw, clip_rect.bottom() - r_sw);
-    let sw_end_a = if r_sw > 1e-3 && first_crest_y > sw_c.y {
-        PI - ((first_crest_y - sw_c.y) / r_sw).clamp(0.0, 1.0).asin()
-    } else {
-        PI
-    };
-    for s in 0..=8 {
-        let a = FRAC_PI_2 + (sw_end_a - FRAC_PI_2) * (s as f32 / 8.0);
-        raw.push(pos2(sw_c.x + r_sw * a.cos(), sw_c.y + r_sw * a.sin()));
-    }
-    // Keep fan center strictly inside the lower wave body and clip_rect.
-    let center_y = ((max_crest_y + clip_rect.bottom()) * 0.5)
-        .clamp(clip_rect.top() + 2.0, clip_rect.bottom() - 2.0);
-    let center = pos2(clip_rect.center().x, center_y);
-    let mut boundary = Vec::with_capacity(raw.len());
-    for pt in raw {
-        if rounded_rect_sdf_per_corner(clip_rect, corner_radius, pt) <= 0.0 {
-            boundary.push(pt);
-        } else {
-            let mut lo = 0.0_f32;
-            let mut hi = 1.0_f32;
-            for _ in 0..10 {
-                let mid = 0.5 * (lo + hi);
-                let probe = center + (pt - center) * mid;
-                if rounded_rect_sdf_per_corner(clip_rect, corner_radius, probe) <= 0.0 {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            boundary.push(center + (pt - center) * lo);
-        }
-    }
-    finalize_clipped_boundary(clip_rect, corner_radius, center, &boundary)
-}
-
-fn submerged_subject_rect(rect: Rect, inset: bool) -> Rect {
-    // Lock 1:1 square aspect ratio anchored off-corner for bottom-right bleed.
-    let side = rect
-        .height()
-        .max(rect.width() * 0.72)
-        .clamp(rect.height() * 0.88, rect.height() * 1.28);
-    let origin = pos2(rect.right() - side * 0.76, rect.bottom() - side * 0.82);
-    let subject = Rect::from_min_size(origin, Vec2::splat(side));
-    if inset {
-        Rect::from_center_size(subject.center(), Vec2::splat(side * 0.80))
-    } else {
-        subject
-    }
-}
-
-fn build_submerged_subject_mesh(
-    rect: Rect,
-    rounding: CornerRadius,
-    start: [f32; 2],
-    curves: &[[[f32; 2]; 3]],
-    inset: bool,
-) -> ClippedMeshParts {
-    let subject = submerged_subject_rect(rect, inset);
-    let inner = rect.shrink(0.5);
-    let mut boundary = Vec::with_capacity(curves.len() * 8);
-    let mut p0 = start;
-    for &[p1, p2, p3] in curves {
-        let curve = CubicBezier { p0, p1, p2, p3 };
-        for step in 0..8 {
-            let [x, y] = curve.eval(step as f32 / 8.0);
-            let point = subject.min + subject.size() * vec2(x, y);
-            boundary.push(
-                if rounded_rect_sdf_per_corner(inner, rounding, point) <= 0.0 {
-                    point
-                } else {
-                    clamp_inside_rounded_rect_per_corner(inner, rounding, point)
-                },
-            );
-        }
-        p0 = p3;
-    }
-    let center = clamp_inside_rounded_rect_per_corner(inner, rounding, subject.center());
-    finalize_clipped_boundary(inner, rounding, center, &boundary)
-}
-
-fn build_submerged_mesh(
-    size: Vec2,
-    rounding: CornerRadius,
-    shape: SubmergedShape,
-    layer: u8,
-) -> ClippedMeshParts {
-    use SubmergedShape::*;
-    let (start, curves): (_, &[_]) = match shape {
-        Today if layer == 0 => (
-            [0.55, 0.06],
-            &[
-                [[0.83, 0.06], [1.03, 0.28], [1.03, 0.55]],
-                [[1.03, 0.82], [0.83, 1.04], [0.55, 1.04]],
-                [[0.27, 1.04], [0.07, 0.82], [0.07, 0.55]],
-                [[0.07, 0.28], [0.27, 0.06], [0.55, 0.06]],
-            ],
-        ),
-        Today => (
-            [0.49, 0.30],
-            &[
-                [[0.49, 0.21], [0.62, 0.21], [0.62, 0.30]],
-                [[0.62, 0.39], [0.62, 0.45], [0.62, 0.49]],
-                [[0.67, 0.51], [0.74, 0.56], [0.80, 0.60]],
-                [[0.88, 0.65], [0.81, 0.76], [0.73, 0.71]],
-                [[0.66, 0.67], [0.59, 0.63], [0.54, 0.60]],
-                [[0.50, 0.57], [0.49, 0.54], [0.49, 0.50]],
-                [[0.49, 0.43], [0.49, 0.37], [0.49, 0.30]],
-            ],
-        ),
-        Week => (
-            [0.05, 0.68],
-            &[
-                [[0.05, 0.43], [0.12, 0.42], [0.20, 0.42]],
-                [[0.29, 0.42], [0.29, 0.60], [0.34, 0.60]],
-                [[0.43, 0.60], [0.31, 0.05], [0.53, 0.05]],
-                [[0.74, 0.05], [0.62, 0.57], [0.70, 0.57]],
-                [[0.76, 0.57], [0.73, 0.30], [0.87, 0.30]],
-                [[1.02, 0.30], [1.03, 0.49], [1.03, 0.64]],
-                [[1.03, 0.89], [0.91, 1.03], [0.78, 0.98]],
-                [[0.68, 0.94], [0.68, 0.81], [0.63, 0.81]],
-                [[0.57, 0.81], [0.57, 1.02], [0.43, 1.02]],
-                [[0.32, 1.02], [0.32, 0.81], [0.26, 0.81]],
-                [[0.20, 0.81], [0.24, 0.94], [0.15, 0.93]],
-                [[0.08, 0.92], [0.05, 0.81], [0.05, 0.68]],
-            ],
-        ),
-        Streak => (
-            [0.71, 0.06],
-            &[
-                [[0.76, 0.03], [0.74, 0.14], [0.77, 0.22]],
-                [[0.83, 0.41], [1.02, 0.53], [1.02, 0.74]],
-                [[1.02, 0.93], [0.84, 1.04], [0.56, 1.04]],
-                [[0.29, 1.04], [0.09, 0.96], [0.09, 0.75]],
-                [[0.09, 0.62], [0.22, 0.42], [0.31, 0.37]],
-                [[0.42, 0.30], [0.25, 0.58], [0.40, 0.55]],
-                [[0.51, 0.53], [0.46, 0.22], [0.71, 0.06]],
-            ],
-        ),
-        Tracks => (
-            [0.53, 0.13],
-            &[
-                [[0.53, 0.02], [0.65, 0.01], [0.72, 0.08]],
-                [[0.80, 0.16], [0.89, 0.22], [0.98, 0.25]],
-                [[1.07, 0.28], [1.05, 0.44], [0.94, 0.43]],
-                [[0.86, 0.42], [0.77, 0.38], [0.71, 0.34]],
-                [[0.71, 0.51], [0.71, 0.66], [0.71, 0.77]],
-                [[0.71, 0.94], [0.53, 1.04], [0.32, 1.04]],
-                [[0.12, 1.04], [0.04, 0.96], [0.04, 0.82]],
-                [[0.04, 0.65], [0.26, 0.54], [0.53, 0.59]],
-                [[0.53, 0.47], [0.53, 0.27], [0.53, 0.13]],
-            ],
-        ),
-        Heatmap => {
-            return build_submerged_wave_mesh(
-                size.x,
-                size.y,
-                rounding,
-                [0.48, 0.71, 0.18, 0.36],
-                layer,
-            );
-        }
-        Note => {
-            return build_submerged_wave_mesh(
-                size.x,
-                size.y,
-                rounding,
-                [0.88, 0.98, 0.88, 0.25],
-                layer,
-            );
-        }
-    };
-    let rect = Rect::from_min_size(Pos2::ZERO, size);
-    build_submerged_subject_mesh(rect, rounding, start, curves, layer == 1 && shape != Today)
-}
-
-/// Paints a two-tone watermark with rounded-rectangle SDF clipping and cached AA geometry.
-pub(super) fn paint_submerged_shape(
-    painter: &Painter,
-    card_rect: Rect,
-    corner_radius: CornerRadius,
-    shape: SubmergedShape,
-    back_fill: Color32,
-    front_fill: Color32,
-) {
-    if card_rect.width() <= 6.0 || card_rect.height() <= 6.0 {
-        return;
-    }
-    for (layer, fill) in [(0_u8, back_fill), (1_u8, front_fill)] {
-        if fill == Color32::TRANSPARENT {
-            continue;
-        }
-        let key = SubmergedCacheKey {
-            width: card_rect.width().to_bits(),
-            height: card_rect.height().to_bits(),
-            rounding: corner_radius,
-            shape,
-            layer,
-        };
-        SUBMERGED_LRU.with(|cell| {
-            let mut lru = cell.borrow_mut();
-            let cached = lru.get_or_build(key, || {
-                build_submerged_mesh(card_rect.size(), corner_radius, shape, layer)
-            });
-            emit_cached_clipped_mesh(painter, card_rect.min, cached, fill);
-        });
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SculptedPlaybarCacheKey {
     w_q: i32,
     h_q: i32,
@@ -2475,6 +2189,7 @@ fn cached_shape_triangles_192() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
 }
 
 /// Signed distance to a rounded rectangle with per-corner radii (`<= 0.0` strictly inside).
+#[cfg(test)]
 #[inline]
 pub fn rounded_rect_sdf_per_corner(rect: Rect, rounding: CornerRadius, p: Pos2) -> f32 {
     let half = rect.size() * 0.5;
@@ -2711,14 +2426,17 @@ fn build_clipped_mesh_geometry(
     let local_clip = Rect::from_min_size(Pos2::ZERO, clip_rect.size());
     let center = shape_rect.center() - clip_rect.min.to_vec2();
     let half = shape_rect.size() * 0.5;
-    let poly = rotate_polygon(kind.polygon(), rotation_rad);
+    let (sin, cos) = rotation_rad.sin_cos();
     let lod = polygon_lod_points(shape_rect.width().max(shape_rect.height()));
     let stride = (SHAPE_POINTS / lod).max(1);
-    let boundary = poly
+    let boundary = kind.polygon()
         .points
         .iter()
         .step_by(stride)
-        .map(|&[x, y]| center + vec2(x * half.x, y * half.y))
+        .map(|&[x, y]| {
+            let rotated = vec2(x * cos - y * sin, x * sin + y * cos);
+            center + rotated * half
+        })
         .collect();
     let clip = rounded_rect(
         local_clip,
@@ -3084,33 +2802,30 @@ fn paint_rounded_capsule(
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+fn cached_four_point_star() -> &'static [Vec2; 32] {
+    static STAR: OnceLock<[Vec2; 32]> = OnceLock::new();
+    STAR.get_or_init(|| {
+        let tips = [vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0)];
+        let controls = [vec2(0.24, -0.24), vec2(0.24, 0.24), vec2(-0.24, 0.24), vec2(-0.24, -0.24)];
+        let curves: [CubicBezier; 4] = std::array::from_fn(|seg| {
+            let p0 = tips[seg];
+            let p3 = tips[(seg + 1) % 4];
+            let control = controls[seg];
+            CubicBezier {
+                p0: [p0.x, p0.y],
+                p1: (p0 + (control - p0) * 0.72).into(),
+                p2: (p3 + (control - p3) * 0.72).into(),
+                p3: [p3.x, p3.y],
+            }
+        });
+        std::array::from_fn(|i| curves[i / 8].eval((i % 8) as f32 / 8.0).into())
+    })
+}
+
 fn paint_four_point_star(painter: &Painter, star_c: Pos2, sr: f32, star_color: Color32) {
-    let si = sr * 0.24;
-    let tips = [
-        pos2(star_c.x, star_c.y - sr),
-        pos2(star_c.x + sr, star_c.y),
-        pos2(star_c.x, star_c.y + sr),
-        pos2(star_c.x - sr, star_c.y),
-    ];
-    let mut ring = Vec::with_capacity(32);
-    for seg in 0..4usize {
-        let p0 = tips[seg];
-        let p3 = tips[(seg + 1) % 4];
-        let ctrl = pos2(
-            star_c.x + (if seg == 0 || seg == 1 { si } else { -si }),
-            star_c.y + (if seg == 1 || seg == 2 { si } else { -si }),
-        );
-        let cb = CubicBezier {
-            p0: [p0.x, p0.y],
-            p1: [p0.x + (ctrl.x - p0.x) * 0.72, p0.y + (ctrl.y - p0.y) * 0.72],
-            p2: [p3.x + (ctrl.x - p3.x) * 0.72, p3.y + (ctrl.y - p3.y) * 0.72],
-            p3: [p3.x, p3.y],
-        };
-        for s in 0..8usize {
-            let pt = cb.eval(s as f32 / 8.0);
-            ring.push(pos2(pt[0], pt[1]));
-        }
-    }
+    let stride = if sr <= 48.0 { 2 } else { 1 };
+    let ring: Vec<_> = cached_four_point_star().iter().step_by(stride)
+        .map(|&point| star_c + point * sr).collect();
     let rn = ring.len();
     let mut star_mesh = Mesh::default();
     star_mesh.vertices.reserve(2 * rn + 1);
@@ -4720,14 +4435,29 @@ mod tests {
         let star_meshes = out
             .shapes
             .iter()
-            .filter(|c| matches!(&c.shape, Shape::Mesh(m) if m.vertices.len() == 65 && m.indices.len() == 288))
+            .filter(|c| matches!(&c.shape, Shape::Mesh(m) if m.vertices.len() == 33 && m.indices.len() == 144))
             .count();
-        assert_eq!(star_meshes, 2, "night sparkles must render as 2 65-vertex AA-feathered cubic Meshes");
+        assert_eq!(star_meshes, 2, "night sparkles must render as 2 33-vertex AA-feathered cubic meshes");
         let has_concave_path_8 = out.shapes.iter().any(|c| match &c.shape {
             Shape::Path(p) => p.points.len() == 8 && p.fill != Color32::TRANSPARENT,
             _ => false,
         });
         assert!(!has_concave_path_8, "must never pass 8-vertex concave star to convex_polygon");
+    }
+
+    #[test]
+    fn official_polygon_cache_matches_unit_geometry() {
+        for kind in OFFICIAL_M3E_SHAPES {
+            assert!(std::ptr::eq(kind.polygon(), kind.polygon()));
+            assert_eq!(*kind.polygon(), build_shape_polygon(kind));
+        }
+        assert_eq!(polygon_lod_points(96.0), 48);
+        assert_eq!(polygon_lod_points(240.0), SHAPE_POINTS);
+        let star = cached_four_point_star();
+        assert!(std::ptr::eq(star, cached_four_point_star()));
+        assert_eq!([star[0], star[8], star[16], star[24]], [
+            vec2(0.0, -1.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0),
+        ]);
     }
 
     #[test]
@@ -4852,28 +4582,5 @@ mod tests {
         assert!((c_bot - c_top) > (pinch_bot - pinch_top) + 12.0, "expected distinct pinch waist");
         assert!(shuf_top <= 4.0 && shuf_bot >= h - 4.0, "Shuffle/Repeat must fit inside central swell: top={shuf_top}, bot={shuf_bot}");
         assert!(8.0 - shuf_top >= 4.0 && shuf_bot - (h - 8.0) >= 4.0, "expected >= 4px margin around transport controls");
-
-        // Verify both solid and feather vertices stay clipped on short/narrow/wide rounded tiles.
-        for (tw, th, r) in [(84.0_f32, 30.0_f32, 18_u8), (96.0, 180.0, 22), (180.0, 96.0, 22), (260.0, 180.0, 32)] {
-            let cr = CornerRadius::same(r);
-            let size = vec2(tw, th);
-            let rect = Rect::from_min_size(Pos2::ZERO, size);
-            let base_subj = submerged_subject_rect(rect, false);
-            let inset_subj = submerged_subject_rect(rect, true);
-            assert!((base_subj.width() - base_subj.height()).abs() < 1e-3, "subject must lock 1:1 aspect ratio");
-            assert!((inset_subj.width() - inset_subj.height()).abs() < 1e-3, "inset subject must lock 1:1 aspect ratio");
-            assert!((base_subj.center() - inset_subj.center()).length() < 1e-3, "inset layer must stay concentric");
-            assert!(base_subj.right() > rect.right() && base_subj.bottom() > rect.bottom(), "subject must bleed past bottom-right");
-            for shape in [SubmergedShape::Today, SubmergedShape::Week, SubmergedShape::Streak, SubmergedShape::Tracks, SubmergedShape::Heatmap, SubmergedShape::Note] {
-                for layer in 0..2u8 {
-                    let (rel_pts, feather, center, tris) = build_submerged_mesh(size, cr, shape, layer);
-                    assert!(!tris.is_empty());
-                    for &[x, y] in rel_pts.iter().chain(&feather).chain(&center) {
-                        let sdf = rounded_rect_sdf_per_corner(rect, cr, pos2(x + 0.5, y + 0.5));
-                        assert!(sdf <= 0.01, "{shape:?} layer={layer} escaped clip by {sdf}");
-                    }
-                }
-            }
-        }
     }
 }

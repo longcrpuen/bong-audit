@@ -1,5 +1,5 @@
 //! Self-contained Studio controls for Wave UI-2c.3 (`Focus`/`Mini` 3-mode backgrounds,
-//! app-wide `Default`/`Random` block decor + instant reroll, and `ClockFontPreference`).
+//! Listening Stats decor, shared shape reroll, and `ClockFontPreference`).
 //!
 //! Designed for zero-conflict 1-line mounting inside `settings.rs` (`studio_panel.rs`) after merge,
 //! and mounted live inside the Focus View background pill right-click popover.
@@ -8,14 +8,16 @@ use bong::config::{
     AppLanguage, BlockDecorMode, ClockFontPreference, M3eConfig, PlayerSurfaceBgMode,
 };
 use egui::{
-    Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, Sense, Stroke, Ui,
+    CornerRadius, CursorIcon, Frame, Margin, RichText, Sense, Stroke, Ui,
     vec2,
 };
 
 use crate::ui::color::mix_rgb;
 use crate::ui::i18n::tr;
 use crate::ui::m3e::color::M3ePalette;
-use crate::ui::m3e::controls::m3e_state_layer_alpha;
+use crate::ui::m3e::controls::{
+    DynamicButtonGroupState, m3e_connected_button_group, m3e_state_layer_alpha,
+};
 use crate::ui::m3e::decor_system::{bg_mode_short_label, reroll_block_decor};
 use crate::ui::m3e::shell::{font_medium, font_semibold};
 
@@ -42,119 +44,29 @@ fn section_label(ui: &mut Ui, palette: &M3ePalette, text: &str) {
     );
 }
 
-fn segmented_selector<T: Copy + PartialEq>(
+fn studio_connected_group<T: Copy + PartialEq>(
     ui: &mut Ui,
     id_salt: &str,
     options: &[(T, &str)],
     current: T,
     palette: &M3ePalette,
+    motion: bong::config::M3eMotionPreset,
+    out: &mut WaveUi2c3ControlsOutput,
 ) -> Option<T> {
-    if options.is_empty() {
-        return None;
-    }
-
-    let pad = 3.0;
-    let inner_w = (ui.available_width() - pad * 2.0).max(0.0);
-    let gap = 3.0_f32.min(inner_w / options.len() as f32);
-    let chip_h = 26.0;
-    let chips_w = inner_w - gap * (options.len() - 1) as f32;
-    let font = font_medium(ui.ctx(), 11.5);
-    let galleys: Vec<_> = options
-        .iter()
-        .map(|&(_, text)| {
-            ui.painter()
-                .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
-        })
-        .collect();
-    let min_width_sum = galleys
-        .iter()
-        .map(|galley| galley.size().x + 16.0)
-        .sum::<f32>();
-
-    Frame::new()
-        .fill(palette.surface_container_high)
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::same(pad as i8))
-        .show(ui, |ui| {
-            let (track, _) = ui.allocate_exact_size(vec2(inner_w, chip_h), Sense::hover());
-            let mut left = track.left();
-            let mut picked = None;
-            for (idx, (&(value, label), galley)) in options.iter().zip(galleys).enumerate() {
-                let width = chips_w * ((galley.size().x + 16.0) / min_width_sum);
-                let right = if idx + 1 == options.len() {
-                    track.right()
-                } else {
-                    (left + width).min(track.right())
-                };
-                let rect = egui::Rect::from_min_max(
-                    egui::pos2(left, track.top()),
-                    egui::pos2(right, track.bottom()),
-                );
-                left = right + gap;
-                let response = ui
-                    .interact(rect, ui.id().with((id_salt, idx)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                let selected = value == current;
-                let (bg, ink, fg) = if selected {
-                    (
-                        palette.primary_container,
-                        palette.on_primary_container,
-                        palette.on_primary_container,
-                    )
-                } else if response.hovered() {
-                    (
-                        palette.surface_container_high,
-                        palette.on_surface,
-                        palette.on_surface,
-                    )
-                } else {
-                    (
-                        palette.surface_container_high,
-                        palette.on_surface,
-                        palette.on_surface_variant,
-                    )
-                };
-                let state_alpha = m3e_state_layer_alpha(&response);
-                if selected || state_alpha > 0.0 {
-                    let radius = super::controls::corner_u8(rect.width().min(chip_h) * 0.5);
-                    ui.painter()
-                        .rect_filled(rect, radius, mix_rgb(bg, ink, state_alpha));
-                }
-
-                let text_w = (rect.width() - 16.0).max(0.0);
-                let galley = if galley.size().x <= text_w {
-                    galley
-                } else {
-                    let mut job = egui::text::LayoutJob::simple_singleline(
-                        label.to_owned(),
-                        font.clone(),
-                        Color32::PLACEHOLDER,
-                    );
-                    job.wrap = egui::text::TextWrapping {
-                        max_width: text_w,
-                        max_rows: 1,
-                        break_anywhere: true,
-                        overflow_character: Some('…'),
-                    };
-                    ui.painter().layout_job(job)
-                };
-                if galley.size().x <= text_w {
-                    ui.painter()
-                        .galley(rect.center() - galley.size() * 0.5, galley, fg);
-                }
-                if response.clicked() && !selected {
-                    picked = Some(value);
-                }
-            }
-            picked
-        })
-        .inner
+    let id = ui.id().with(id_salt);
+    let mut state = ui.data_mut(|data| data.remove_temp::<DynamicButtonGroupState>(id)).unwrap_or_default();
+    let (picked, needs_repaint) =
+        m3e_connected_button_group(ui, id_salt, options, current, 32.0, palette, motion, &mut state);
+    ui.data_mut(|data| data.insert_temp(id, state));
+    out.config_changed |= picked.is_some();
+    out.needs_repaint |= needs_repaint || picked.is_some();
+    picked
 }
 
 /// Renders the Wave UI-2c.3 controls group:
-/// 1. Focus View Background (`App Backdrop` / `Album Art` / `Theme`)
-/// 2. Mini Player Background (`App Backdrop` / `Album Art` / `Theme`)
-/// 3. Block Decor Mode (`Default` / `Random`) + **"Randomize Shapes & Positions"** button
+/// 1. Focus View Background (`Backdrop` / `Album Art` / `Theme`)
+/// 2. Mini Player Background (`Backdrop` / `Album Art` / `Theme`)
+/// 3. Listening Stats Decor (`Default` / `Random`) + **"Randomize Shapes & Positions"** button
 /// 4. Clock Font Preference (`Rounded` / `Condensed` / `Editorial` / `Geometric`)
 pub fn render_wave_ui2c3_controls(
     ui: &mut Ui,
@@ -192,7 +104,7 @@ pub fn render_wave_ui2c3_controls(
             let bg_opts = [
                 (
                     PlayerSurfaceBgMode::AppBackdrop,
-                    bg_mode_short_label(lang, PlayerSurfaceBgMode::AppBackdrop),
+                    tr(lang, "Họa tiết", "Backdrop"),
                 ),
                 (
                     PlayerSurfaceBgMode::AlbumArtTonal,
@@ -203,16 +115,16 @@ pub fn render_wave_ui2c3_controls(
                     bg_mode_short_label(lang, PlayerSurfaceBgMode::Theme),
                 ),
             ];
-            if let Some(chosen) = segmented_selector(
+            if let Some(chosen) = studio_connected_group(
                 ui,
                 "wave_ui2c3_focus_bg",
                 &bg_opts,
                 config.focus_bg_mode,
                 palette,
+                config.motion_preset,
+                &mut out,
             ) {
                 config.focus_bg_mode = chosen;
-                out.config_changed = true;
-                out.needs_repaint = true;
             }
 
             // 2) Mini Player Background
@@ -221,38 +133,38 @@ pub fn render_wave_ui2c3_controls(
                 palette,
                 tr(lang, "Nền Mini Player", "Mini Player Background"),
             );
-            if let Some(chosen) = segmented_selector(
+            if let Some(chosen) = studio_connected_group(
                 ui,
                 "wave_ui2c3_mini_bg",
                 &bg_opts,
                 config.mini_player_bg_mode,
                 palette,
+                config.motion_preset,
+                &mut out,
             ) {
                 config.mini_player_bg_mode = chosen;
-                out.config_changed = true;
-                out.needs_repaint = true;
             }
 
-            // 3) Block Decor Mode + instant reroll
+            // 3) Listening Stats Decor + instant reroll
             section_label(
                 ui,
                 palette,
-                tr(lang, "Chế độ họa tiết khối", "Block Decor Mode"),
+                tr(lang, "Họa tiết Thống kê", "Listening Stats Decor"),
             );
             let decor_opts = [
                 (BlockDecorMode::Default, tr(lang, "Mặc định", "Default")),
                 (BlockDecorMode::Random, tr(lang, "Ngẫu nhiên", "Random")),
             ];
-            if let Some(chosen) = segmented_selector(
+            if let Some(chosen) = studio_connected_group(
                 ui,
                 "wave_ui2c3_decor_mode",
                 &decor_opts,
                 config.block_decor_mode,
                 palette,
+                config.motion_preset,
+                &mut out,
             ) {
                 config.block_decor_mode = chosen;
-                out.config_changed = true;
-                out.needs_repaint = true;
             }
 
             let btn_w = ui.available_width();
@@ -397,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn background_pills_fit_each_single_line_label_with_proportional_padding_in_both_languages() {
+    fn studio_selectors_fit_single_line_labels_and_use_primary_pills() {
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
         let palette = generate_palette(
@@ -406,69 +318,43 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
+        let mut config = M3eConfig::default();
         for lang in [AppLanguage::En, AppLanguage::Vi] {
-            let options = [
-                PlayerSurfaceBgMode::AppBackdrop,
-                PlayerSurfaceBgMode::AlbumArtTonal,
-                PlayerSurfaceBgMode::Theme,
-            ]
-            .map(|mode| (mode, bg_mode_short_label(lang, mode)));
-            let mut pills = Vec::new();
-            let mut widths = Vec::new();
-            for (mode, label) in options {
-                let mut available = Rect::NOTHING;
-                let frame = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(272.0, 80.0))),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            available = ui.available_rect_before_wrap();
-                            segmented_selector(ui, "bg_test", &options, mode, &palette);
-                        });
-                    },
-                );
-                let pill = frame
-                    .shapes
-                    .iter()
-                    .find_map(|entry| match &entry.shape {
-                        Shape::Rect(shape) if shape.fill == palette.primary_container => {
-                            Some(shape.rect)
-                        }
-                        _ => None,
-                    })
-                    .expect("selected background pill");
-                let text = frame
-                    .shapes
-                    .iter()
-                    .find_map(|entry| match &entry.shape {
-                        Shape::Text(text) if text.galley.text() == label => Some(text),
-                        _ => None,
-                    })
-                    .expect("background label");
-                assert_eq!(text.galley.rows.len(), 1);
-                assert!(!text.galley.elided);
-                assert!(pill.width() >= text.galley.size().x + 16.0 - 0.01);
-                assert!(available.contains_rect(pill));
-                if mode == PlayerSurfaceBgMode::AppBackdrop {
-                    assert!((pill.left() - available.left() - 3.0).abs() < 0.01);
-                } else if mode == PlayerSurfaceBgMode::Theme {
-                    assert!((available.right() - pill.right() - 3.0).abs() < 0.01);
-                }
-                pills.push(pill);
-                widths.push(pill.width() / (text.galley.size().x + 16.0));
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(296.0, 520.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let out = render_wave_ui2c3_controls(ui, &mut config, &palette, lang);
+                        assert!(!out.needs_repaint);
+                    });
+                },
+            );
+            let clock_label = tr(lang, "Phông chữ đồng hồ", "Clock Font Preference");
+            let clock_top = frame.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text() == clock_label => Some(text.pos.y),
+                _ => None,
+            }).expect("clock group label");
+            let primary_pills = frame.shapes.iter().filter(|entry| matches!(&entry.shape,
+                Shape::Rect(rect) if rect.fill == palette.primary && rect.rect.height() == 32.0
+                    && rect.rect.bottom() < clock_top
+            )).count();
+            assert_eq!(primary_pills, 3);
+            for label in [
+                tr(lang, "Họa tiết", "Backdrop"),
+                bg_mode_short_label(lang, PlayerSurfaceBgMode::AlbumArtTonal),
+                bg_mode_short_label(lang, PlayerSurfaceBgMode::Theme),
+                tr(lang, "Mặc định", "Default"),
+                tr(lang, "Ngẫu nhiên", "Random"),
+            ] {
+                assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::Text(text) if text.galley.text() == label && !text.galley.elided
+                )), "{lang:?}: {label}");
             }
-            assert!(widths.iter().all(|width| (width - widths[0]).abs() < 0.001));
-            if lang == AppLanguage::En {
-                assert!(pills[0].width() > pills[2].width());
-            }
-            assert!(pills
-                .windows(2)
-                .all(|pair| (pair[1].left() - pair[0].right() - 3.0).abs() < 0.01));
         }
     }
-
     #[test]
     fn studio_decor_controls_render_vi_en_and_randomize_mutates_config() {
         let ctx = egui::Context::default();
@@ -499,14 +385,14 @@ mod tests {
                 AppLanguage::En => {
                     assert!(texts.iter().any(|t| t == "Focus View Background"));
                     assert!(texts.iter().any(|t| t == "Mini Player Background"));
-                    assert!(texts.iter().any(|t| t == "Block Decor Mode"));
+                    assert!(texts.iter().any(|t| t == "Listening Stats Decor"));
                     assert!(texts.iter().any(|t| t == "Randomize Shapes & Positions"));
                     assert!(texts.iter().any(|t| t == "Clock Font Preference"));
                 }
                 AppLanguage::Vi => {
                     assert!(texts.iter().any(|t| t == "Nền Focus View"));
                     assert!(texts.iter().any(|t| t == "Nền Mini Player"));
-                    assert!(texts.iter().any(|t| t == "Chế độ họa tiết khối"));
+                    assert!(texts.iter().any(|t| t == "Họa tiết Thống kê"));
                     assert!(texts.iter().any(|t| t == "Đổi hình & vị trí"));
                     assert!(texts.iter().any(|t| t == "Phông chữ đồng hồ"));
                 }
@@ -567,7 +453,7 @@ mod tests {
         );
 
         assert!(res.config_changed);
-        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
         assert_eq!(cfg.block_decor_seed, 1);
 
         // Verify 2x2 Clock Font Preference grid layout in EN & VI (zero overlap/overflow).
