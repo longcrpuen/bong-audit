@@ -531,7 +531,7 @@ pub fn render_m3e_settings_drawer(
 
                     let clip_margin = ui.visuals().clip_rect_margin;
                     ui.visuals_mut().clip_rect_margin = 0.0;
-                    let scroll = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
+                    m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
                         let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
                         let right_pad =
                             (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
@@ -540,18 +540,13 @@ pub fn render_m3e_settings_drawer(
                                 left: side_pad,
                                 right: right_pad,
                                 top: 10,
-                                bottom: 20,
+                                bottom: 24,
                             })
                             .show(ui, |ui| {
-                                ui.set_width(
-                                    (sheet_w
-                                        - DRAWER_SCROLL_SIDE_PAD_PX * 2.0
-                                        - DRAWER_SCROLLBAR_GUTTER_PX)
-                                        .max(180.0),
-                                );
+                                ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 12.0;
 
-                                let full_btn_w = ui.available_width().max(160.0);
+                                let full_btn_w = ui.available_width();
                                 if tonal_pill_button(
                                     ui,
                                     tr(
@@ -624,10 +619,6 @@ pub fn render_m3e_settings_drawer(
                             });
                     });
                     ui.visuals_mut().clip_rect_margin = clip_margin;
-                    let fade_clip = scroll.inner_rect.shrink2(vec2(DRAWER_SCROLL_SIDE_PAD_PX, 0.0));
-                    crate::ui::classic::queue::paint_scroll_edge_fades(
-                        ui.painter(), fade_clip, input.palette.surface_container_low, 6.0,
-                    );
                 });
         });
 
@@ -966,7 +957,7 @@ fn render_drawer_header(
     out: &mut M3eSettingsOutput,
 ) {
     let outer_r = DRAWER_OUTER_RADIUS_PX.round() as u8;
-    let hdr_resp = Frame::new()
+    Frame::new()
         .fill(palette.surface_container)
         .corner_radius(CornerRadius {
             nw: outer_r,
@@ -1014,16 +1005,20 @@ fn render_drawer_header(
                     }
                 });
             });
-        })
-        .response;
-    let r = hdr_resp.rect;
-    ui.painter().line_segment(
-        [pos2(r.left(), r.bottom() - 0.5), pos2(r.right(), r.bottom() - 0.5)],
-        Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.50)),
-    );
+        });
 }
 
 fn inspector_group(ui: &mut Ui, palette: &M3ePalette, add_contents: impl FnOnce(&mut Ui)) {
+    let side_pad = (group_outer_radius_px() * 0.68).ceil().max(14.0) as i8;
+    inspector_group_with_side_pad(ui, palette, side_pad, add_contents);
+}
+
+fn inspector_group_with_side_pad(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    side_pad: i8,
+    add_contents: impl FnOnce(&mut Ui),
+) {
     Frame::new()
         .fill(palette.surface_container)
         .corner_radius(concentric_corner_radius(
@@ -1031,10 +1026,7 @@ fn inspector_group(ui: &mut Ui, palette: &M3ePalette, add_contents: impl FnOnce(
             DRAWER_SCROLL_SIDE_PAD_PX,
         ))
         .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(
-            (group_outer_radius_px() * 0.68).ceil().max(14.0) as i8,
-            GROUP_PAD_PX as i8,
-        ))
+        .inner_margin(Margin::symmetric(side_pad, GROUP_PAD_PX as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -1142,7 +1134,7 @@ pub(super) fn swatch_label(
     )
 }
 
-const SWATCH_LABEL_SIZE: f32 = 11.5;
+const SWATCH_LABEL_SIZE: f32 = 11.0;
 const SWATCH_LABEL_INSET: f32 = 10.0;
 
 fn swatch_label_uniform(
@@ -1151,7 +1143,7 @@ fn swatch_label_uniform(
     text: &str,
     palette_card: bool,
 ) -> (Pos2, std::sync::Arc<egui::Galley>, Rect) {
-    let bottom = if palette_card { 10.0 } else { 12.0 };
+    let baseline_inset = 13.0;
     let fraction = if palette_card { 0.5 } else { studio_swatches::SCHEME_LABEL_FRACTION };
     let safe_right = rect.left() + rect.width() * fraction - 3.0;
     let safe_width = safe_right - rect.left() - SWATCH_LABEL_INSET;
@@ -1179,20 +1171,9 @@ fn swatch_label_uniform(
         .map_or(0.0, |glyph| glyph.pos.y);
     let position = pos2(
         rect.left() + SWATCH_LABEL_INSET - ink.left(),
-        rect.bottom() - bottom - 3.0 - last_baseline,
+        rect.bottom() - baseline_inset - last_baseline,
     );
-    let placed_ink = ink.translate(position.to_vec2());
-    // Keep the original, uniformly scaled artwork wherever the protected label lane fits.
-    // On tight cards, fit the same artwork above the label with a three-point clearance.
-    let art_bottom = if placed_ink.right() > safe_right
-        || placed_ink.top() < rect.top() + rect.height() * 0.72
-    {
-        placed_ink.top() - 3.0
-    } else {
-        rect.bottom()
-    };
-    let art_rect = Rect::from_min_max(rect.min, pos2(rect.right(), art_bottom));
-    (position, label, art_rect)
+    (position, label, rect)
 }
 
 fn render_group_expressive_palette(
@@ -2170,7 +2151,7 @@ fn render_group_bento_color_strategy(
     let p = input.palette;
     let lang = input.lang;
     let motion = appearance.m3e.motion_preset;
-    inspector_group(ui, p, |ui| {
+    inspector_group_with_side_pad(ui, p, 8, |ui| {
         group_title(
             ui,
             p,
@@ -2184,7 +2165,21 @@ fn render_group_bento_color_strategy(
             ),
             (M3eBentoColorStrategy::CalmTonal, tr(lang, "Dịu nhẹ", "Calm Tonal")),
         ];
-        let (pick, rep) = m3e_connected_button_group(
+        let segment_w = (ui.available_width() - controls::CONNECTED_BUTTON_GROUP_GAP * 2.0) / 3.0;
+        let text_w = segment_w - 2.0 * 8.0_f32.min(segment_w * 0.14);
+        let font = font_medium(ui.ctx(), 12.5);
+        let labels_fit = opts.iter().all(|(_, label)| {
+            let mut job = egui::text::LayoutJob::simple((*label).to_owned(), font.clone(), p.on_surface, text_w);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            !ui.painter().layout_job(job).elided
+        });
+        let render_group = if labels_fit {
+            m3e_connected_button_group
+        } else {
+            controls::m3e_standard_button_group
+        };
+        let (pick, rep) = render_group(
             ui,
             "m3e_settings_bento_strategy",
             &opts,
@@ -5162,7 +5157,75 @@ mod tests {
     }
 
     #[test]
-    fn palette_and_scheme_cards_keep_readable_labels_clear_of_the_art() {
+    fn studio_drawer_controls_fit_the_card_and_clip_in_both_languages() {
+        let ctx = egui::Context::default();
+        fonts::install_m3e_fonts(&ctx, false, M3eFontPairing::default());
+        let palette = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(680.0, 2400.0));
+        let mut appearance = AppearanceConfig::default();
+        let mut drawer = M3eSettingsDrawerState::default();
+        drawer.open_spring.snap(1.0);
+
+        for (lang, labels) in [
+            (AppLanguage::En, ["Balanced", "Expressive", "Calm Tonal", "Focus View Background",
+                "Mini Player Background", "Block Decor Mode", "Randomize Shapes & Positions"]),
+            (AppLanguage::Vi, ["Cân bằng", "Biểu cảm", "Dịu nhẹ", "Nền Focus View",
+                "Nền Mini Player", "Chế độ họa tiết khối", "Đổi hình & vị trí"]),
+        ] {
+            let mut bounds = Rect::NOTHING;
+            let mut render = || ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                bounds = render_m3e_settings_drawer(ctx, true, &mut appearance, &mut drawer, M3eSettingsInput {
+                    palette: &palette,
+                    seed: DEFAULT_M3E_SEED,
+                    lang,
+                    is_dark: true,
+                    edit_mode: false,
+                    wallpaper_loading: false,
+                    wallpaper_error: None,
+                    top_inset: 10.0,
+                    bottom_inset: 10.0,
+                    crossfade_ms: 2500,
+                    crossfade_style: CrossfadeStyle::Smooth,
+                    instant_pause: false,
+                }).drawer_rect.unwrap();
+            });
+            let _ = render();
+            let frame = render();
+            let strategy_title = tr(lang, "Chiến lược màu Bento", "Bento Color Strategy");
+            let strategy_top = frame.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text() == strategy_title => Some(text.pos.y),
+                _ => None,
+            }).expect("Bento Color Strategy title");
+            let mut strategy_centers = Vec::new();
+            for label in labels {
+                let (text, clip) = frame.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Text(text) if text.galley.text() == label && text.pos.y > strategy_top => {
+                        Some((text, entry.clip_rect))
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {lang:?} drawer label {label}"));
+                assert!(
+                    !text.galley.elided,
+                    "drawer truncated {label} at {:?}, clip {clip:?}, rows {:?}", text.pos,
+                    text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>()
+                );
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                assert!(clip.expand(0.5).contains_rect(ink), "{label}: {ink:?} exceeds {clip:?}");
+                assert!(bounds.shrink2(vec2(DRAWER_SCROLL_SIDE_PAD_PX, 0.0)).contains_rect(ink));
+                if strategy_centers.len() < 3 {
+                    strategy_centers.push(ink.center());
+                }
+            }
+            assert!(strategy_centers.windows(2).all(|pair| (pair[0].y - pair[1].y).abs() < 3.0 && pair[0].x < pair[1].x));
+            assert!(frame.shapes.iter().all(|entry| !matches!(&entry.shape,
+                Shape::Rect(rect) if rect.fill == palette.surface_container
+                    && rect.rect.center().x > bounds.left() && rect.rect.right() > bounds.right()
+            )));
+        }
+    }
+
+    #[test]
+    fn palette_and_scheme_cards_keep_full_bleed_art_and_shared_label_baseline() {
         let ctx = egui::Context::default();
         fonts::install_m3e_fonts(&ctx, false, M3eFontPairing::default());
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -5182,7 +5245,7 @@ mod tests {
                             let (pos, galley, art) = swatch_label_uniform(&painter, rect, label, palette_card);
                             let row_baseline = pos.y + galley.rows.last().unwrap().glyphs[0].pos.y;
                             let ink = galley.mesh_bounds.translate(pos.to_vec2());
-                            assert_eq!(galley.job.sections[0].format.font_id.size, 11.5);
+                            assert_eq!(galley.job.sections[0].format.font_id.size, 11.0);
                             assert_eq!(galley.text().replace('\n', " "), label);
                             assert!((ink.left() - 10.0).abs() < 0.01 && rect.contains_rect(ink));
                             assert!((row_baseline - *baseline.get_or_insert(row_baseline)).abs() < 0.01);
@@ -5190,13 +5253,8 @@ mod tests {
                             if !label.contains(' ') {
                                 assert_eq!(galley.rows.len(), 1, "{label}");
                             }
-                            if art != rect {
-                                assert!(art.is_positive() && art.bottom() <= ink.top() - 3.0);
-                            } else {
-                                let fraction = if palette_card { 0.5 } else { studio_swatches::SCHEME_LABEL_FRACTION };
-                                assert!(ink.right() <= card_w * fraction - 3.0);
-                                assert!(ink.top() >= card_h * 0.72);
-                            }
+                            assert_eq!(art, rect);
+                            assert!((rect.bottom() - row_baseline - 13.0).abs() < 0.01);
                             saw_wrap |= galley.rows.len() == 2;
                         }
                         if card_w == 120.0 {

@@ -40,7 +40,8 @@ use crate::ui::m3e::controls::{
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     m3e_vertical_scroll, optical_safe_pad_x, optical_safe_pad_y,
 };
-use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
+use crate::ui::m3e::layers::M3eLayer;
+use crate::ui::m3e::motion::{FAST_SPATIAL, Spring1D, SpringSpec};
 use crate::ui::m3e::shapes::{
     ExpressiveDiscMotion, HoverMorphTileState, M3eShapeKind, ShapePolygon, SubmergedShape,
     TimeOfDay, paint_hover_morph_tile, paint_morphed_artwork, paint_shape_shadow,
@@ -1637,6 +1638,7 @@ pub struct BentoState {
     queue_tab: QueueTab,
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
+    pub(super) up_next_focus_requested: bool,
     edit_drag: Option<EditDrag>,
     prev_queue_drawer_open: bool,
 }
@@ -1672,7 +1674,8 @@ impl Default for BentoState {
             recent_scroll_elapsed: 0.0,
             queue_tab: QueueTab::UpNext,
             queue_group: DynamicButtonGroupState::default(),
-            up_next_flash: Spring1D::new(0.0, FAST_EFFECTS),
+            up_next_flash: Spring1D::new(0.0, SpringSpec::new(180.0, 1.0)),
+            up_next_focus_requested: false,
             edit_drag: None,
             prev_queue_drawer_open: false,
         }
@@ -1929,6 +1932,11 @@ pub fn render_bento_canvas(
     let mut out = BentoRenderOutput::default();
     ensure_valid_widgets(config);
 
+    if std::mem::take(&mut bento.up_next_focus_requested)
+        && up_next_card_visible(config)
+    {
+        bento.focus_up_next_card();
+    }
     let dt = ui.input(|i| i.stable_dt);
     if bento.up_next_flash.step(dt) {
         out.needs_repaint = true;
@@ -1980,13 +1988,6 @@ pub fn render_bento_canvas(
         .show(ui, |ui| {
             let palette = input.palette;
             let lang = input.lang;
-
-            // Measure the unshrunk grid before adding the temporary edit toolbar.
-            let layout_canvas = bento_canvas_rect(ui.available_rect_before_wrap());
-            if bento.edit_mode {
-                render_edit_banner(ui, config, bento, palette, lang, &mut out);
-                ui.add_space(10.0);
-            }
 
             let canvas_rect = bento_canvas_rect(ui.available_rect_before_wrap());
             let _ = ui.allocate_rect(canvas_rect, Sense::hover());
@@ -2089,7 +2090,6 @@ pub fn render_bento_canvas(
                                 WIDGET_STATS => render_stats_widget(
                                     ui,
                                     cell_rect,
-                                    grid_cell_rect(layout_canvas, &placement),
                                     config,
                                     bento.edit_mode,
                                     &input,
@@ -2100,10 +2100,7 @@ pub fn render_bento_canvas(
                                     out.coarse_repaint_after = render_clock_widget(
                                         ui,
                                         cell_rect,
-                                        clock::layout_aspect(grid_cell_rect(
-                                            layout_canvas,
-                                            &placement,
-                                        )),
+                                        clock::layout_aspect(cell_rect),
                                         config,
                                         bento.edit_mode,
                                         &input,
@@ -2144,6 +2141,20 @@ pub fn render_bento_canvas(
                     palette,
                     &mut out,
                 );
+                let toolbar_w = canvas_rect.width().min(620.0);
+                M3eLayer::FocusSheet
+                    .area_with(ui.id().with("bento_edit_toolbar"))
+                    .pivot(egui::Align2::CENTER_TOP)
+                    .fixed_pos(canvas_rect.center_top() + vec2(0.0, 6.0))
+                    .default_width(toolbar_w)
+                    .constrain(false)
+                    .fade_in(false)
+                    .movable(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(toolbar_w);
+                        render_edit_banner(ui, config, bento, palette, lang, &mut out);
+                    });
+                out.needs_repaint |= out.config_changed;
             }
         });
 
@@ -2186,7 +2197,7 @@ fn render_edit_banner(
     out: &mut BentoRenderOutput,
 ) {
     egui::Frame::new()
-        .fill(unorm_tint(palette.surface_container_low, 0.90))
+        .fill(palette.surface_container_high)
         .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
@@ -2243,6 +2254,7 @@ fn render_edit_banner(
                     {
                         bento.edit_mode = false;
                         bento.edit_drag = None;
+                        out.needs_repaint = true;
                     }
                     if m3e_pill_action_button(
                         ui,
@@ -2817,7 +2829,6 @@ fn render_player_card(
                                       centered: bool,
                                       title_size: f32,
                                       artist_size: f32,
-                                      bento: &mut BentoState,
                                       out: &mut BentoRenderOutput,
                                       child_interacted: &mut bool| {
                 ui.scope_builder(
@@ -2826,8 +2837,6 @@ fn render_player_card(
                         .max_rect(band_rect),
                     |ui| {
                         ui.set_clip_rect(band_rect.intersect(ui.clip_rect()));
-                        let show_mini_in_hdr = !centered;
-                        let mini_reserve = if show_mini_in_hdr { 34.0 } else { 0.0 };
                         let chip_reserve = if show_chip && !centered {
                             let g = ui.painter().layout_no_wrap(
                                 chip_label.clone(),
@@ -2843,7 +2852,6 @@ fn render_player_card(
                         } else {
                             (band_rect.width()
                                 - chip_reserve
-                                - mini_reserve
                                 - if show_chip { 8.0 } else { 0.0 })
                             .max(60.0)
                         };
@@ -2932,7 +2940,7 @@ fn render_player_card(
                                 }
                             },
                         );
-                        if !centered {
+                        if show_chip && !centered {
                             let chip_rect = Rect::from_min_max(
                                 pos2(text_rect.right() + 6.0, band_rect.top()),
                                 band_rect.max,
@@ -2942,20 +2950,7 @@ fn render_player_card(
                                     .id_salt("m3e_v8_player_chip")
                                     .max_rect(chip_rect)
                                     .layout(Layout::right_to_left(Align::Min)),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    render_mini_player_btn(
-                                        ui,
-                                        28.0,
-                                        bento,
-                                        input.lang,
-                                        out,
-                                        child_interacted,
-                                    );
-                                    if show_chip {
-                                        m3e_codec_chip(ui, &chip_label, palette);
-                                    }
-                                },
+                                |ui| { m3e_codec_chip(ui, &chip_label, palette); },
                             );
                         }
                     },
@@ -3095,10 +3090,7 @@ fn render_player_card(
                 }
             };
 
-            let up_next_visible = config
-                .bento_widgets
-                .iter()
-                .any(|w| w.id == WIDGET_UP_NEXT && w.visible);
+            let up_next_visible = up_next_card_visible(config);
             let render_queue_btn = |ui: &mut Ui,
                                     btn_dim: f32,
                                     bento: &mut BentoState,
@@ -3218,23 +3210,20 @@ fn render_player_card(
                 );
             };
 
+            let volume_fixed_w = 48.0 + ui.painter()
+                .layout_no_wrap(
+                    "100%".to_owned(),
+                    font_mono_bold(ui.ctx(), 11.0),
+                    palette.on_surface_variant,
+                )
+                .size().x.ceil();
+
             let render_full_width_volume = |ui: &mut Ui,
                                             vol_rect: Rect,
                                             input: &mut BentoRenderInput<'_>,
                                             out: &mut BentoRenderOutput,
                                             child_interacted: &mut bool| {
-                let max_pct_w = ui
-                    .painter()
-                    .layout_no_wrap(
-                        "100%".to_string(),
-                        font_mono_bold(ui.ctx(), 11.0),
-                        palette.on_surface_variant,
-                    )
-                    .size()
-                    .x
-                    .ceil();
-                // Stretch pill slider across 100% of remaining width (zero 120 px cap).
-                let bar_w = (vol_rect.width() - 36.0 - 6.0 - 6.0 - max_pct_w).max(40.0);
+                let bar_w = (vol_rect.width() - volume_fixed_w).max(40.0);
                 ui.scope_builder(
                     UiBuilder::new()
                         .id_salt("m3e_v8_player_vol_full")
@@ -3301,7 +3290,6 @@ fn render_player_card(
                         false,
                         title_size,
                         artist_size,
-                        bento,
                         out,
                         &mut child_interacted,
                     );
@@ -3313,7 +3301,7 @@ fn render_player_card(
                     );
                     render_seek_band(ui, seek_rect, bento, input, out, &mut child_interacted);
 
-                    // True 3-zone symmetric Transport Row anchored around inner.center().x.
+                    // Keep the transport centered wherever the utility clusters leave room.
                     let row_top = seek_rect.bottom() + gap_y;
                     let row_rect = Rect::from_min_size(
                         pos2(inner.left(), row_top),
@@ -3322,7 +3310,7 @@ fn render_player_card(
                     let side_gap = 6.0_f32;
                     let left_zone = Rect::from_min_size(
                         row_rect.min,
-                        vec2((side_btn_dim * 2.0 + side_gap).min(row_rect.width() * 0.3), transport_h),
+                        vec2(side_btn_dim * 2.0 + side_gap, transport_h),
                     );
                     ui.scope_builder(
                         UiBuilder::new()
@@ -3335,19 +3323,22 @@ fn render_player_card(
                             render_shuffle_btn(ui, side_btn_dim, bento, out, &mut child_interacted);
                         },
                     );
+                    let right_w = side_btn_dim * 3.0 + side_gap * 2.0;
+                    let transport_left = left_zone.right() + side_gap;
+                    let transport_right = row_rect.right() - right_w - side_gap;
+                    let center_x = inner.center().x.clamp(transport_left + 40.0, transport_right - 40.0);
+                    let transport_w = 2.0 * (center_x - transport_left).min(transport_right - center_x);
                     render_transport_centered(
                         ui,
-                        inner.center().x,
+                        center_x,
                         row_top,
                         transport_h,
-                        (inner.width() - (side_btn_dim * 4.0 + side_gap * 4.0)).max(90.0),
+                        transport_w,
                         input.audio.is_playing,
                         bento,
                         out,
                         &mut child_interacted,
                     );
-                    let right_w =
-                        (side_btn_dim * 2.0 + side_gap).min(row_rect.width() * 0.3);
                     let right_zone = Rect::from_min_size(
                         pos2(row_rect.right() - right_w, row_top),
                         vec2(right_w, transport_h),
@@ -3373,6 +3364,14 @@ fn render_player_card(
                                 bento,
                                 input.queue_drawer_open,
                                 up_next_visible,
+                                input.lang,
+                                out,
+                                &mut child_interacted,
+                            );
+                            render_mini_player_btn(
+                                ui,
+                                side_btn_dim,
+                                bento,
                                 input.lang,
                                 out,
                                 &mut child_interacted,
@@ -3435,14 +3434,6 @@ fn render_player_card(
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    render_mini_player_btn(
-                                        ui,
-                                        24.0,
-                                        bento,
-                                        input.lang,
-                                        out,
-                                        &mut child_interacted,
-                                    );
                                     if show_chip {
                                         m3e_codec_chip(ui, &chip_label, palette);
                                     }
@@ -3475,9 +3466,14 @@ fn render_player_card(
                     );
                     let desired_unit = (transport_h * 1.25).max(28.0);
                     let transport_w = desired_unit * 3.0 + 4.0;
+                    let utility_w = side_btn_dim * 3.0 + side_gap * 3.0;
+                    let min_right_w = utility_w + volume_fixed_w + 60.0;
+                    let transport_center = inner.center().x.min(
+                        inner.right() - min_right_w - 8.0 - transport_w * 0.5,
+                    );
                     render_transport_centered(
                         ui,
-                        inner.center().x,
+                        transport_center,
                         row_top,
                         transport_h,
                         transport_w,
@@ -3487,7 +3483,7 @@ fn render_player_card(
                         &mut child_interacted,
                     );
                     let right_zone = Rect::from_min_max(
-                        pos2(inner.center().x + transport_w * 0.5 + 8.0, row_top),
+                        pos2(transport_center + transport_w * 0.5 + 8.0, row_top),
                         pos2(inner.right(), row_top + transport_h),
                     );
                     ui.scope_builder(
@@ -3515,19 +3511,25 @@ fn render_player_card(
                                 out,
                                 &mut child_interacted,
                             );
+                            render_mini_player_btn(
+                                ui,
+                                side_btn_dim,
+                                bento,
+                                input.lang,
+                                out,
+                                &mut child_interacted,
+                            );
                             let vol_bar_w =
-                                (right_zone.width() - side_btn_dim * 2.0 - 90.0).clamp(60.0, 160.0);
-                            if right_zone.width() >= 180.0 {
-                                if let Some(next_vol) = m3e_pill_volume_slider(
-                                    ui,
-                                    input.audio.volume,
-                                    palette,
-                                    vol_bar_w,
-                                    Some(&mut *input.volume_wheel),
-                                ) {
-                                    child_interacted = true;
-                                    out.player_actions.set_volume = Some(next_vol);
-                                }
+                                (right_zone.width() - utility_w - volume_fixed_w).clamp(40.0, 160.0);
+                            if let Some(next_vol) = m3e_pill_volume_slider(
+                                ui,
+                                input.audio.volume,
+                                palette,
+                                vol_bar_w,
+                                Some(&mut *input.volume_wheel),
+                            ) {
+                                child_interacted = true;
+                                out.player_actions.set_volume = Some(next_vol);
                             }
                         },
                     );
@@ -3558,7 +3560,6 @@ fn render_player_card(
                         true,
                         16.5,
                         12.0,
-                        bento,
                         out,
                         &mut child_interacted,
                     );
@@ -4097,6 +4098,10 @@ fn render_recent_recommended_card(
     );
 }
 
+fn up_next_card_visible(config: &M3eConfig) -> bool {
+    config.bento_widgets.iter().any(|widget| widget.id == WIDGET_UP_NEXT && widget.visible)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_queue_card(
     ui: &mut Ui,
@@ -4115,8 +4120,8 @@ fn render_queue_card(
         role
     };
     let (surface, _, _) = safe_role.resolve(palette);
-    let flash_alpha = (bento.up_next_flash.value * 0.20).clamp(0.0, 0.20);
-    let card_fill = mix_rgb(surface, palette.secondary, flash_alpha);
+    let flash = bento.up_next_flash.value.clamp(0.0, 1.0);
+    let card_fill = mix_rgb(surface, palette.secondary_container, flash * 0.24);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
 
     let radius = f32::from(card_r.nw);
@@ -4189,6 +4194,14 @@ fn render_queue_card(
             }
         },
     );
+    if flash > 0.0 {
+        ui.painter().rect_stroke(
+            card_rect,
+            card_r,
+            Stroke::new(3.0_f32, unorm_tint(palette.primary, flash)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 fn render_up_next_list(
@@ -4965,7 +4978,6 @@ fn paint_stats_tile_organic_decor(
         paint_stats_tile_decor(
             painter,
             tile_rect,
-            tile_rect.left(),
             tile_r,
             kind,
             tile_colors,
@@ -4994,7 +5006,6 @@ fn stats_grid_dims(layout_rect: Rect, card_r: CornerRadius) -> (usize, usize) {
 fn render_stats_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    layout_rect: Rect,
     config: &M3eConfig,
     edit_mode: bool,
     input: &BentoRenderInput<'_>,
@@ -5062,7 +5073,7 @@ fn render_stats_widget(
             if avail_w < 48.0 || avail_h < 30.0 {
                 return;
             }
-            let (cols, rows) = stats_grid_dims(layout_rect, card_r);
+            let (cols, rows) = stats_grid_dims(card_rect, card_r);
             let gap = 8.0_f32;
             let tile_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
             let tile_h = (avail_h - gap * (rows as f32 - 1.0)) / rows as f32;
@@ -5101,11 +5112,10 @@ fn render_stats_widget(
                         ui.painter().rect_filled(tile_rect, tile_r, tile_bg);
                         let text_rect = tile_rect.shrink2(vec2(pad_x, pad_y));
                         let clipped = ui.painter().with_clip_rect(text_rect.intersect(ui.clip_rect()));
-                        let tile_muted = unorm_tint(tile_fg, 0.78);
                         let lbl_g = clipped.layout_job(single_line_job(
                             labels[idx],
                             font_medium(ui.ctx(), label_size),
-                            tile_muted,
+                            tile_fg,
                             label_w,
                         ));
                         let build_pair_galleys = |sz: f32| -> (Vec<(egui::Galley, egui::Galley)>, f32, f32) {
@@ -5122,7 +5132,7 @@ fn render_stats_widget(
                                 let ug = ui.painter().layout_no_wrap(
                                     (*unit).to_string(),
                                     font_medium(ui.ctx(), unit_sz),
-                                    tile_muted,
+                                    tile_fg,
                                 );
                                 if pi > 0 {
                                     total_w += 6.0;
@@ -5147,12 +5157,9 @@ fn render_stats_widget(
                         }
                         if config.block_decor_level != M3eBlockDecorLevel::Off {
                             if let Some(kind) = stats_decor_kind_for(*shape) {
-                                let text_right = text_rect.left()
-                                    + lbl_g.size().x.max(pair_w).min(text_rect.width());
                                 paint_stats_tile_decor(
                                     ui.painter(),
                                     tile_rect,
-                                    text_right + 2.0,
                                     tile_r,
                                     kind,
                                     [tile_bg, tile_fg],
@@ -5167,7 +5174,7 @@ fn render_stats_widget(
                         let content_center_y = content_top + text_budget_h * 0.5;
                         let start_y = (content_center_y - total_txt_h * 0.5).max(content_top);
                         let val_y = start_y + (total_txt_h - val_h);
-                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_muted);
+                        clipped.galley(pos2(text_rect.left(), start_y), lbl_g, tile_fg);
                         let mut cur_x = text_rect.left();
                         for (pi, (ng, ug)) in pair_galleys.into_iter().enumerate() {
                             if pi > 0 {
@@ -5180,7 +5187,7 @@ fn render_stats_widget(
                             let unit_y = val_y + (nh - uh) * 0.84;
                             clipped.galley(pos2(cur_x, val_y), std::sync::Arc::new(ng), tile_fg);
                             cur_x += nw + 2.0;
-                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_muted);
+                            clipped.galley(pos2(cur_x, unit_y), std::sync::Arc::new(ug), tile_fg);
                             cur_x += uw;
                         }
                     }
@@ -5308,6 +5315,41 @@ fn paint_clock_emblem(
     painter.add(Shape::mesh(glyph.mesh(|p| center + p.to_vec2() * radius, &[], ink)));
 }
 
+fn paint_clock_date(
+    painter: &egui::Painter,
+    header: Rect,
+    date: &str,
+    font_size: f32,
+    inks: &clock::CardChromeInks,
+) {
+    if header.width() < 32.0 {
+        return;
+    }
+    let text_pad = if inks.date_pill_bg.is_some() { 8.0 } else { 0.0 };
+    let font = font_medium(painter.ctx(), font_size);
+    let text_width = header.width() - text_pad * 2.0;
+    let galley = painter.layout_no_wrap(date.to_owned(), font.clone(), inks.date_fg);
+    let galley = if galley.size().x <= text_width + 0.01 {
+        galley
+    } else {
+        painter.layout_job(single_line_job(date, font, inks.date_fg, text_width))
+    };
+    if let Some(pill_bg) = inks.date_pill_bg {
+        let pill_h = (galley.size().y + 8.0).min(header.height());
+        let pill_w = (galley.size().x + text_pad * 2.0).min(header.width());
+        let pill = Rect::from_min_size(
+            pos2(header.left(), header.center().y - pill_h * 0.5),
+            vec2(pill_w, pill_h),
+        );
+        painter.rect_filled(pill, pill_h * 0.5, pill_bg);
+    }
+    painter.galley(
+        pos2(header.left() + text_pad, header.center().y - galley.size().y * 0.5),
+        galley,
+        inks.date_fg,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_clock_widget(
     ui: &mut Ui,
@@ -5340,6 +5382,9 @@ fn render_clock_widget(
         card_rect.height() >= 132.0 && card_rect.width() >= 110.0
     };
     let emblem_r = clock_emblem_radius(card_rect);
+    let t = ((card_rect.size().min_elem() - 150.0) / 170.0).clamp(0.0, 1.0);
+    let date_sz = egui::lerp(12.0..=15.5, t);
+    let greet_sz = egui::lerp(12.5..=16.0, t);
     let face_rect = if let Some(tier) = condensed_tier {
         match tier {
             clock::CondensedSplitTier::CompactPicker => {
@@ -5348,14 +5393,13 @@ fn render_clock_widget(
             clock::CondensedSplitTier::WideLandscape => {
                 let radius = f32::from(card_r.nw);
                 let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
-                let edit_inset = if edit_mode { 28.0 } else { 0.0 };
                 let t = ((card_rect.height() - 120.0) / 220.0).clamp(0.0, 1.0);
                 let date_sz = egui::lerp(13.5..=17.0, t);
                 let greet_sz = egui::lerp(14.5..=19.0, t);
                 let time_of_day = TimeOfDay::from_hour(dt.hour);
 
                 let gap_x = 10.0;
-                let usable_w = (inner.width() - edit_inset - gap_x).max(0.0);
+                let usable_w = (inner.width() - gap_x).max(0.0);
                 let left_w = usable_w * 0.62;
                 let right_x = inner.left() + left_w + gap_x;
                 let right_w = usable_w - left_w;
@@ -5413,11 +5457,8 @@ fn render_clock_widget(
                 let is_hero = tier == clock::CondensedSplitTier::LargeHero;
                 let radius = f32::from(card_r.nw);
                 let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
-                let edit_inset = if edit_mode { 28.0 } else { 0.0 };
-                let header_right = inner.right() - edit_inset;
+                let header_right = inner.right();
                 let header_h = emblem_r * 2.0;
-                let date_sz = if is_hero { 14.0 } else { 11.0 };
-                let greet_sz = if is_hero { 15.0 } else { 12.0 };
                 let time_of_day = TimeOfDay::from_hour(dt.hour);
                 paint_clock_emblem(
                     &painter,
@@ -5427,36 +5468,11 @@ fn render_clock_widget(
                     inks.date_fg,
                     false,
                 );
-                let date_str = format_clock_date(dt, input.lang);
-                let date_max_w = header_right - inner.left() - header_h - 6.0;
-                if date_max_w >= 32.0 {
-                    let pill_pad = if inks.date_pill_bg.is_some() { 14.0 } else { 0.0 };
-                    let date_g = painter.layout_job(single_line_job(
-                        &date_str,
-                        font_medium(ui.ctx(), date_sz),
-                        inks.date_fg,
-                        (date_max_w - pill_pad).max(16.0),
-                    ));
-                    let date_top = inner.top();
-                    if let Some(pill_bg) = inks.date_pill_bg {
-                        let pill_rect = Rect::from_min_size(
-                            pos2(inner.left(), date_top),
-                            vec2((date_g.size().x + 14.0).min(date_max_w), header_h),
-                        );
-                        painter.rect_filled(pill_rect, header_h * 0.5, pill_bg);
-                        painter.galley(
-                            pos2(pill_rect.left() + 7.0, pill_rect.center().y - date_g.size().y * 0.5),
-                            date_g,
-                            inks.date_fg,
-                        );
-                    } else {
-                        painter.galley(
-                            pos2(inner.left(), date_top + (header_h - date_g.size().y) * 0.5),
-                            date_g,
-                            inks.date_fg,
-                        );
-                    }
-                }
+                let header = Rect::from_min_size(
+                    inner.min,
+                    vec2(header_right - inner.left() - header_h - 6.0, header_h),
+                );
+                paint_clock_date(&painter, header, &format_clock_date(dt, input.lang), date_sz, &inks);
                 let greeting_key = match time_of_day {
                     TimeOfDay::Morning => M3eTextKey::GoodMorning,
                     TimeOfDay::Midday => M3eTextKey::GoodAfternoon,
@@ -5469,7 +5485,7 @@ fn render_clock_widget(
                     inks.greeting_fg,
                     inner.width().max(20.0),
                 ));
-                let greeting_top = inner.bottom() - greeting_g.size().y;
+                let greeting_top = inner.bottom() - greeting_g.size().y.max(greeting_g.mesh_bounds.bottom());
                 painter.galley(
                     pos2(inner.right() - greeting_g.size().x, greeting_top),
                     greeting_g,
@@ -5492,53 +5508,32 @@ fn render_clock_widget(
     } else if show_chrome {
         let radius = f32::from(card_r.nw);
         let inner = card_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
-        let edit_inset = if edit_mode { 28.0 } else { 0.0 };
-        let header_right = inner.right() - edit_inset;
+        let header_right = inner.right();
         let header_h = emblem_r * 2.0;
         let time_of_day = TimeOfDay::from_hour(dt.hour);
-        let emblem_ink = if style == bong::config::ClockStyle::DualChamber {
-            inks.greeting_fg
+        let date = format_clock_date(dt, input.lang);
+        let (emblem_r, emblem_ink, date_sz) = if style == bong::config::ClockStyle::DualChamber {
+            let date_sz = date_sz.max(13.5);
+            let date_w = painter.layout_no_wrap(date.clone(), font_medium(ui.ctx(), date_sz), inks.date_fg).size().x;
+            // Leave room for the full date, its 8 px side padding and a 6 px gap to the emblem.
+            let emblem_budget = (inner.width() - date_w.ceil() - 22.0) * 0.5;
+            (emblem_budget.clamp(9.0, emblem_r), inks.greeting_fg, date_sz)
         } else {
-            inks.date_fg
+            (emblem_r, inks.date_fg, date_sz)
         };
         paint_clock_emblem(
             &painter,
-            pos2(header_right - emblem_r, inner.top() + emblem_r),
+            pos2(header_right - emblem_r, inner.top() + header_h * 0.5),
             emblem_r,
             time_of_day,
             emblem_ink,
             false,
         );
-        let date_str = format_clock_date(dt, input.lang);
-        let date_max_w = header_right - inner.left() - header_h - 6.0;
-        if date_max_w >= 32.0 {
-            let pill_pad = if inks.date_pill_bg.is_some() { 14.0 } else { 0.0 };
-            let date_g = painter.layout_job(single_line_job(
-                &date_str,
-                font_medium(ui.ctx(), 11.0),
-                inks.date_fg,
-                (date_max_w - pill_pad).max(16.0),
-            ));
-            let date_top = inner.top();
-            if let Some(pill_bg) = inks.date_pill_bg {
-                let pill_rect = Rect::from_min_size(
-                    pos2(inner.left(), date_top),
-                    vec2((date_g.size().x + 14.0).min(date_max_w), header_h),
-                );
-                painter.rect_filled(pill_rect, header_h * 0.5, pill_bg);
-                painter.galley(
-                    pos2(pill_rect.left() + 7.0, pill_rect.center().y - date_g.size().y * 0.5),
-                    date_g,
-                    inks.date_fg,
-                );
-            } else {
-                painter.galley(
-                    pos2(inner.left(), date_top + (header_h - date_g.size().y) * 0.5),
-                    date_g,
-                    inks.date_fg,
-                );
-            }
-        }
+        let header = Rect::from_min_size(
+            inner.min,
+            vec2(inner.width() - emblem_r * 2.0 - 6.0, header_h),
+        );
+        paint_clock_date(&painter, header, &date, date_sz, &inks);
 
         let greeting_key = match time_of_day {
             TimeOfDay::Morning => M3eTextKey::GoodMorning,
@@ -5555,12 +5550,12 @@ fn render_clock_widget(
         let greeting_max_w = inner.width();
         let greeting_g = painter.layout_job(single_line_job(
             greeting_str,
-            font_semibold(ui.ctx(), if landscape { 11.0 } else { 12.0 }),
+            font_semibold(ui.ctx(), greet_sz),
             inks.greeting_fg,
             (greeting_max_w - greeting_pad).max(20.0),
         ));
-        let greeting_h =
-            greeting_g.size().y + if inks.greeting_pill_bg.is_some() { 4.0 } else { 0.0 };
+        let greeting_h = greeting_g.size().y.max(greeting_g.mesh_bounds.bottom())
+            + if inks.greeting_pill_bg.is_some() { 4.0 } else { 0.0 };
         let greeting_top = inner.bottom() - greeting_h;
         if let Some(pill_bg) = inks.greeting_pill_bg {
             let pill_w = (greeting_g.size().x + 14.0).min(inner.width());
@@ -5609,11 +5604,7 @@ fn render_clock_widget(
         card_rect.shrink2(vec2(card_rect.width() * 0.05, card_rect.height() * 0.05))
     } else {
         let px = (card_rect.width() * 0.05).min(10.0);
-        let py = if edit_mode {
-            (card_rect.height() * 0.16).min(18.0)
-        } else {
-            (card_rect.height() * 0.05).min(8.0)
-        };
+        let py = (card_rect.height() * 0.05).min(8.0);
         card_rect.shrink2(vec2(px, py))
     };
 
@@ -8495,7 +8486,6 @@ mod tests {
                     render_stats_widget(
                         ui,
                         card,
-                        card,
                         &config,
                         false,
                         &BentoRenderInput {
@@ -9178,8 +9168,8 @@ mod tests {
             collect_btns(&cs.shape, card_rect, palette.surface_container_high, &mut btns);
         }
         btns.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
-        // Order left->right: Like, Shuffle, Queue, Focus -> Queue is 3rd button.
-        let q_pos = btns.get(2).expect("Queue button rect in Player Card").center();
+        // Order left->right: Like, Shuffle, Mini Player, Queue, Focus.
+        let q_pos = btns.get(3).expect("Queue button rect in Player Card").center();
 
         let mut toggle_drawer_emitted = false;
         for (i, pressed) in [true, false].into_iter().enumerate() {
@@ -9503,10 +9493,13 @@ mod tests {
 
         for (style, size) in [
             (ClockStyle::LeafCookie12, vec2(260.0, 190.0)),
+            (ClockStyle::Pixel2x2, vec2(230.0, 230.0)),
+            (ClockStyle::ChronoEq, vec2(230.0, 230.0)),
             (ClockStyle::CondensedSplit, vec2(320.0, 140.0)),
             (ClockStyle::CondensedSplit, vec2(160.0, 248.0)),
             (ClockStyle::DualChamber, vec2(320.0, 140.0)),
             (ClockStyle::DualChamber, vec2(160.0, 248.0)),
+            (ClockStyle::DualChamber, vec2(205.0, 175.0)),
         ] {
             let card_rect = Rect::from_min_size(pos2(20.0, 20.0), size);
             let cfg = M3eConfig {
@@ -9605,6 +9598,26 @@ mod tests {
                     assert!(!out.shapes.iter().any(|entry| matches!(&entry.shape,
                         Shape::Rect(pill) if pill.rect.width() < card_rect.width() && pill.rect.contains_rect(date)
                     )));
+                } else {
+                    let date_text = out.shapes.iter().find_map(|entry| match &entry.shape {
+                        Shape::Text(text) if text.galley.text() == expected_date => Some(text),
+                        _ => None,
+                    }).unwrap();
+                    let pill = out.shapes.iter().find_map(|entry| match &entry.shape {
+                        Shape::Rect(rect)
+                            if (date_text.pos.x - rect.rect.left() - 8.0).abs() < 0.01
+                                && rect.rect.contains(date.center()) => Some(rect.rect),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{style:?} missing tight pill around date {date:?}"));
+                    assert!(
+                        pill.height() <= date_text.galley.size().y + 10.0,
+                        "{style:?}: pill {pill:?}, date galley {:?}", date_text.galley.size()
+                    );
+                    assert!((date_text.pos.x - pill.left() - 8.0).abs() < 0.01);
+                    if style == ClockStyle::DualChamber && size == vec2(205.0, 175.0) {
+                        assert!(!date_text.galley.elided);
+                        assert!(date_text.galley.job.sections[0].format.font_id.size >= 13.5);
+                    }
                 }
                 for &(text, bounds) in &glyphs {
                     if text != expected_date && text != expected_greeting {
@@ -9844,15 +9857,14 @@ mod tests {
         let mut volume_wheel = VolumeWheel::default();
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
-        let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(520.0, 240.0));
         let card_r = CornerRadius::same(28);
         let role = BentoSurfaceRole::SurfaceContainer;
 
-        let mut render_player = |t: f64, events: Vec<egui::Event>| {
+        let mut render_player = |card_rect, t: f64, events: Vec<egui::Event>| {
             let mut out = BentoRenderOutput::default();
             let full = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 360.0))),
                     time: Some(t),
                     events,
                     ..Default::default()
@@ -9895,39 +9907,53 @@ mod tests {
             (out, full)
         };
 
-        let (_, _) = render_player(0.016, Vec::new());
-        // Standard header MiniPlayer button sits at the far top-right inside optical padding.
-        let inner = card_rect.shrink2(vec2(optical_safe_pad_x(28.0), optical_safe_pad_y(28.0).max(14.0)));
-        let click_pos = pos2(inner.right() - 14.0, inner.top() + 14.0);
-        let (out_down, _) = render_player(
-            0.032,
-            vec![
-                egui::Event::PointerMoved(click_pos),
-                egui::Event::PointerButton {
-                    pos: click_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        let (out_up, _) = render_player(
-            0.048,
-            vec![egui::Event::PointerButton {
-                pos: click_pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        assert!(
-            out_down.player_actions.toggle_mini_player || out_up.player_actions.toggle_mini_player,
-            "clicking Vibe Now Playing MiniPlayer button must emit toggle_mini_player"
-        );
-        assert!(
-            !out_down.player_actions.toggle_now_playing && !out_up.player_actions.toggle_now_playing,
-            "clicking MiniPlayer button must not also open Focus View"
-        );
+        for (index, (size, button_dim)) in [
+            (vec2(520.0, 240.0), 34.0_f32),
+            (vec2(560.0, 150.0), 30.0),
+        ].into_iter().enumerate() {
+            let card_rect = Rect::from_min_size(pos2(20.0, 20.0), size);
+            let t = 0.016 + index as f64 * 0.064;
+            let (_, frame) = render_player(card_rect, t, Vec::new());
+            let mut utility: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Rect(button)
+                    if button.fill == palette.surface_container_high
+                        && (button.rect.size() - Vec2::splat(button_dim)).length() < 0.5
+                        && button.rect.center().x > card_rect.center().x =>
+                {
+                    Some(button.rect)
+                }
+                _ => None,
+            }).collect();
+            utility.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            let [mini, queue, focus] = utility.as_slice() else {
+                panic!("expected three inline utility buttons for {size:?}, got {utility:?}");
+            };
+            assert!(mini.right() < queue.left() && queue.right() < focus.left());
+            assert_eq!(mini.center().y, queue.center().y);
+            assert_eq!(queue.center().y, focus.center().y);
+            assert!(mini.center().y > card_rect.center().y);
+            if button_dim == 30.0 {
+                assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
+                    if text.galley.text().ends_with('%')
+                        && text.pos.x + text.galley.size().x < mini.left()
+                        && (text.pos.y + text.galley.size().y * 0.5 - mini.center().y).abs() < 2.0
+                )), "wide volume must be inline immediately before Mini Player");
+            }
+            let click_pos = mini.center();
+            let mut triggered = false;
+            for (phase, pressed) in [true, false].into_iter().enumerate() {
+                let (out, _) = render_player(card_rect, t + 0.016 * (phase + 1) as f64, vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                triggered |= out.player_actions.toggle_mini_player;
+                assert!(!out.player_actions.toggle_now_playing && !out.player_actions.toggle_queue_drawer);
+            }
+            assert!(triggered, "inline Mini Player button in {size:?} must toggle Mini Player");
+        }
     }
 
     #[test]
@@ -10081,7 +10107,7 @@ mod tests {
     }
 
     #[test]
-    fn listening_stats_keeps_identical_grid_dims_in_edit_and_done_modes() {
+    fn listening_stats_tiles_keep_identical_rects_in_edit_and_done_modes() {
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -10107,21 +10133,13 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(980.0, 620.0));
         let card_r = card_corner_radius(&cfg);
 
-        // Sanity check that the edit banner actually shrinks the cell across the 150px threshold.
         let stage = screen.shrink2(vec2(BENTO_OUTER_MARGIN_X, BENTO_OUTER_MARGIN_Y));
-        let done_canvas = bento_canvas_rect(stage);
-        let edit_canvas = bento_canvas_rect(Rect::from_min_max(stage.min + vec2(0.0, 56.0), stage.max));
+        let canvas = bento_canvas_rect(stage);
         let placement_stats = cfg.bento_widgets.iter().find(|w| w.id == WIDGET_STATS).unwrap();
-        let done_cell = grid_cell_rect(done_canvas, placement_stats);
-        let edit_cell = grid_cell_rect(edit_canvas, placement_stats);
-        assert_eq!(stats_grid_dims(done_cell, card_r), (2, 2));
-        assert_ne!(
-            stats_grid_dims(edit_cell, card_r),
-            stats_grid_dims(done_cell, card_r),
-            "test canvas must exercise the 4x1 vs 2x2 threshold if layout_rect were ignored"
-        );
+        let stats_cell = grid_cell_rect(canvas, placement_stats);
+        assert_eq!(stats_grid_dims(stats_cell, card_r), (2, 2));
 
-        let mut tile_layout = |edit_mode: bool| -> (usize, usize) {
+        let mut tile_layout = |edit_mode: bool| {
             let mut bento = BentoState {
                 edit_mode,
                 ..Default::default()
@@ -10172,16 +10190,10 @@ mod tests {
             );
             let tones = stats_tile_tones(&palette, true);
             let mut tile_rects = Vec::new();
-            let min_top = if edit_mode {
-                stage.top() + 58.0
-            } else {
-                done_cell.top()
-            };
             for cs in &out.shapes {
                 if let Shape::Rect(rs) = &cs.shape {
-                    if rs.rect.left() > done_cell.left() - 2.0
-                        && rs.rect.top() >= min_top
-                        && rs.rect.width() < done_cell.width() - 20.0
+                    if stats_cell.contains_rect(rs.rect)
+                        && rs.rect.width() < stats_cell.width() - 20.0
                         && tones.iter().any(|(bg, _)| *bg == rs.fill)
                         && rs.rect.width() > 40.0
                         && rs.rect.height() > 24.0
@@ -10191,16 +10203,9 @@ mod tests {
                 }
             }
             assert_eq!(tile_rects.len(), 4, "expected 4 stats tiles (edit_mode={edit_mode})");
-            let mut ys: Vec<i32> = tile_rects.iter().map(|r| r.top().round() as i32).collect();
-            ys.sort_unstable();
-            ys.dedup();
-            let mut xs: Vec<i32> = tile_rects.iter().map(|r| r.left().round() as i32).collect();
-            xs.sort_unstable();
-            xs.dedup();
-            (xs.len(), ys.len())
+            tile_rects
         };
 
-        assert_eq!(tile_layout(false), (2, 2));
-        assert_eq!(tile_layout(true), (2, 2));
+        assert_eq!(tile_layout(false), tile_layout(true));
     }
 }

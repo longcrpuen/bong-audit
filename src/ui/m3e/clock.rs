@@ -972,12 +972,17 @@ fn chrono_eq(
 }
 
 fn dual_chamber_digit_bounds(bounds: Rect, card: Rect) -> [Rect; 2] {
-    let at = |x, y| card.min + card.size() * vec2(x, y);
-    // The light chamber narrows from right to left as the divider descends.
-    // Each box clears it at its closest corner, in the card's coordinate space.
+    let inset = bounds.width() * 0.055;
+    let left = bounds.left() + inset;
+    let right = bounds.right() - inset;
+    let divider_clearance = card.width() * 0.04;
+    let width = (card.center().x - divider_clearance - left)
+        .min(right - (card.center().x + divider_clearance))
+        .max(0.0);
+    let size = vec2(width, bounds.height() * 0.41);
     [
-        Rect::from_min_max(at(0.055, 0.08), at(0.49, 0.49)).intersect(bounds),
-        Rect::from_min_max(at(0.53, 0.51), at(0.945, 0.92)).intersect(bounds),
+        Rect::from_min_size(pos2(left, bounds.top() + bounds.height() * 0.07), size),
+        Rect::from_min_size(pos2(right - width, bounds.top() + bounds.height() * 0.52), size),
     ]
 }
 
@@ -992,15 +997,23 @@ pub(super) fn paint_dual_chamber(
 ) {
     let (light, dark) = dual_chamber_tones(palette, role);
     let [hours, minutes] = dual_chamber_digit_bounds(bounds, card);
-    for (rect, value, ink) in [(hours, time.hour, dark), (minutes, time.minute, light)] {
-        if rect.is_positive() {
-            let galley = fit_clock_galley(
-                painter,
-                format!("{value:02}"),
-                ink,
-                font_display_black_round,
-                rect.size(),
-            );
+    if hours.is_positive() && minutes.is_positive() {
+        let digits = [(hours, time.hour, dark), (minutes, time.minute, light)];
+        let fitted = digits.map(|(rect, value, ink)| {
+            fit_clock_galley(painter, format!("{value:02}"), ink, font_display_black_round, rect.size())
+        });
+        let shared_size = fitted[0].job.sections[0].format.font_id.size
+            .min(fitted[1].job.sections[0].format.font_id.size);
+        for ((rect, _, ink), galley) in digits.into_iter().zip(fitted) {
+            let galley = if galley.job.sections[0].format.font_id.size == shared_size {
+                galley
+            } else {
+                painter.layout_no_wrap(
+                    galley.text().to_owned(),
+                    font_display_black_round(painter.ctx(), shared_size),
+                    ink,
+                )
+            };
             let ink_bounds = optical_bounds(&galley);
             painter.galley(rect.center() - ink_bounds.center().to_vec2(), galley, ink);
         }
@@ -1330,11 +1343,64 @@ mod tests {
                     let boxes = dual_chamber_digit_bounds(bounds, bounds);
                     for (digits, cell) in [hour, minute].into_iter().zip(boxes) {
                         assert!(cell.expand(0.5).contains_rect(digits), "{aspect}: {digits:?} outside {cell:?}");
-                        assert!(digits.width() >= cell.width() * 0.85 || digits.height() >= cell.height() * 0.85);
                     }
+                    assert!([hour, minute].into_iter().zip(boxes).any(|(digits, cell)|
+                        digits.width() >= cell.width() * 0.85 || digits.height() >= cell.height() * 0.85
+                    ));
                 }
             }
         }
+    }
+
+    #[test]
+    fn dual_chamber_shares_font_size_in_equal_boxes_below_clock_chrome() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install_m3e_fonts(&ctx, false, bong::config::M3eFontPairing::default());
+        let palette = super::super::color::generate_palette(
+            [70, 130, 220], M3eColorScheme::Expressive, M3eContrast::Standard, true,
+        );
+        for size in [vec2(174.0, 260.0), vec2(230.0, 230.0), vec2(320.0, 140.0)] {
+            let card = Rect::from_min_size(Pos2::ZERO, size);
+            let bounds = Rect::from_min_max(pos2(16.0, 46.0), card.max - vec2(16.0, 36.0));
+            let boxes = dual_chamber_digit_bounds(bounds, card);
+            assert!((boxes[0].size() - boxes[1].size()).length() < 0.001);
+            assert!(boxes.into_iter().all(|rect| bounds.contains_rect(rect)));
+            let mut time = test_time().date_time;
+            time.hour = 11;
+            time.minute = 58;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                paint_dual_chamber(
+                    &ctx.layer_painter(egui::LayerId::background()), bounds, card, time, None,
+                    &palette, BentoSurfaceRole::SecondaryContainer,
+                );
+            });
+            let digits: Vec<_> = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Text(text) if matches!(text.galley.text(), "11" | "58") => Some(text),
+                _ => None,
+            }).collect();
+            let [hour, minute] = digits.as_slice() else { panic!("missing clock digits") };
+            assert_eq!(hour.galley.job.sections[0].format.font_id, minute.galley.job.sections[0].format.font_id);
+            for (text, bounds) in [hour, minute].into_iter().zip(boxes) {
+                assert!(bounds.expand(0.01).contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+            }
+        }
+    }
+
+    #[test]
+    fn condensed_split_wide_hour_font_is_heavier_than_wide_minutes() {
+        fn font_weight(ttf: &[u8]) -> u16 {
+            // Each sfnt directory entry contains the four-byte tag and table offset.
+            let table_count = usize::from(u16::from_be_bytes(ttf[4..6].try_into().unwrap()));
+            let entry = ttf[12..12 + table_count * 16].as_chunks::<16>().0.iter()
+                .find(|entry| &entry[..4] == b"OS/2").expect("OS/2 font table");
+            let offset = u32::from_be_bytes(entry[8..12].try_into().unwrap()) as usize;
+            u16::from_be_bytes(ttf[offset + 4..offset + 6].try_into().unwrap())
+        }
+
+        let hours = font_weight(include_bytes!("../../../assets/fonts/GoogleSansFlex-AlarmWideHours.ttf"));
+        let minutes = font_weight(include_bytes!("../../../assets/fonts/GoogleSansFlex-AlarmWideMinutes.ttf"));
+        assert_eq!(hours, 620);
+        assert!(hours > minutes);
     }
 
     #[test]

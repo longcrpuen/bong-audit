@@ -403,9 +403,8 @@ fn build_semantic_stats_polygons() -> [(Polygon, Rect); 4] {
     })
 }
 
-fn stats_decor_budget(tile: Rect, text_right: f32) -> Vec2 {
-    let unoccupied_width = tile.right() - text_right - AA_FEATHER_PX;
-    vec2((tile.width() * 0.44).min(unoccupied_width), tile.height() * 0.82)
+fn stats_decor_budget(tile: Rect) -> Vec2 {
+    tile.size() * vec2(0.36, 0.68)
 }
 
 /// Paints a Listening Stats tile's rounded-clipped vector decor in either:
@@ -415,7 +414,6 @@ fn stats_decor_budget(tile: Rect, text_right: f32) -> Vec2 {
 pub fn paint_stats_tile_decor(
     painter: &Painter,
     tile_rect: Rect,
-    text_right: f32,
     tile_r: CornerRadius,
     stat: StatsDecorKind,
     [tile_bg, tile_fg]: [Color32; 2],
@@ -423,7 +421,7 @@ pub fn paint_stats_tile_decor(
     mode: BlockDecorMode,
     seed: u64,
 ) {
-    let budget = stats_decor_budget(tile_rect, text_right);
+    let budget = stats_decor_budget(tile_rect);
     if budget.x < 8.0 || tile_rect.height() < 24.0 {
         return;
     }
@@ -645,21 +643,21 @@ mod tests {
     }
 
     #[test]
-    fn stats_decor_fit_is_uniform_and_uses_the_full_safe_lane() {
+    fn stats_decor_budget_is_identical_for_all_four_equal_tiles() {
         for tile_size in [vec2(100.0, 90.0), vec2(230.0, 82.0), vec2(360.0, 150.0)] {
             let tile = Rect::from_min_size(Pos2::ZERO, tile_size);
             for source_size in [vec2(0.92, 0.98), vec2(0.88, 0.61), vec2(0.65, 1.08)] {
-                let budget = stats_decor_budget(tile, tile.left());
+                let budget = stats_decor_budget(tile);
                 let fit = source_size * (budget / source_size).min_elem();
                 assert!((fit.x / source_size.x - fit.y / source_size.y).abs() < 1e-5);
                 let width_share = fit.x / tile.width();
                 let height_share = fit.y / tile.height();
-                assert!(width_share <= 0.44001 && height_share <= 0.82001);
-                assert!((width_share - 0.44).abs() < 1e-5 || (height_share - 0.82).abs() < 1e-5);
+                assert!(width_share <= 0.36001 && height_share <= 0.68001);
+                assert!((width_share - 0.36).abs() < 1e-5 || (height_share - 0.68).abs() < 1e-5);
             }
-            let text_right = tile.left() + tile.width() * 0.7;
-            let budget = stats_decor_budget(tile, text_right);
-            assert!(tile.right() - budget.x >= text_right + AA_FEATHER_PX - 1e-5);
+            for offset in [Vec2::ZERO, vec2(8.0, 0.0), vec2(0.0, 8.0), vec2(8.0, 8.0)] {
+                assert_eq!(stats_decor_budget(tile.translate(offset)), stats_decor_budget(tile));
+            }
         }
     }
 
@@ -686,7 +684,6 @@ mod tests {
                 paint_stats_tile_decor(
                     &painter,
                     tile,
-                    tile.left(),
                     tile_r,
                     kind,
                     [tile_bg, tile_fg],
@@ -749,7 +746,6 @@ mod tests {
                         paint_stats_tile_decor(
                             &painter,
                             tile,
-                            tile.left(),
                             tile_r,
                             kind,
                             [tile_bg, tile_fg],

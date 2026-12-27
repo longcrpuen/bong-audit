@@ -117,9 +117,7 @@ pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBa
         M3ePlayerBarStyle::SculptedWave => (1120.0_f32, SCULPTED_WAVE_PLAYBAR_H),
         M3ePlayerBarStyle::CleanDocked => return avail_rect,
     };
-    let max_avail_w = (avail_rect.width() - 36.0)
-        .max(320.0)
-        .min(avail_rect.width().max(320.0));
+    let max_avail_w = (avail_rect.width() - 36.0).max(320.0).min(avail_rect.width());
     let bar_w = max_avail_w.min(max_w);
     let bottom = (avail_rect.bottom() - FLOATING_PLAYBAR_BOTTOM_INSET)
         .max(avail_rect.top() + bar_h + 4.0);
@@ -514,6 +512,8 @@ impl M3eShellState {
                 self.queue_drawer_spring
                     .snap(if self.queue_drawer_open { 1.0 } else { 0.0 });
             }
+        } else if on_vibe {
+            self.bento_state.up_next_focus_requested = true;
         } else {
             self.toggle_queue_drawer();
         }
@@ -934,7 +934,7 @@ impl M3eShellState {
             }
         }
 
-        // 5) Playbar layout sizing & bottom panel spacer (`CleanDocked` only).
+        // 5) Reserve space for the Playbar below the main content.
         // All 4 styles render ONCE after `FocusSheet` in `M3eLayer::Playbar`.
         let show_bento_post_nav = self.destination == M3eDestination::Bento
             && input.playlist_page.is_none()
@@ -946,12 +946,15 @@ impl M3eShellState {
         let bar_panel_h = player_bar_panel_height(bar_style);
         let show_persistent_dock = !show_bento_post_nav;
         let vibe_attached_bar = show_bento_post_nav && focus_visible;
-        if show_persistent_dock {
+        let reserve_playbar_space = || {
             egui::TopBottomPanel::bottom("m3e_shared_player_bar")
                 .exact_height(playbar_reserved_bottom_height(bar_style))
                 .show_separator_line(false)
                 .frame(Frame::NONE)
                 .show(ctx, |_| {});
+        };
+        if show_persistent_dock && !floating_bar {
+            reserve_playbar_space();
         }
 
         if in_focus {
@@ -985,6 +988,9 @@ impl M3eShellState {
                 &mut out.player_actions.open_external_url,
             )
         };
+        if show_persistent_dock && floating_bar {
+            reserve_playbar_space();
+        }
         config_changed |= queue_width_changed;
         if !self.queue_drawer_open && !in_focus {
             *input.row_drag = None;
@@ -996,6 +1002,9 @@ impl M3eShellState {
         let show_bento_now = self.destination == M3eDestination::Bento
             && input.playlist_page.is_none()
             && input.artist_page.is_none();
+        if !show_bento_now {
+            self.bento_state.up_next_focus_requested = false;
+        }
 
         // 6) Main Content Area: V8 Now Playing Bento OR Native M3E 5-Tab / Detail Pages.
         let mut bento_needs_repaint = false;
@@ -1204,21 +1213,20 @@ impl M3eShellState {
         // rendered strictly on `M3eLayer::Playbar` above `FocusSheet` across both Normal & Focus modes.
         let render_playbar = show_persistent_dock || vibe_attached_bar;
         if render_playbar {
-            let drawer_left = self
-                .last_queue_drawer_rect
-                .map_or(screen_rect.right(), |qr| qr.left());
-            let avail_right = drawer_left + (screen_rect.right() - drawer_left) * focus_t;
-            let avail_w = (avail_right - screen_rect.left()).max(320.0);
+            let mut host_rect = screen_rect;
+            if let Some(drawer) = self.last_queue_drawer_rect.filter(|_| floating_bar) {
+                // The bar can reclaim width once the opaque Focus sheet covers the queue at bar height.
+                let focus_top = screen_rect.top() + focus_unified_y_offset(screen_rect.height(), focus_t);
+                let bar_top = compute_floating_playbar_rect(screen_rect, bar_style).top();
+                let covered = ((bar_top - focus_top) / (bar_top - screen_rect.top())).clamp(0.0, 1.0);
+                host_rect.max.x = egui::lerp(drawer.left()..=screen_rect.right(), covered);
+            }
             let base_rect = if floating_bar {
-                let float_avail = Rect::from_min_max(
-                    screen_rect.min,
-                    pos2(screen_rect.left() + avail_w, screen_rect.bottom()),
-                );
-                compute_floating_playbar_rect(float_avail, bar_style)
+                compute_floating_playbar_rect(host_rect, bar_style)
             } else {
                 Rect::from_min_size(
                     pos2(screen_rect.left(), screen_rect.bottom() - SHARED_PLAYER_BAR_H),
-                    vec2(avail_w, SHARED_PLAYER_BAR_H),
+                    vec2(screen_rect.width(), SHARED_PLAYER_BAR_H),
                 )
             };
             let bar_rect = if vibe_attached_bar && !show_persistent_dock {
@@ -1237,7 +1245,7 @@ impl M3eShellState {
                         let (bar_rep, go_vibe) = self.render_shared_player_bar(
                             ui,
                             bar_rect,
-                            avail_w,
+                            host_rect.width(),
                             &palette,
                             lang,
                             classic,
@@ -1588,17 +1596,23 @@ impl M3eShellState {
         .min((screen.width() - 320.0).max(260.0).min(screen.width()));
         let visible_w = (drawer_w * q).max(1.0);
         let mut body_repaint = false;
+        let mut visible_sheet = Rect::NOTHING;
+        let floating_bar = is_floating_player_bar(classic.appearance.m3e.player_bar_style);
 
-        let panel_resp = egui::SidePanel::right("bong_m3e_queue_sheet")
+        egui::SidePanel::right("bong_m3e_queue_sheet")
             .resizable(false)
             .exact_width(visible_w)
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
-                if panel_rect.height() <= 0.0 || panel_rect.width() <= 0.0 {
+                let mut panel_rect = ui.max_rect();
+                if floating_bar {
+                    panel_rect.max.y -= 10.0;
+                }
+                if !panel_rect.is_positive() {
                     return;
                 }
+                visible_sheet = panel_rect;
                 let sheet_rect = Rect::from_min_size(
                     panel_rect.min,
                     vec2(drawer_w, panel_rect.height()),
@@ -1742,16 +1756,16 @@ impl M3eShellState {
                 );
             });
 
-        self.last_queue_drawer_rect = Some(panel_resp.response.rect);
+        self.last_queue_drawer_rect = visible_sheet.is_positive().then_some(visible_sheet);
         let width_changed = if allow_resize
             && self.queue_drawer_open
             && !is_animating
-            && panel_resp.response.rect.is_positive()
+            && visible_sheet.is_positive()
         {
             crate::ui::classic::queue::handle_queue_left_edge_resize(
                 ctx,
                 &classic.theme,
-                panel_resp.response.rect,
+                visible_sheet,
                 &mut classic.appearance.queue_drawer_width,
                 screen.width(),
             )
@@ -11106,20 +11120,53 @@ mod tests {
     }
 
     #[test]
-    fn vibe_queue_button_flashes_up_next_without_opening_duplicate_drawer_and_opens_when_hidden() {
+    fn vibe_q_shortcut_highlights_up_next_and_leaves_global_queue_closed() {
         let mut h = TestShellHarness::new(M3eDestination::Bento);
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
-        // 1) With WIDGET_UP_NEXT visible, Queue toggle on Vibe flashes Up Next and does NOT open drawer.
-        h.shell.bento_state.focus_up_next_card();
-        assert!(!h.shell.is_queue_open());
-        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let (frame, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let liked = i18n::m3e_text(h.classic.appearance.language, M3eTextKey::LikedTab);
+        let liked_label = format!("{liked} (0)");
+        let liked_pos = frame.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Text(text) if text.galley.text() == liked_label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        }).expect("Liked segment on Vibe");
+        h.click(&ctx, screen, liked_pos, 0.032);
+        assert_eq!(h.shell.bento_state.queue_tab(), super::super::bento::QueueTab::Liked);
+
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.080),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Q, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            assert!(crate::app::consume_shortcut_actions(ctx).contains(&crate::app::ShortcutAction::ToggleQueue));
+            h.shell.toggle_queue_in_context(false);
+        });
+        let (frame, _) = h.step(&ctx, screen, 0.096, Vec::new(), false);
+        assert_eq!(h.shell.bento_state.queue_tab(), super::super::bento::QueueTab::UpNext);
         assert!(!h.shell.is_queue_open());
         assert!(h.shell.last_queue_drawer_rect().is_none());
+        assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Rect(ring)
+            if ring.stroke.width == 3.0 && ring.stroke.color.a() > 200
+                && ring.stroke_kind == egui::StrokeKind::Inside && ring.rect.height() > 100.0
+        )), "Q must paint a strong inside ring around the Up Next card");
 
-        // 2) R4: Side Queue Drawer stays blocked on Vibe even when WIDGET_UP_NEXT is hidden/removed.
+        for i in 1..=50 {
+            let _ = h.step(&ctx, screen, 0.096 + i as f64 * 0.016, Vec::new(), false);
+            if i == 20 {
+                assert!(h.shell.bento_state.up_next_flash_value() > 0.05);
+            }
+        }
+        assert_eq!(h.shell.bento_state.up_next_flash_value(), 0.0);
+
         h.classic
             .appearance
             .m3e
@@ -11127,7 +11174,8 @@ mod tests {
             .retain(|w| w.id != WIDGET_UP_NEXT);
         h.classic.appearance.m3e.show_queue_widget = false;
         h.shell.toggle_queue_in_context(false);
-        let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
+        let _ = h.step(&ctx, screen, 0.912, Vec::new(), false);
+        assert_eq!(h.shell.bento_state.up_next_flash_value(), 0.0);
         assert!(!h.shell.is_queue_open());
         assert!(h.shell.last_queue_drawer_rect().is_none());
     }
@@ -11296,6 +11344,7 @@ mod tests {
             .last_queue_drawer_rect()
             .expect("queue drawer must be open before Focus");
 
+        let dock_before = h.shell.last_mini_dock_rect().expect("Playbar before Focus");
         // Enter Focus View: queue_drawer_open MUST remain true while sliding up!
         h.shell.toggle_focus();
         t += 0.032;
@@ -11312,15 +11361,23 @@ mod tests {
         );
 
         // Settle Focus View at focus_t == 1.0 (opaque): queue_drawer_open stays true while occluded.
+        let mut bar_moved_during_slide = false;
         for _ in 0..180 {
             t += 0.016;
             let _ = h.step(&ctx, screen, t, Vec::new(), false);
+            if let Some(drawer) = h.shell.last_queue_drawer_rect() {
+                let bar = h.shell.last_mini_dock_rect().expect("Playbar during Focus slide");
+                let focus_top = screen.top() + focus_unified_y_offset(screen.height(), h.shell.focus_spring.value);
+                assert!(bar.right() <= drawer.left() || bar.top() >= focus_top);
+                bar_moved_during_slide |= bar.center().x > dock_before.center().x + 1.0;
+            }
             if !h.shell.needs_repaint() {
                 break;
             }
         }
         assert!(h.shell.is_focus_open());
         assert!(h.shell.is_queue_open(), "settled Focus must keep queue_drawer_open intact");
+        assert!(bar_moved_during_slide, "floating Playbar must recenter before Focus settles");
 
         // Mouse wheel over Focus Up Next panel scrolls the list (R1.1).
         let up_next_pt = pos2(screen.width() * 0.75, screen.height() * 0.5);
@@ -12798,7 +12855,14 @@ mod tests {
             let (frame, _) = h.step(&ctx, screen, 0.016 * (index + 1) as f64, Vec::new(), false);
             let bar = h.shell.last_mini_dock_rect().expect("Playbar");
             let drawer = h.shell.last_queue_drawer_rect().expect("Global Queue Drawer");
-            assert!((bar.top() - drawer.bottom() - PLAYBAR_CONTENT_GAP_PX).abs() < 0.5, "{style:?}");
+            if is_floating_player_bar(style) {
+                assert!((screen.bottom() - drawer.bottom() - 10.0).abs() < 0.5, "{style:?}");
+                assert!(bar.right() <= drawer.left());
+                assert!((bar.center().x - (screen.left() + drawer.left()) * 0.5).abs() < 0.5);
+            } else {
+                assert!((bar.top() - drawer.bottom() - PLAYBAR_CONTENT_GAP_PX).abs() < 0.5, "{style:?}");
+                assert_eq!(bar.width(), screen.width());
+            }
             let bottom_cap = frame.shapes.iter().find_map(|entry| match &entry.shape {
                 Shape::Rect(cap) if cap.rect.height() == 2.0 && cap.rect.width() > 100.0
                     && drawer.contains_rect(cap.rect) && cap.rect.center().y > drawer.center().y =>

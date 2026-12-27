@@ -50,12 +50,13 @@ fn segmented_selector<T: Copy + PartialEq>(
     palette: &M3ePalette,
 ) -> Option<T> {
     let mut picked = None;
-    let total_w = ui.available_width().max(180.0);
+    let total_w = ui.available_width();
     let track_h = 32.0_f32;
     let gap = 3.0_f32;
     let pad = 3.0_f32;
     let n = options.len().max(1) as f32;
-    let chip_w = ((total_w - pad * 2.0 - gap * (n - 1.0)) / n).max(36.0);
+    let inner_w = (total_w - pad * 2.0).max(0.0);
+    let chip_w = ((inner_w - gap * (n - 1.0)) / n).max(0.0);
     let chip_h = track_h - pad * 2.0;
 
     Frame::new()
@@ -65,7 +66,7 @@ fn segmented_selector<T: Copy + PartialEq>(
         .inner_margin(Margin::same(pad as i8))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
-                vec2((total_w - pad * 2.0).max(40.0), chip_h),
+                vec2(inner_w, chip_h),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -151,7 +152,7 @@ pub fn render_wave_ui2c3_controls(
         .stroke(Stroke::NONE)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width().max(220.0));
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
 
             ui.label(
@@ -236,7 +237,7 @@ pub fn render_wave_ui2c3_controls(
                 out.needs_repaint = true;
             }
 
-            let btn_w = ui.available_width().max(160.0);
+            let btn_w = ui.available_width();
             let (btn_rect, btn_resp) =
                 ui.allocate_exact_size(vec2(btn_w, 34.0), Sense::click());
             let btn_resp = btn_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -281,7 +282,7 @@ pub fn render_wave_ui2c3_controls(
                 tr(lang, "Phông chữ đồng hồ", "Clock Font Preference"),
             );
             let gap = 6.0_f32;
-            let chip_w = ((ui.available_width() - gap) * 0.5).max(80.0);
+            let chip_w = ((ui.available_width() - gap) * 0.5).max(0.0);
             let chip_h = 32.0_f32;
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = gap;
