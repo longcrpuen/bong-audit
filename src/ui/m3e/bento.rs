@@ -1997,6 +1997,9 @@ pub fn render_bento_canvas(
     if bento.up_next_flash.step(dt) {
         out.needs_repaint = true;
     }
+    if bento.up_next_pointer_held && !ui.input(|i| i.pointer.primary_down() && i.focused) {
+        bento.set_up_next_pointer_held(false);
+    }
     if bento.step_up_next_trace(dt) {
         out.needs_repaint = true;
         ui.ctx().request_repaint();
@@ -2027,29 +2030,12 @@ pub fn render_bento_canvas(
             || input.queue_drawer_open
             || bento.prev_queue_drawer_open
             || settings_drawer_was_open;
-        if !modal_blocking_esc {
-            let esc_consumed =
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            let esc_raw = !esc_consumed
-                && ui.input(|i| {
-                    i.raw.events.iter().any(|ev| {
-                        matches!(
-                            ev,
-                            egui::Event::Key {
-                                key: egui::Key::Escape,
-                                pressed: true,
-                                repeat: false,
-                                modifiers,
-                                ..
-                            } if modifiers.is_none()
-                        )
-                    })
-                });
-            if esc_consumed || esc_raw {
-                bento.edit_mode = false;
-                bento.edit_drag = None;
-                out.needs_repaint = true;
-            }
+        if !modal_blocking_esc
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            bento.edit_mode = false;
+            bento.edit_drag = None;
+            out.needs_repaint = true;
         }
     }
     bento.prev_queue_drawer_open = input.queue_drawer_open;
@@ -4761,15 +4747,12 @@ fn render_heatmap_widget(
                                 ui.id().with(("bento_heatmap_cell", w, d)),
                                 Sense::hover(),
                             );
-                            ui.painter().rect_filled(cell_rect, cell_r, fill);
-                            if resp.hovered() {
-                                ui.painter().rect_stroke(
-                                    cell_rect,
-                                    cell_r,
-                                    Stroke::new(1.0_f32, palette.on_surface),
-                                    StrokeKind::Inside,
-                                );
-                            }
+                            let cell_fill = if resp.hovered() {
+                                mix_rgb(fill, palette.on_surface, 0.14)
+                            } else {
+                                fill
+                            };
+                            ui.painter().rect_filled(cell_rect, cell_r, cell_fill);
                             let mins = secs / 60;
                             let tip = match (input.lang, known) {
                                 (AppLanguage::Vi, true) => {
@@ -10512,5 +10495,118 @@ mod tests {
             expr_meshes, off_meshes,
             "WIDGET_HERO_ART must emit zero block decor meshes (off={off_meshes}, expressive={expr_meshes})"
         );
+    }
+
+    #[test]
+    fn heatmap_hover_uses_tonal_fill_with_zero_rect_stroke() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let cfg = M3eConfig::default();
+        let audio = sample_audio(false, false);
+        let dsp = AudioDspConfig::default();
+        let liked_ids = HashSet::new();
+        let liked_tracks = Vec::new();
+        let history = Vec::new();
+        let home_feed = HomeFeedState::default();
+        let downloads = DownloadsUiState::default();
+        let stats = ListeningStatsSnapshot::default();
+        let mut seek_wheel = SeekWheel::default();
+        let mut volume_wheel = VolumeWheel::default();
+        let zone = Rect::from_min_size(pos2(20.0, 20.0), vec2(440.0, 220.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+
+        let mut run = |hover: Option<Pos2>| {
+            let input = BentoRenderInput {
+                audio: &audio,
+                dsp: &dsp,
+                liked_ids: &liked_ids,
+                liked_tracks: &liked_tracks,
+                history: &history,
+                home_feed: &home_feed,
+                downloads: &downloads,
+                listening_stats: &stats,
+                artwork: &mut artwork,
+                seek_wheel: &mut seek_wheel,
+                volume_wheel: &mut volume_wheel,
+                wheel_target_ms: None,
+                queue_drawer_open: false,
+                palette: &palette,
+                lang: AppLanguage::En,
+                is_dark: true,
+                arrive_active: false,
+                window_visible_unminimized: true,
+            };
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: hover.into_iter().map(egui::Event::PointerMoved).collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_heatmap_widget(
+                            ui,
+                            zone,
+                            &cfg,
+                            false,
+                            None,
+                            &input,
+                            CornerRadius::same(20),
+                            BentoSurfaceRole::SurfaceContainerLow,
+                        );
+                    });
+                },
+            )
+        };
+
+        let idle_frame = run(None);
+        let (cell_rect, idle_fill) = idle_frame
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Rect(rs)
+                    if zone.contains_rect(rs.rect)
+                        && rs.rect.width() >= 9.5
+                        && rs.rect.width() <= 24.0
+                        && (rs.rect.width() - rs.rect.height()).abs() < 2.0 =>
+                {
+                    Some((rs.rect, rs.fill))
+                }
+                _ => None,
+            })
+            .expect("heatmap cell rect");
+
+        let hover_frame = run(Some(cell_rect.center()));
+        let mut saw_cell = false;
+        for cs in &hover_frame.shapes {
+            if let Shape::Rect(rs) = &cs.shape {
+                if (rs.rect.min - cell_rect.min).length() < 0.5
+                    && (rs.rect.max - cell_rect.max).length() < 0.5
+                {
+                    assert_eq!(
+                        rs.stroke.width, 0.0,
+                        "hovered heatmap cell must emit zero rect_stroke (Rule D)"
+                    );
+                    assert_eq!(
+                        rs.fill,
+                        mix_rgb(idle_fill, palette.on_surface, 0.14),
+                        "hovered heatmap cell must apply tonal hover fill"
+                    );
+                    saw_cell = true;
+                }
+            }
+        }
+        assert!(saw_cell, "expected hovered heatmap cell fill shape");
     }
 }

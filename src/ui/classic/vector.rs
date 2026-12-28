@@ -49,6 +49,8 @@ pub enum IconKey {
     Hamburger,
     Close,
     Layers,
+    Palette,
+    Clock,
     Trash,
     ChevronUp,
     ChevronDown,
@@ -75,7 +77,7 @@ pub enum IconKey {
 
 #[cfg(test)]
 impl IconKey {
-    pub const ALL_CORE: [IconKey; 39] = [
+    pub const ALL_CORE: [IconKey; 41] = [
         Self::Home,
         Self::Explore,
         Self::Feed,
@@ -109,6 +111,8 @@ impl IconKey {
         Self::Trash,
         Self::Close,
         Self::Layers,
+        Self::Palette,
+        Self::Clock,
         Self::MoreVert,
         Self::MoreHoriz,
         Self::FullscreenEnter,
@@ -287,6 +291,22 @@ const ICON_LAYERS: [VectorIcon; 2] = [
     stroke24("M 4.2 14.4 L 10.7 19.0 Q 12 19.9 13.3 19.0 L 19.8 14.4", 2.35),
 ];
 
+const ICON_PALETTE: [VectorIcon; 5] = [
+    stroke24(
+        "M 12 3.2 C 7.0 3.2 3.2 7.0 3.2 12.0 C 3.2 16.9 7.1 20.8 12.0 20.8 C 13.5 20.8 14.5 19.8 14.5 18.6 C 14.5 18.0 14.2 17.5 13.9 17.1 C 13.5 16.7 13.3 16.2 13.3 15.7 C 13.3 14.6 14.2 13.8 15.3 13.8 H 17.2 C 19.3 13.8 20.8 12.2 20.8 10.1 C 20.8 6.1 16.9 3.2 12.0 3.2 Z",
+        2.1,
+    ),
+    fill24("M 7.6 10.15 A 1.25 1.25 0 1 1 7.6 12.65 A 1.25 1.25 0 1 1 7.6 10.15 Z"),
+    fill24("M 9.8 6.35 A 1.25 1.25 0 1 1 9.8 8.85 A 1.25 1.25 0 1 1 9.8 6.35 Z"),
+    fill24("M 14.2 6.35 A 1.25 1.25 0 1 1 14.2 8.85 A 1.25 1.25 0 1 1 14.2 6.35 Z"),
+    fill24("M 16.8 9.15 A 1.25 1.25 0 1 1 16.8 11.65 A 1.25 1.25 0 1 1 16.8 9.15 Z"),
+];
+
+const ICON_CLOCK: [VectorIcon; 2] = [
+    stroke24("M 12 3.4 A 8.6 8.6 0 1 1 12 20.6 A 8.6 8.6 0 1 1 12 3.4 Z", 2.15),
+    stroke24("M 12 7.4 V 12.2 L 15.4 14.6", 2.15),
+];
+
 const ICON_TRASH: [VectorIcon; 1] = [stroke24(
     "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
     1.9,
@@ -455,6 +475,8 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Hamburger => &ICON_HAMBURGER,
         IconKey::Close => &ICON_CLOSE,
         IconKey::Layers => &ICON_LAYERS,
+        IconKey::Palette => &ICON_PALETTE,
+        IconKey::Clock => &ICON_CLOCK,
         IconKey::Trash => &ICON_TRASH,
         IconKey::ChevronUp => &ICON_CHEVRON_UP,
         IconKey::ChevronDown => &ICON_CHEVRON_DOWN,
@@ -1621,5 +1643,20 @@ mod tests {
             assert!(o > 0, "{outline:?} must rasterize non-zero ink");
             assert!(f > o, "{filled:?} ({f}) must be heavier than {outline:?} ({o})");
         }
+    }
+
+    #[test]
+    fn palette_and_clock_icons_are_in_all_core_and_rasterize_distinctly() {
+        assert!(IconKey::ALL_CORE.contains(&IconKey::Palette));
+        assert!(IconKey::ALL_CORE.contains(&IconKey::Clock));
+        let palette = rasterize_icon_for_preset(PresetId::Fluent, IconKey::Palette, 32);
+        let clock = rasterize_icon_for_preset(PresetId::Fluent, IconKey::Clock, 32);
+        let layers = rasterize_icon_for_preset(PresetId::Fluent, IconKey::Layers, 32);
+        let bento = rasterize_icon_for_preset(PresetId::Fluent, IconKey::BentoGrid, 32);
+        let ink = |img: &ColorImage| -> u64 { img.pixels.iter().map(|p| u64::from(p.a())).sum() };
+        assert!(ink(&palette) > 0 && ink(&clock) > 0);
+        assert_ne!(palette.pixels, clock.pixels);
+        assert_ne!(palette.pixels, layers.pixels);
+        assert_ne!(clock.pixels, bento.pixels);
     }
 }

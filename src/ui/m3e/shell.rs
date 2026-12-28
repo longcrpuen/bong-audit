@@ -447,6 +447,7 @@ pub struct M3eShellState {
     last_playbar_right_inner_rect: Option<Rect>,
     discarded_vibe_pass: Option<u64>,
     search_pill_had_focus_last_frame: bool,
+    search_escape_dismissed: bool,
     arrive_armed: bool,
     arrive_epoch: u64,
     last_dest: M3eDestination,
@@ -534,6 +535,7 @@ impl Default for M3eShellState {
             last_playbar_right_inner_rect: None,
             discarded_vibe_pass: None,
             search_pill_had_focus_last_frame: false,
+            search_escape_dismissed: false,
             arrive_armed: false,
             arrive_epoch: 0,
             last_dest: M3eDestination::Bento,
@@ -546,6 +548,7 @@ impl Default for M3eShellState {
 }
 
 impl M3eShellState {
+    #[cfg(test)]
     #[inline]
     pub fn is_settings_open(&self) -> bool {
         self.settings_open
@@ -585,6 +588,7 @@ impl M3eShellState {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_queue_open(&self) -> bool {
         self.queue_drawer_open
@@ -594,6 +598,99 @@ impl M3eShellState {
     pub fn close_queue(&mut self) {
         self.queue_drawer_open = false;
         self.focus_state.up_next_open = false;
+    }
+
+    /// Single authoritative M3E `Escape` dismissal chain.
+    ///
+    /// Returns `true` when `Key::Escape` was consumed to blur search or dismiss
+    /// strictly one top-most layer in priority order.
+    pub fn handle_escape(
+        &mut self,
+        ctx: &egui::Context,
+        account: &mut crate::ui::state::AccountUiState,
+        window_fullscreen: bool,
+        out_toggle_fullscreen: &mut bool,
+    ) -> bool {
+        let hotkey_recording = self.settings_drawer_state.recording_hotkey.is_some()
+            || ctx.data(|d| {
+                d.get_temp::<bool>(Id::new(crate::ui::hotkeys::HOTKEY_RECORDING_KEY))
+                    .unwrap_or(false)
+            });
+        if hotkey_recording {
+            return false;
+        }
+
+        let search_edit_id = Id::new(M3E_GLOBAL_SEARCH_EDIT_ID);
+        let search_owns_keyboard =
+            ctx.memory(|m| m.has_focus(search_edit_id)) || self.search_pill_had_focus_last_frame;
+        if search_owns_keyboard {
+            let ime_event = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Ime(_)))
+            });
+            if !ime_event
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                ctx.memory_mut(|m| m.surrender_focus(search_edit_id));
+                self.search_pill_had_focus_last_frame = false;
+                self.search_escape_dismissed = true;
+                return true;
+            }
+            return false;
+        }
+
+        let menu_mem_id = Id::new(M3E_MENU_MEMORY_KEY);
+        let has_menu = ctx
+            .data(|d| d.get_temp::<ActiveM3eMenu>(menu_mem_id))
+            .is_some();
+
+        // Allow Escape to dismiss an open context menu or Account popover even when the
+        // manual oauth_token TextEdit inside the popover holds keyboard focus.
+        if !has_menu && !account.popover_open && ctx.wants_keyboard_input() {
+            return false;
+        }
+
+        let has_target = has_menu
+            || account.popover_open
+            || self.focus_state.bg_popover_open
+            || self.settings_open
+            || self.focus_view_open
+            || window_fullscreen
+            || self.queue_drawer_open
+            || self.bento_state.edit_mode;
+        if !has_target
+            || !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            return false;
+        }
+
+        if has_menu {
+            ctx.data_mut(|d| d.remove::<ActiveM3eMenu>(menu_mem_id));
+        } else if account.popover_open {
+            account.popover_open = false;
+            account.manual_token_open = false;
+            account.manual_token_input.clear();
+            ctx.memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        } else if self.focus_state.bg_popover_open {
+            self.focus_state.bg_popover_open = false;
+        } else if self.settings_open {
+            self.settings_open = false;
+        } else if self.focus_view_open || window_fullscreen {
+            self.focus_view_open = false;
+            if window_fullscreen {
+                *out_toggle_fullscreen = true;
+            }
+        } else if self.queue_drawer_open {
+            self.close_queue();
+        } else if self.bento_state.edit_mode {
+            self.bento_state.exit_edit_mode();
+        }
+        true
     }
 
     /// Jumps cleanly to a top-level M3E destination, closing Studio drawer and Focus View.
@@ -684,6 +781,7 @@ impl M3eShellState {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_focus_open(&self) -> bool {
         self.focus_view_open
@@ -980,30 +1078,6 @@ impl M3eShellState {
         let mut out = ClassicFrameOutput::default();
         let lang = classic.appearance.language;
 
-        if !ctx.wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            let menu_mem_id = Id::new(M3E_MENU_MEMORY_KEY);
-            if ctx.data(|d| d.get_temp::<ActiveM3eMenu>(menu_mem_id)).is_some() {
-                ctx.data_mut(|d| d.remove::<ActiveM3eMenu>(menu_mem_id));
-            } else if input.account.popover_open {
-                input.account.popover_open = false;
-                input.account.manual_token_open = false;
-                input.account.manual_token_input.clear();
-            } else if self.settings_open {
-                self.settings_open = false;
-            } else if self.focus_view_open || input.window_fullscreen {
-                self.focus_view_open = false;
-                if input.window_fullscreen {
-                    out.win_actions.toggle_fullscreen = true;
-                }
-            } else if self.queue_drawer_open {
-                self.queue_drawer_open = false;
-            } else if self.bento_state.edit_mode {
-                self.bento_state.exit_edit_mode();
-            }
-        }
-
         let entered_fullscreen = input.window_fullscreen && !self.last_window_fullscreen;
         self.last_window_fullscreen = input.window_fullscreen;
         let in_focus = self.focus_view_open || input.window_fullscreen;
@@ -1024,6 +1098,8 @@ impl M3eShellState {
 
         if in_focus {
             input.account.popover_open = false;
+            input.account.manual_token_open = false;
+            input.account.manual_token_input.clear();
         }
 
         let show_bento = self.destination == M3eDestination::Bento
@@ -2703,7 +2779,7 @@ impl M3eShellState {
         } else {
             palette.surface_container_high
         };
-        let edit_id = Id::new("m3e_global_search_pill");
+        let edit_id = Id::new(M3E_GLOBAL_SEARCH_EDIT_ID);
         let ctx = ui.ctx().clone();
         let mut edit = None;
         self.last_search_pill_rect = Rect::NOTHING;
@@ -2786,6 +2862,9 @@ impl M3eShellState {
         }
 
         let search = &mut classic.search_bar;
+        if std::mem::take(&mut self.search_escape_dismissed) {
+            dismiss_search_suggestions(search);
+        }
         let editor_visible = edit.is_some();
         let mut submitted = edit.flatten();
         if editor_visible {
@@ -3129,6 +3208,10 @@ impl M3eShellState {
                     .clicked()
                 };
                 let mut child_clicked = false;
+                let show_back_to_vibe = self.destination != M3eDestination::Bento
+                    || input.playlist_page.is_some()
+                    || input.artist_page.is_some();
+                let narrow_right_w = if show_back_to_vibe { 144.0 } else { 96.0 };
 
                 let (left_rect, center_rect, right_rect) = if let (Some(ti), Some(tr)) =
                     (track_island_opt, transport_island_opt)
@@ -3146,7 +3229,7 @@ impl M3eShellState {
                             .clamp(190.0, 290.0)
                             .min((trans_inner.width() * 0.40).max(160.0))
                     } else {
-                        96.0
+                        narrow_right_w
                     };
                     let right_r = Rect::from_min_size(
                         pos2(
@@ -3169,7 +3252,7 @@ impl M3eShellState {
                             .clamp(240.0, 320.0)
                             .min((bar_w * 0.34).max(180.0))
                     } else {
-                        96.0
+                        narrow_right_w
                     };
                     let left_w = (bar_w * 0.28)
                         .clamp(240.0, 340.0)
@@ -3607,9 +3690,6 @@ impl M3eShellState {
 
                 // Right zone: [Speaker + Volume Slider + %] · 12 px · [Queue 40x40] · [Back to Vibe 40x40?].
                 // Keep Back-to-Vibe visible while in Focus so Queue and Volume never jump horizontally.
-                let show_back_to_vibe = self.destination != M3eDestination::Bento
-                    || input.playlist_page.is_some()
-                    || input.artist_page.is_some();
                 let right_inner = Rect::from_center_size(
                     right_rect.center(),
                     vec2(right_rect.width(), 40.0),
@@ -4537,6 +4617,7 @@ fn paint_m3e_account_avatar(
 }
 
 const M3E_MENU_MEMORY_KEY: &str = "bong_m3e_track_menu";
+const M3E_GLOBAL_SEARCH_EDIT_ID: &str = "m3e_global_search_pill";
 
 #[derive(Clone, Copy)]
 struct ActiveM3eMenu {
@@ -6763,6 +6844,7 @@ fn render_search_tab(
             if let Some(top_track) = top {
                 crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
                     let top_list_id = Id::new("m3e_search_top_drag");
+                    let mut play_btn_clicked = false;
                     let card_resp = Frame::new()
                         .fill(palette.primary_container)
                         .corner_radius(card_r)
@@ -6818,6 +6900,7 @@ fn render_search_tab(
                                     )
                                     .clicked()
                                     {
+                                        play_btn_clicked = true;
                                         actions.set_queue_and_play =
                                             Some((vec![top_track.clone()], 0));
                                     }
@@ -6825,7 +6908,8 @@ fn render_search_tab(
                             });
                         })
                         .response
-                        .interact(Sense::click());
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
                     if queue_open {
                         crate::ui::row_drag::grip_rect(
                             ui,
@@ -6843,7 +6927,7 @@ fn render_search_tab(
                             input.artwork,
                         );
                     }
-                    let _ = render_m3e_track_context_menu(
+                    let menu_active = render_m3e_track_context_menu(
                         ui.ctx(),
                         ui.id().with(("m3e_top_result_menu", top_track.id)),
                         &card_resp,
@@ -6856,6 +6940,9 @@ fn render_search_tab(
                         actions,
                         open_external_url,
                     );
+                    if card_resp.clicked() && !play_btn_clicked && !menu_active {
+                        actions.set_queue_and_play = Some((vec![top_track.clone()], 0));
+                    }
                 });
             }
 
@@ -9184,6 +9271,13 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
+                    let mut esc_toggle_fullscreen = false;
+                    let _ = self.shell.handle_escape(
+                        ctx,
+                        &mut self.account,
+                        window_fullscreen,
+                        &mut esc_toggle_fullscreen,
+                    );
                     frame_out = self.shell.render_frame(
                         ctx,
                         &mut self.classic,
@@ -9225,6 +9319,7 @@ mod tests {
                             downloads: &mut self.downloads,
                         },
                     );
+                    frame_out.win_actions.toggle_fullscreen |= esc_toggle_fullscreen;
                 },
             );
             (full, frame_out)
@@ -13799,5 +13894,217 @@ mod tests {
             win_out.toggle_mini_player,
             "clicking Playbar Mini Player button must forward win_actions.toggle_mini_player"
         );
+    }
+
+    #[test]
+    fn unified_escape_priority_chain_and_hotkey_recording_guard() {
+        let esc_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut shell = M3eShellState::default();
+        let mut account = AccountUiState {
+            popover_open: true,
+            manual_token_open: true,
+            manual_token_input: "secret_token".into(),
+            ..Default::default()
+        };
+        shell.focus_state.bg_popover_open = true;
+        shell.settings_open = true;
+        shell.focus_view_open = true;
+        shell.queue_drawer_open = true;
+        shell.bento_state.edit_mode = true;
+
+        // 0) hotkey_recording blocks Escape from closing any overlay or drawer.
+        shell.settings_drawer_state.recording_hotkey =
+            Some(bong::config::HotkeyAction::ToggleM3eStudio);
+        let mut toggle_fs = false;
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(!shell.handle_escape(ctx, &mut account, true, &mut toggle_fs));
+        });
+        assert!(shell.settings_open && account.popover_open && !toggle_fs);
+        shell.settings_drawer_state.recording_hotkey = None;
+
+        // Open ActiveM3eMenu and simulate keyboard focus inside manual_token TextEdit.
+        let menu_mem_id = Id::new(M3E_MENU_MEMORY_KEY);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                menu_mem_id,
+                ActiveM3eMenu {
+                    id: Id::new("test_ctx_menu"),
+                    pos: pos2(200.0, 200.0),
+                },
+            );
+        });
+
+        // 1) ActiveM3eMenu closes first.
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(shell.handle_escape(ctx, &mut account, true, &mut toggle_fs));
+        });
+        assert!(ctx.data(|d| d.get_temp::<ActiveM3eMenu>(menu_mem_id)).is_none());
+        assert!(account.popover_open && shell.focus_state.bg_popover_open && shell.settings_open);
+
+        // 2) account.popover_open closes even when manual token TextEdit holds keyboard focus.
+        let token_edit_id = Id::new("test_manual_token_edit");
+        ctx.memory_mut(|m| m.request_focus(token_edit_id));
+        let _ = ctx.run(esc_input(), |ctx| {
+            // Confirm TextEdit focus does not prevent closing account popover.
+            assert!(shell.handle_escape(ctx, &mut account, true, &mut toggle_fs));
+        });
+        assert!(!account.popover_open);
+        assert!(!account.manual_token_open);
+        assert!(account.manual_token_input.is_empty());
+        assert!(shell.focus_state.bg_popover_open && shell.settings_open);
+
+        // 3) focus_state.bg_popover_open closes without closing Settings, Focus View, or fullscreen.
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(shell.handle_escape(ctx, &mut account, true, &mut toggle_fs));
+        });
+        assert!(!shell.focus_state.bg_popover_open);
+        assert!(shell.settings_open && shell.focus_view_open && !toggle_fs);
+
+        // 4) settings_open closes next.
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(shell.handle_escape(ctx, &mut account, true, &mut toggle_fs));
+        });
+        assert!(!shell.settings_open);
+        assert!(shell.focus_view_open && !toggle_fs);
+
+        // 5) focus_view_open || window_fullscreen closes Focus and requests fullscreen exit.
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(shell.handle_escape(ctx, &mut account, true, &mut toggle_fs));
+        });
+        assert!(!shell.focus_view_open);
+        assert!(toggle_fs);
+        assert!(shell.queue_drawer_open && shell.bento_state.edit_mode);
+
+        // 6) queue_drawer_open closes next.
+        toggle_fs = false;
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(shell.handle_escape(ctx, &mut account, false, &mut toggle_fs));
+        });
+        assert!(!shell.queue_drawer_open);
+        assert!(shell.bento_state.edit_mode);
+
+        // 7) bento_state.edit_mode exits last.
+        let _ = ctx.run(esc_input(), |ctx| {
+            assert!(shell.handle_escape(ctx, &mut account, false, &mut toggle_fs));
+        });
+        assert!(!shell.bento_state.edit_mode);
+    }
+
+    #[test]
+    fn narrow_playbar_below_760_keeps_all_three_right_wing_buttons_unclipped() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.state.active_track = Some(sample_track(77, "Narrow Bar Track"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 800.0));
+
+        let (frame, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let right_inner = h
+            .shell
+            .last_playbar_right_inner_rect
+            .expect("right inner rect");
+        assert!(
+            right_inner.width() >= 144.0 - 0.5,
+            "narrow playbar with Back-to-Vibe must reserve >= 144px, got {}",
+            right_inner.width()
+        );
+        let mut right_40s = Vec::new();
+        fn collect(shape: &Shape, zone: Rect, out: &mut Vec<Rect>) {
+            match shape {
+                Shape::Rect(rs)
+                    if zone.contains_rect(rs.rect.shrink(0.5))
+                        && (rs.rect.width() - 40.0).abs() < 0.5
+                        && (rs.rect.height() - 40.0).abs() < 0.5 =>
+                {
+                    out.push(rs.rect);
+                }
+                Shape::Vec(v) => v.iter().for_each(|s| collect(s, zone, out)),
+                _ => {}
+            }
+        }
+        for cs in &frame.shapes {
+            collect(&cs.shape, right_inner, &mut right_40s);
+        }
+        assert_eq!(
+            right_40s.len(),
+            3,
+            "all 3 right-wing buttons (Mini, Queue, Back-to-Vibe) must fit unclipped at 700px"
+        );
+    }
+
+    #[test]
+    fn search_top_result_card_click_plays_track() {
+        let mut h = TestShellHarness::new(M3eDestination::Search);
+        let top = sample_track(808, "Top Hit Anthem");
+        h.search_state.results.top_track = Some(top.clone());
+        h.search_state.results.tracks = vec![top.clone()];
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 800.0));
+
+        let mut frame = egui::FullOutput::default();
+        for i in 0..20 {
+            frame = h.step(&ctx, screen, 0.02 * (i + 1) as f64, Vec::new(), false).0;
+        }
+        let title_pos = frame
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Text(ts) if ts.galley.text() == "Top Hit Anthem" => {
+                    Some(ts.pos + ts.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("Top Result title");
+
+        let _ = h.step(
+            &ctx,
+            screen,
+            0.50,
+            vec![
+                egui::Event::PointerMoved(title_pos),
+                egui::Event::PointerButton {
+                    pos: title_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        let (_, out) = h.step(
+            &ctx,
+            screen,
+            0.52,
+            vec![
+                egui::Event::PointerMoved(title_pos),
+                egui::Event::PointerButton {
+                    pos: title_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        let (queued, idx) = out
+            .view_actions
+            .set_queue_and_play
+            .expect("clicking Top Result card body must trigger set_queue_and_play");
+        assert_eq!(idx, 0);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, 808);
     }
 }

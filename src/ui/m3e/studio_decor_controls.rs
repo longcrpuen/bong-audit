@@ -224,7 +224,7 @@ pub fn render_morphing_randomizer_control(
                 font_medium(ui.ctx(), 11.5),
                 palette.on_surface_variant,
             );
-            let (rect, response) = ui.allocate_exact_size(
+            let (rect, mut response) = ui.allocate_exact_size(
                 vec2(text.size().x + 16.0, 28.0),
                 if enabled {
                     Sense::click()
@@ -232,7 +232,9 @@ pub fn render_morphing_randomizer_control(
                     Sense::empty()
                 },
             );
-            let response = response.on_hover_cursor(CursorIcon::PointingHand);
+            if enabled {
+                response = response.on_hover_cursor(CursorIcon::PointingHand);
+            }
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
             let opacity = if enabled { 1.0 } else { 0.5 };
             ui.painter().rect_filled(

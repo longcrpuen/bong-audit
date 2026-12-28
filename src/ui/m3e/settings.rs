@@ -100,6 +100,15 @@ impl StudioModule {
         ]
     }
 
+    fn icon(self) -> IconKey {
+        match self {
+            Self::ColorTheme => IconKey::Palette,
+            Self::BackdropDecor => IconKey::Layers,
+            Self::TypeClockMotion => IconKey::Clock,
+            Self::CanvasPersonal => IconKey::BentoGrid,
+        }
+    }
+
     fn groups(self) -> &'static [StudioGroup] {
         use StudioGroup::*;
         match self {
@@ -153,6 +162,8 @@ pub struct M3eSettingsDrawerState {
     wallpaper_switch: ExpressiveSwitchState,
     studio_module: StudioModule,
     studio_sub_spring: Spring1D,
+    last_desktop_rail: Option<bool>,
+    rail_scroll_id: Option<Id>,
     pub arrive_epoch: u64,
     pub reset_scroll_next_frame: bool,
     pub recording_hotkey: Option<bong::config::HotkeyAction>,
@@ -211,6 +222,8 @@ impl Default for M3eSettingsDrawerState {
             wallpaper_switch: ExpressiveSwitchState::default(),
             studio_module: StudioModule::default(),
             studio_sub_spring: Spring1D::new(1.0, PANEL_SLIDE),
+            last_desktop_rail: None,
+            rail_scroll_id: None,
             arrive_epoch: 0,
             reset_scroll_next_frame: false,
             recording_hotkey: None,
@@ -523,7 +536,12 @@ pub fn render_m3e_settings_drawer(
     }
 
     drawer_state.sync_hex_from_config(&appearance.m3e.custom_seed_hex);
-    if open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let hotkey_recording = drawer_state.recording_hotkey.is_some()
+        || ctx.data(|d| {
+            d.get_temp::<bool>(Id::new(crate::ui::hotkeys::HOTKEY_RECORDING_KEY))
+                .unwrap_or(false)
+        });
+    if open && !hotkey_recording && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         out.close_requested = true;
     }
 
@@ -755,13 +773,18 @@ pub fn render_m3e_full_settings_view(
         }
     }
 
-    let desktop = ui.available_width() >= 880.0;
-    let studio_target = f32::from(drawer_state.active_tab == M3eSettingsTab::Studio);
-    if desktop {
-        drawer_state.studio_sub_spring.set_target(studio_target);
-        out.needs_repaint |= drawer_state.studio_sub_spring.step(ui.input(|i| i.stable_dt));
-    } else {
-        drawer_state.studio_sub_spring.snap(studio_target);
+    let desktop = ui.available_width() >= 640.0;
+    if drawer_state
+        .last_desktop_rail
+        .is_some_and(|prev| prev != desktop)
+    {
+        drawer_state.reset_scroll_next_frame = true;
+    }
+    drawer_state.last_desktop_rail = Some(desktop);
+    if !desktop {
+        drawer_state
+            .studio_sub_spring
+            .snap(f32::from(drawer_state.active_tab == M3eSettingsTab::Studio));
     }
     let mut render_content =
         |ui: &mut Ui, state: &mut M3eSettingsDrawerState, out: &mut M3eSettingsOutput| {
@@ -786,7 +809,14 @@ pub fn render_m3e_full_settings_view(
             if desktop {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    render_settings_rail(ui, drawer_state, p, lang);
+                    render_settings_rail(
+                        ui,
+                        drawer_state,
+                        p,
+                        input.is_dark,
+                        lang,
+                        &mut out.needs_repaint,
+                    );
                     let pane = ui.available_size();
                     ui.allocate_ui_with_layout(pane, Layout::top_down(Align::LEFT), |ui| {
                         ui.set_width(pane.x);
@@ -795,7 +825,15 @@ pub fn render_m3e_full_settings_view(
                 });
             } else {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                render_settings_navigation(ui, drawer_state, p, lang, false);
+                render_settings_navigation(
+                    ui,
+                    drawer_state,
+                    p,
+                    input.is_dark,
+                    lang,
+                    false,
+                    &mut out.needs_repaint,
+                );
                 render_content(ui, drawer_state, &mut out);
             }
         });
@@ -879,13 +917,25 @@ fn render_full_settings_content(
     out.scroll_offset_y = scroll_out.state.offset.y;
 }
 
+const STUDIO_SUB_GAP: f32 = 4.0;
+const STUDIO_SUB_ROW_H: f32 = 30.0;
+const STUDIO_SUB_ROW_GAP: f32 = 4.0;
+const STUDIO_SUB_PAD: f32 = 6.0;
+const STUDIO_SUB_CONTAINER_INSET: f32 = 8.0;
+const STUDIO_SUB_ROWS_H: f32 = 4.0 * STUDIO_SUB_ROW_H + 3.0 * STUDIO_SUB_ROW_GAP;
+const STUDIO_SUB_BOX_H: f32 = STUDIO_SUB_ROWS_H + 2.0 * STUDIO_SUB_PAD;
+const STUDIO_SUB_TOTAL_H: f32 = STUDIO_SUB_GAP + STUDIO_SUB_BOX_H;
+
 fn render_settings_rail(
     ui: &mut Ui,
     state: &mut M3eSettingsDrawerState,
     palette: &M3ePalette,
+    is_dark: bool,
     lang: AppLanguage,
+    needs_repaint: &mut bool,
 ) {
     const WIDTH: f32 = 196.0;
+    const RAIL_BASE_H: f32 = 5.0 * 34.0 + 4.0 * 4.0 + 12.0;
     const PAD: Margin = Margin {
         left: 14,
         right: 14,
@@ -912,14 +962,39 @@ fn render_settings_rail(
                     );
                 });
                 ui.add_space(6.0);
-                let scroll = egui::ScrollArea::vertical()
+                let viewport_h = ui.available_height().max(0.0);
+                let mut scroll_area = egui::ScrollArea::vertical()
                     .id_salt("m3e_settings_rail")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        render_settings_navigation(ui, state, palette, lang, true);
-                        ui.add_space(12.0);
-                    });
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if let Some(scroll_id) = state.rail_scroll_id {
+                    if let Some(st) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+                        let expected_h = RAIL_BASE_H
+                            + state.studio_sub_spring.value.clamp(0.0, 1.0) * STUDIO_SUB_TOTAL_H;
+                        let max_y = (expected_h - viewport_h).max(0.0);
+                        if st.offset.y > max_y {
+                            scroll_area = scroll_area.vertical_scroll_offset(max_y);
+                        }
+                    }
+                }
+                let mut scroll = scroll_area.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    render_settings_navigation(
+                        ui,
+                        state,
+                        palette,
+                        is_dark,
+                        lang,
+                        true,
+                        needs_repaint,
+                    );
+                    ui.add_space(12.0);
+                });
+                state.rail_scroll_id = Some(scroll.id);
+                let actual_max_y = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
+                if scroll.state.offset.y > actual_max_y + 0.5 {
+                    scroll.state.offset.y = actual_max_y;
+                    scroll.state.store(ui.ctx(), scroll.id);
+                }
                 crate::ui::classic::queue::paint_scroll_edge_fades(
                     ui.painter(),
                     scroll.inner_rect,
@@ -933,12 +1008,20 @@ fn render_settings_rail(
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingsNavId {
+    Tab(M3eSettingsTab),
+    Module(StudioModule),
+}
+
 fn render_settings_navigation(
     ui: &mut Ui,
     state: &mut M3eSettingsDrawerState,
     palette: &M3ePalette,
+    is_dark: bool,
     lang: AppLanguage,
     rail: bool,
+    needs_repaint: &mut bool,
 ) {
     let tabs = [
         (M3eSettingsTab::Studio, "M3E Studio", IconKey::Tune),
@@ -961,40 +1044,68 @@ fn render_settings_navigation(
     ];
     let modules = StudioModule::options(lang);
     let previous = (state.active_tab, state.studio_module);
+    let dt = ui.input(|i| i.stable_dt);
     if rail {
         for (tab, label, icon) in tabs {
-            if settings_nav_pill(
+            if tab == M3eSettingsTab::Studio {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if settings_nav_pill(
+                        ui,
+                        palette,
+                        SettingsNavId::Tab(tab),
+                        label,
+                        state.active_tab == tab,
+                        true,
+                        vec2(ui.available_width(), 34.0),
+                        SettingsNavItem::Primary(icon),
+                    ) {
+                        state.active_tab = tab;
+                    }
+                    state
+                        .studio_sub_spring
+                        .set_target(f32::from(state.active_tab == M3eSettingsTab::Studio));
+                    *needs_repaint |= state.studio_sub_spring.step(dt);
+                    render_studio_submodules(ui, state, palette, is_dark, modules);
+                });
+            } else if settings_nav_pill(
                 ui,
                 palette,
+                SettingsNavId::Tab(tab),
                 label,
                 state.active_tab == tab,
+                true,
                 vec2(ui.available_width(), 34.0),
                 SettingsNavItem::Primary(icon),
             ) {
                 state.active_tab = tab;
             }
-            if tab == M3eSettingsTab::Studio {
-                render_studio_submodules(ui, state, palette, modules);
-            }
         }
     } else {
-        let tabs = tabs.map(|(tab, label, _)| (tab, label));
+        let tabs = tabs.map(|(tab, label, _)| (tab, SettingsNavId::Tab(tab), label));
         if let Some(tab) = settings_nav_row(ui, palette, tabs, state.active_tab, 32.0) {
             state.active_tab = tab;
         }
         if state.active_tab == M3eSettingsTab::Studio {
-            if let Some(module) = settings_nav_row(ui, palette, modules, state.studio_module, 28.0)
-            {
+            let mods = modules.map(|(m, label)| (m, SettingsNavId::Module(m), label));
+            if let Some(module) = settings_nav_row(ui, palette, mods, state.studio_module, 28.0) {
                 state.studio_module = module;
             }
         }
     }
     if previous != (state.active_tab, state.studio_module) {
-        state
-            .studio_sub_spring
-            .set_target(f32::from(state.active_tab == M3eSettingsTab::Studio));
+        let target = f32::from(state.active_tab == M3eSettingsTab::Studio);
+        if rail {
+            state.studio_sub_spring.set_target(target);
+            if previous.0 == M3eSettingsTab::Studio && state.active_tab != M3eSettingsTab::Studio {
+                *needs_repaint |= state.studio_sub_spring.step(dt);
+            }
+        } else {
+            state.studio_sub_spring.snap(target);
+        }
         state.arrive_epoch = state.arrive_epoch.wrapping_add(1);
         state.reset_scroll_next_frame = true;
+        *needs_repaint = true;
         ui.ctx().request_repaint();
     }
 }
@@ -1003,29 +1114,37 @@ fn render_studio_submodules(
     ui: &mut Ui,
     state: &mut M3eSettingsDrawerState,
     palette: &M3ePalette,
+    is_dark: bool,
     modules: [(StudioModule, &str); 4],
 ) {
-    const HEIGHT: f32 = 30.0;
-    const INDENT: f32 = 14.0;
     let t = state.studio_sub_spring.value.clamp(0.0, 1.0);
     if t <= 0.0 {
         return;
     }
-    let full_height = 4.0 * HEIGHT + 3.0 * ui.spacing().item_spacing.y;
     let width = ui.available_width();
-    let (visible, _) = ui.allocate_exact_size(vec2(width, t * full_height), Sense::empty());
+    let (visible, _) = ui.allocate_exact_size(vec2(width, t * STUDIO_SUB_TOTAL_H), Sense::empty());
     let clip = ui.clip_rect().intersect(visible);
     if !clip.is_positive() {
         return;
     }
-    ui.painter().with_clip_rect(clip).rect_filled(
-        Rect::from_min_size(visible.min + vec2(5.0, 0.0), vec2(2.0, visible.height())),
-        1.0,
-        unorm_tint(palette.outline_variant, t),
-    );
+    let group_bg = if is_dark {
+        palette.surface_container
+    } else {
+        palette.surface_container_highest
+    };
+    let container_min = visible.min + vec2(STUDIO_SUB_CONTAINER_INSET, STUDIO_SUB_GAP);
+    let container_w = (width - STUDIO_SUB_CONTAINER_INSET).max(1.0);
+    let container_h = (visible.max.y - container_min.y).clamp(0.0, STUDIO_SUB_BOX_H);
+    if container_h > 0.0 {
+        ui.painter().with_clip_rect(clip).rect_filled(
+            Rect::from_min_size(container_min, vec2(container_w, container_h)),
+            CornerRadius::same(14),
+            unorm_tint(group_bg, t),
+        );
+    }
     let rows = Rect::from_min_size(
-        visible.min + vec2(INDENT, 0.0),
-        vec2(width - INDENT, full_height),
+        container_min + vec2(STUDIO_SUB_PAD, STUDIO_SUB_PAD),
+        vec2((container_w - 2.0 * STUDIO_SUB_PAD).max(1.0), STUDIO_SUB_ROWS_H),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -1033,19 +1152,20 @@ fn render_studio_submodules(
             .max_rect(rows)
             .layout(Layout::top_down(Align::LEFT)),
     );
+    child.spacing_mut().item_spacing.y = STUDIO_SUB_ROW_GAP;
     child.set_clip_rect(clip);
-    if state.active_tab != M3eSettingsTab::Studio {
-        child.disable();
-    }
     child.set_opacity(t);
+    let interactive = state.active_tab == M3eSettingsTab::Studio;
     for (module, label) in modules {
         if settings_nav_pill(
             &mut child,
             palette,
+            SettingsNavId::Module(module),
             label,
             state.studio_module == module,
-            vec2(rows.width(), HEIGHT),
-            SettingsNavItem::Submodule,
+            interactive,
+            vec2(rows.width(), STUDIO_SUB_ROW_H),
+            SettingsNavItem::Submodule(module.icon()),
         ) {
             state.studio_module = module;
         }
@@ -1056,19 +1176,19 @@ fn render_studio_submodules(
 enum SettingsNavItem {
     Strip,
     Primary(IconKey),
-    Submodule,
+    Submodule(IconKey),
 }
 
 fn settings_nav_row<T: Copy + Eq, const N: usize>(
     ui: &mut Ui,
     palette: &M3ePalette,
-    options: [(T, &str); N],
+    options: [(T, SettingsNavId, &str); N],
     active: T,
     height: f32,
 ) -> Option<T> {
     const GAP: f32 = 6.0;
     let font = font_medium(ui.ctx(), 12.5);
-    let widths = options.map(|(_, label)| {
+    let widths = options.map(|(_, _, label)| {
         ui.painter()
             .layout_no_wrap(label.to_owned(), font.clone(), palette.on_surface)
             .size()
@@ -1080,13 +1200,15 @@ fn settings_nav_row<T: Copy + Eq, const N: usize>(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         let mut picked = None;
-        for ((value, label), width) in options.into_iter().zip(widths) {
+        for ((value, nav_id, label), width) in options.into_iter().zip(widths) {
             let width = (width * row_width / total).floor();
             if settings_nav_pill(
                 ui,
                 palette,
+                nav_id,
                 label,
                 value == active,
+                true,
                 vec2(width, height),
                 SettingsNavItem::Strip,
             ) {
@@ -1098,24 +1220,35 @@ fn settings_nav_row<T: Copy + Eq, const N: usize>(
     .inner
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_nav_pill(
     ui: &mut Ui,
     palette: &M3ePalette,
+    nav_id: SettingsNavId,
     label: &str,
     active: bool,
+    interactive: bool,
     size: Vec2,
     item: SettingsNavItem,
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
-    let response = ui
-        .interact(rect, Id::new(("m3e_settings_nav", label)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+    let id = Id::new(("m3e_settings_nav", nav_id));
+    let response = if interactive {
+        ui.interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        ui.interact(rect, id, Sense::empty())
+    };
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, interactive, active, label)
     });
-    let state_alpha = m3e_state_layer_alpha(&response);
+    let state_alpha = if interactive {
+        m3e_state_layer_alpha(&response)
+    } else {
+        0.0
+    };
     let (fill, ink) = if active {
-        let (fill, ink) = if matches!(item, SettingsNavItem::Submodule) {
+        let (fill, ink) = if matches!(item, SettingsNavItem::Submodule(_)) {
             (palette.primary, palette.on_primary)
         } else {
             (palette.primary_container, palette.on_primary_container)
@@ -1137,17 +1270,28 @@ fn settings_nav_pill(
         if fill != Color32::TRANSPARENT {
             painter.rect_filled(rect, rect.height() * 0.5, fill);
         }
-        let text_inset = if let SettingsNavItem::Primary(icon) = item {
-            vector::paint_icon(
-                painter,
-                icon,
-                pos2(rect.left() + 19.0, rect.center().y),
-                18.0,
-                ink,
-            );
-            36.0
-        } else {
-            8.0
+        let text_inset = match item {
+            SettingsNavItem::Primary(icon) => {
+                vector::paint_icon(
+                    painter,
+                    icon,
+                    pos2(rect.left() + 19.0, rect.center().y),
+                    18.0,
+                    ink,
+                );
+                36.0
+            }
+            SettingsNavItem::Submodule(icon) => {
+                vector::paint_icon(
+                    painter,
+                    icon,
+                    pos2(rect.left() + 16.0, rect.center().y),
+                    15.5,
+                    ink,
+                );
+                30.0
+            }
+            SettingsNavItem::Strip => 8.0,
         };
         let mut font = font_medium(ui.ctx(), 12.5);
         let mut text = painter.layout_no_wrap(label.to_owned(), font.clone(), ink);
@@ -1167,7 +1311,7 @@ fn settings_nav_pill(
             ink,
         );
     }
-    response.clicked()
+    interactive && response.clicked()
 }
 
 fn render_studio_module(
@@ -2177,7 +2321,7 @@ fn render_group_color_scheme(
         group_title(ui, input.palette, m3e_text(input.lang, M3eTextKey::ColorScheme));
         let gap = 6.0;
         let avail_w = ui.available_width();
-        let narrow = avail_w < 340.0;
+        let narrow = avail_w < 440.0;
         let cols = if narrow { 2 } else { 3 };
         let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
         let card_h = if narrow {
@@ -2585,25 +2729,57 @@ fn render_settings_shortcuts_tab(
 
     crate::ui::arrive::item(ui, arrive_since, 1, crate::ui::arrive::RISE, |ui| {
         inspector_group(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                group_title(ui, p, tr(lang, "Phím tắt bàn phím", "Keyboard Shortcuts"));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tonal_pill_button(
-                        ui,
-                        tr(lang, "Đặt lại mặc định", "Reset to Defaults"),
-                        true,
-                        p.secondary_container,
-                        p.on_secondary_container,
-                        vec2(148.0, 32.0),
-                    ) {
-                        appearance.m3e.hotkeys = bong::config::HotkeyConfig::default();
-                        drawer_state.recording_hotkey = None;
-                        drawer_state.hotkey_conflict_notice = None;
-                        out.config_changed = true;
-                        out.needs_repaint = true;
-                    }
+            let title = tr(lang, "Phím tắt bàn phím", "Keyboard Shortcuts");
+            let reset_label = tr(lang, "Đặt lại mặc định", "Reset to Defaults");
+            let title_w = ui
+                .painter()
+                .layout_no_wrap(title.to_owned(), font_semibold(ui.ctx(), 16.0), p.on_surface)
+                .size()
+                .x;
+            let reset_w = (ui
+                .painter()
+                .layout_no_wrap(
+                    reset_label.to_owned(),
+                    font_medium(ui.ctx(), OPTION_LABEL_SIZE),
+                    p.on_secondary_container,
+                )
+                .size()
+                .x
+                + 24.0)
+                .max(96.0);
+            let mut reset_clicked = false;
+            if title_w + 12.0 + reset_w <= ui.available_width() {
+                ui.horizontal(|ui| {
+                    group_title(ui, p, title);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        reset_clicked = tonal_pill_button(
+                            ui,
+                            reset_label,
+                            true,
+                            p.secondary_container,
+                            p.on_secondary_container,
+                            vec2(reset_w, 32.0),
+                        );
+                    });
                 });
-            });
+            } else {
+                group_title(ui, p, title);
+                reset_clicked = tonal_pill_button(
+                    ui,
+                    reset_label,
+                    true,
+                    p.secondary_container,
+                    p.on_secondary_container,
+                    vec2(reset_w.min(ui.available_width().max(96.0)), 32.0),
+                );
+            }
+            if reset_clicked {
+                appearance.m3e.hotkeys = bong::config::HotkeyConfig::default();
+                drawer_state.recording_hotkey = None;
+                drawer_state.hotkey_conflict_notice = None;
+                out.config_changed = true;
+                out.needs_repaint = true;
+            }
             ui.label(
                 RichText::new(tr(
                     lang,
@@ -5174,7 +5350,13 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
-        for (width, desktop) in [(1280.0, true), (880.0, false), (700.0, false)] {
+        for (width, desktop) in [
+            (1280.0, true),
+            (880.0, true),
+            (656.0, true),
+            (640.0, false),
+            (600.0, false),
+        ] {
             // The central panel adds an 8px margin on each side.
             for lang in [AppLanguage::En, AppLanguage::Vi] {
                 let ctx = egui::Context::default();
@@ -5273,10 +5455,27 @@ mod tests {
                     let module_pill = active_pill(palette.primary, 30.0);
                     assert_eq!(module_pill.left() - studio_pill.left(), 14.0);
                     assert_eq!(primary[0].left() - studio_pill.left(), 36.0);
+                    assert_eq!(modules[0].left() - module_pill.left(), 30.0);
                     assert!(
                         modules[0].top() > primary[0].bottom()
                             && primary[1].top() > modules[3].bottom()
                     );
+                    // All 4 Studio submodules render leading vector icon meshes inside the rail.
+                    let sub_icon_count = frame
+                        .shapes
+                        .iter()
+                        .filter(|entry| match &entry.shape {
+                            Shape::Mesh(mesh) => {
+                                let b = mesh.calc_bounds();
+                                rail.contains_rect(b)
+                                    && (b.center().x - (module_pill.left() + 16.0)).abs() < 2.0
+                                    && b.top() >= modules[0].top() - 12.0
+                                    && b.bottom() <= modules[3].bottom() + 12.0
+                            }
+                            _ => false,
+                        })
+                        .count();
+                    assert_eq!(sub_icon_count, 4, "all 4 Studio submodules must render leading icons");
                 } else {
                     let fits_row = |row: &[Rect]| {
                         assert!(row.iter().all(|rect| screen.contains_rect(*rect)));
@@ -5999,6 +6198,341 @@ mod tests {
         assert_eq!(
             appearance.m3e.hotkeys.binding_for(bong::config::HotkeyAction::JumpToVibe),
             bong::config::HotkeyBinding::plain("E")
+        );
+    }
+
+    #[test]
+    fn color_scheme_uses_two_columns_below_440_and_breakpoint_flip_resets_scroll() {
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let run_scheme = |width: f32| -> usize {
+            let ctx = egui::Context::default();
+            fonts::configure_vietnamese_fonts(&ctx);
+            let mut appearance = AppearanceConfig::default();
+            let mut state = M3eSettingsDrawerState::default();
+            let mut out = M3eSettingsOutput::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 48.0, 900.0));
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_max_width(width);
+                        render_group_color_scheme(
+                            ui,
+                            &mut appearance,
+                            &mut state,
+                            &M3eSettingsInput {
+                                palette: &palette,
+                                seed: DEFAULT_M3E_SEED,
+                                lang: AppLanguage::En,
+                                is_dark: true,
+                                edit_mode: false,
+                                wallpaper_loading: false,
+                                wallpaper_error: None,
+                                top_inset: 0.0,
+                                bottom_inset: 0.0,
+                                crossfade_ms: 0,
+                                crossfade_style: CrossfadeStyle::Smooth,
+                                instant_pause: false,
+                            },
+                            &mut out,
+                        );
+                    });
+                },
+            );
+            let mut first_row_y: Option<f32> = None;
+            let mut cols = 0usize;
+            for entry in &frame.shapes {
+                if let Shape::Rect(rs) = &entry.shape {
+                    if rs.corner_radius == CornerRadius::same(22)
+                        && rs.fill != Color32::TRANSPARENT
+                        && rs.rect.height() >= 70.0
+                        && rs.rect.height() <= 96.0
+                    {
+                        let y = first_row_y.get_or_insert(rs.rect.top());
+                        if (rs.rect.top() - *y).abs() < 2.0 {
+                            cols += 1;
+                        }
+                    }
+                }
+            }
+            cols
+        };
+        assert_eq!(run_scheme(420.0), 2, "avail_w < 440 must render 2 scheme columns");
+        assert_eq!(run_scheme(480.0), 3, "avail_w >= 440 must render 3 scheme columns");
+
+        // Breakpoint flip across 640.0 must reset scroll offset on bong_m3e_full_settings_scroll.
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let mut appearance = AppearanceConfig::default();
+        let mut state = M3eSettingsDrawerState::default();
+        let mut run_full =
+            |state: &mut M3eSettingsDrawerState, width: f32, time: f64| -> M3eSettingsOutput {
+                let mut out = M3eSettingsOutput::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))),
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            out = render_m3e_full_settings_view(
+                                ui,
+                                &mut appearance,
+                                state,
+                                M3eSettingsInput {
+                                    palette: &palette,
+                                    seed: DEFAULT_M3E_SEED,
+                                    lang: AppLanguage::En,
+                                    is_dark: true,
+                                    edit_mode: false,
+                                    wallpaper_loading: false,
+                                    wallpaper_error: None,
+                                    top_inset: 0.0,
+                                    bottom_inset: 0.0,
+                                    crossfade_ms: 0,
+                                    crossfade_style: CrossfadeStyle::Smooth,
+                                    instant_pause: false,
+                                },
+                                None,
+                            );
+                        });
+                    },
+                );
+                out
+            };
+        let _ = run_full(&mut state, 900.0, 0.016);
+        assert_eq!(state.last_desktop_rail, Some(true));
+        // Flip below 640 -> must reset scroll offset to 0.0.
+        let out_flip = run_full(&mut state, 600.0, 0.032);
+        assert_eq!(state.last_desktop_rail, Some(false));
+        assert_eq!(out_flip.scroll_offset_y, 0.0);
+    }
+
+    #[test]
+    fn studio_accordion_close_has_no_disable_alpha_drop_no_gap_snap_and_settles_idle() {
+        let find_label_pos = |shapes: &[egui::epaint::ClippedShape], label: &str| -> Option<Pos2> {
+            shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                _ => None,
+            })
+        };
+
+        for is_dark in [true, false] {
+            let palette = generate_palette(
+                DEFAULT_M3E_SEED,
+                M3eColorScheme::Expressive,
+                M3eContrast::Standard,
+                is_dark,
+            );
+            let ctx = egui::Context::default();
+            fonts::configure_vietnamese_fonts(&ctx);
+            let mut appearance = AppearanceConfig::default();
+            let mut state = M3eSettingsDrawerState::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0));
+            let expected_group_bg = if is_dark {
+                palette.surface_container
+            } else {
+                palette.surface_container_highest
+            };
+
+            let mut step = |state: &mut M3eSettingsDrawerState,
+                            t_sec: f64,
+                            events: Vec<egui::Event>|
+             -> (egui::FullOutput, M3eSettingsOutput) {
+                let mut out = M3eSettingsOutput::default();
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t_sec),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            out = render_m3e_full_settings_view(
+                                ui,
+                                &mut appearance,
+                                state,
+                                M3eSettingsInput {
+                                    palette: &palette,
+                                    seed: DEFAULT_M3E_SEED,
+                                    lang: AppLanguage::En,
+                                    is_dark,
+                                    edit_mode: false,
+                                    wallpaper_loading: false,
+                                    wallpaper_error: None,
+                                    top_inset: 0.0,
+                                    bottom_inset: 0.0,
+                                    crossfade_ms: 0,
+                                    crossfade_style: CrossfadeStyle::Smooth,
+                                    instant_pause: false,
+                                },
+                                None,
+                            );
+                        });
+                    },
+                );
+                (frame, out)
+            };
+
+            let (open_frame, _) = step(&mut state, 0.016, Vec::new());
+            // Tonal container uses CornerRadius(14) and expected surface fill; zero 2px outline_variant guide bar.
+            assert!(
+                open_frame.shapes.iter().any(|entry| match &entry.shape {
+                    Shape::Rect(rs) => {
+                        rs.corner_radius == CornerRadius::same(14) && rs.fill == expected_group_bg
+                    }
+                    _ => false,
+                }),
+                "missing nested M3E tonal container for is_dark={is_dark}"
+            );
+            assert!(
+                !open_frame.shapes.iter().any(|entry| match &entry.shape {
+                    Shape::Rect(rs) => rs.fill == palette.outline_variant && rs.rect.width() <= 3.0,
+                    _ => false,
+                }),
+                "2px outline_variant guide bar must be removed"
+            );
+
+            // Click Audio tab -> starts closing on the exact click frame with zero 1-frame lag.
+            let audio_pt = find_label_pos(&open_frame.shapes, "Audio").expect("Audio label") + vec2(10.0, 6.0);
+            let _ = step(
+                &mut state,
+                0.032,
+                vec![
+                    egui::Event::PointerMoved(audio_pt),
+                    egui::Event::PointerButton {
+                        pos: audio_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let (_, click_out) = step(
+                &mut state,
+                0.048,
+                vec![
+                    egui::Event::PointerMoved(audio_pt),
+                    egui::Event::PointerButton {
+                        pos: audio_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(state.active_tab, M3eSettingsTab::Audio);
+            assert!(click_out.needs_repaint);
+            assert!(
+                state.studio_sub_spring.value < 1.0,
+                "closing must begin on exact click frame without 1-frame lag"
+            );
+
+            // Next frame: no child.disable() ~50% alpha flash on active submodule pill.
+            let (frame1, _) = step(&mut state, 0.064, Vec::new());
+            let t1 = state.studio_sub_spring.value;
+            assert!(t1 > 0.7 && t1 < 1.0, "expected high-alpha early close frame, got {t1}");
+            let sub_pill_alpha = frame1
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Rect(rs)
+                        if (rs.rect.height() - 30.0).abs() < 0.5
+                            && rs.rect.left() < 196.0
+                            && rs.fill.a() > 0 =>
+                    {
+                        Some(rs.fill.a())
+                    }
+                    _ => None,
+                })
+                .expect("closing active submodule pill");
+            let expected_min_alpha = (t1 * 255.0 * 0.80) as u8;
+            assert!(
+                sub_pill_alpha >= expected_min_alpha,
+                "submodule alpha {sub_pill_alpha} dropped below expected {expected_min_alpha} (t={t1}); child.disable() must not double-dim"
+            );
+
+            // Near t -> 0.0: Audio label moves continuously with zero 4px snap pop.
+            state.studio_sub_spring.snap(0.02);
+            state.studio_sub_spring.set_target(0.0);
+            let (near_zero_frame, _) = step(&mut state, 0.10, Vec::new());
+            let audio_near_zero_y = find_label_pos(&near_zero_frame.shapes, "Audio").unwrap().y;
+            state.studio_sub_spring.snap(0.0);
+            let (zero_frame, zero_out) = step(&mut state, 0.116, Vec::new());
+            let audio_zero_y = find_label_pos(&zero_frame.shapes, "Audio").unwrap().y;
+            let snap_delta = (audio_near_zero_y - audio_zero_y).abs();
+            assert!(
+                snap_delta < 3.5,
+                "expected smooth gap collapse near t=0 without 4px snap, got delta={snap_delta}"
+            );
+            assert!(!zero_out.needs_repaint, "settled accordion must request 0 repaint");
+        }
+    }
+
+    #[test]
+    fn settings_drawer_ignores_escape_while_hotkey_recording() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let mut appearance = AppearanceConfig::default();
+        let mut state = M3eSettingsDrawerState {
+            recording_hotkey: Some(bong::config::HotkeyAction::ToggleM3eStudio),
+            ..Default::default()
+        };
+        let mut out = M3eSettingsOutput::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                out = render_m3e_settings_drawer(
+                    ctx,
+                    true,
+                    &mut appearance,
+                    &mut state,
+                    M3eSettingsInput {
+                        palette: &palette,
+                        seed: DEFAULT_M3E_SEED,
+                        lang: AppLanguage::En,
+                        is_dark: true,
+                        edit_mode: false,
+                        wallpaper_loading: false,
+                        wallpaper_error: None,
+                        top_inset: 52.0,
+                        bottom_inset: 96.0,
+                        crossfade_ms: 0,
+                        crossfade_style: CrossfadeStyle::Smooth,
+                        instant_pause: false,
+                    },
+                );
+            },
+        );
+        assert!(
+            !out.close_requested,
+            "Escape during hotkey recording must never close the Settings drawer"
         );
     }
 }

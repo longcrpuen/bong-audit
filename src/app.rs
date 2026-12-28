@@ -5172,36 +5172,39 @@ impl BongApp {
         });
         let search_owns_keyboard = self.shell.classic().search_bar.focus_requested
             || (m3e_active && self.m3e_shell.search_pill_had_focus_last_frame());
-        if !hotkey_recording
+        if m3e_active {
+            if !hotkey_recording
+                && self.shell.classic().search_bar.focus_requested
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.shell.classic_mut().search_bar.focus_requested = false;
+                ctx.request_repaint();
+            } else {
+                let mut toggle_fs = false;
+                if self.m3e_shell.handle_escape(
+                    ctx,
+                    &mut self.account,
+                    self.window_fullscreen,
+                    &mut toggle_fs,
+                ) {
+                    if toggle_fs {
+                        self.pending_toggle_fullscreen = true;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        } else if !hotkey_recording
             && !search_owns_keyboard
             && !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.is_m3e_active() {
-                if self.account.popover_open {
-                    self.account.popover_open = false;
-                    self.account.manual_token_open = false;
-                    self.account.manual_token_input.clear();
-                } else if self.m3e_shell.is_settings_open() {
-                    self.m3e_shell.close_settings();
-                } else if self.m3e_shell.is_focus_open() || self.window_fullscreen {
-                    self.m3e_shell.close_focus();
-                    if self.window_fullscreen {
-                        self.pending_toggle_fullscreen = true;
-                    }
-                } else if self.m3e_shell.is_queue_open() {
-                    self.m3e_shell.close_queue();
-                }
+            let classic = self.shell.classic_mut();
+            if classic.queue_drawer_open && !classic.now_playing_open {
+                classic.queue_drawer_open = false;
                 ctx.request_repaint();
-            } else {
-                let classic = self.shell.classic_mut();
-                if classic.queue_drawer_open && !classic.now_playing_open {
-                    classic.queue_drawer_open = false;
-                    ctx.request_repaint();
-                } else if classic.now_playing_open {
-                    classic.now_playing_open = false;
-                    ctx.request_repaint();
-                }
+            } else if classic.now_playing_open {
+                classic.now_playing_open = false;
+                ctx.request_repaint();
             }
         }
 

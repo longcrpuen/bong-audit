@@ -798,8 +798,8 @@ fn render_focus_top_bar_strip(
             .updated_m3e_config
             .clone()
             .unwrap_or_else(|| m3e_cfg.clone());
-        let area_resp = egui::Area::new(Id::new("m3e_focus_bg_decor_popover"))
-            .order(egui::Order::Foreground)
+        let area_resp = M3eLayer::PopoverAndMenu
+            .area_with(Id::new("m3e_focus_bg_decor_popover"))
             .fixed_pos(pop_pos)
             .constrain_to(screen)
             .show(ui.ctx(), |ui| {
@@ -823,10 +823,7 @@ fn render_focus_top_bar_strip(
                     !area_resp.response.rect.contains(p) && !bg_pill_rect.contains(p)
                 })
         });
-        let esc = ui
-            .ctx()
-            .input(|i| i.key_pressed(egui::Key::Escape));
-        if clicked_outside || esc {
+        if clicked_outside {
             focus_state.bg_popover_open = false;
             focus_out.needs_repaint = true;
         }
@@ -2206,5 +2203,156 @@ mod tests {
             );
         }
         assert!(!focus_state.up_next_open, "card header close button must close right panel");
+    }
+
+    #[test]
+    fn focus_bg_decor_popover_uses_popover_and_menu_layer_above_window_chrome() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let classic = ClassicShell::new(None);
+        let palette = crate::ui::m3e::color::generate_palette(
+            crate::ui::m3e::color::DEFAULT_M3E_SEED,
+            bong::config::M3eColorScheme::Expressive,
+            bong::config::M3eContrast::Standard,
+            true,
+        );
+        let track = Track {
+            id: 1,
+            title: "Layer Test Song".into(),
+            artist: "Artist".into(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: String::new(),
+            transcodings: Vec::new(),
+        };
+        let audio = bong::audio::AudioState {
+            is_playing: true,
+            is_buffering: false,
+            is_crossfading: false,
+            next_ready: false,
+            position_ms: 0,
+            duration_ms: 180_000,
+            active_track: Some(track.clone()),
+            loading_track: None,
+            queue: vec![track].into(),
+            queue_index: Some(0),
+            crossfade_ms: 0,
+            crossfade_style: bong::audio::CrossfadeStyle::AutoDj,
+            repeat_mode: bong::models::RepeatMode::Off,
+            shuffle_enabled: false,
+            volume: 0.8,
+            auto_radio_enabled: false,
+            instant_pause: false,
+            generation_id: 1,
+            confirmed_generation_id: 1,
+            active_voices: 1,
+            active_stream_preset: None,
+            last_error: None,
+        };
+        let mut focus_state = FocusViewState {
+            bg_popover_open: true,
+            ..Default::default()
+        };
+        let liked_ids = std::collections::HashSet::new();
+        let history = Vec::new();
+        let explore_state = crate::ui::state::ExploreState::default();
+        let search_state = crate::ui::state::SearchState::default();
+        let feed_state = crate::ui::state::FeedState::default();
+        let home_feed = crate::ui::state::HomeFeedState::default();
+        let mut downloads = crate::ui::state::DownloadsUiState::default();
+        let mut account = crate::ui::state::AccountUiState::default();
+        let mut row_drag = None;
+        let mut seek_wheel = crate::ui::seek_wheel::SeekWheel::default();
+        let mut volume_wheel = crate::ui::volume_wheel::VolumeWheel::default();
+        let mut cache_storage = crate::cache::Storage::default();
+        let mut wp_backdrop = crate::ui::wallpaper::WallpaperBackdrop::default();
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+
+        let mut layer_order = None;
+        let mut input = ClassicFrameInput {
+            state: &audio,
+            account: &mut account,
+            liked_ids: &liked_ids,
+            liked_tracks: &[],
+            history: &history,
+            home_feed: &home_feed,
+            feed_state: &feed_state,
+            audio_level: 0.0,
+            np_related_tracks: &[],
+            np_artist_tracks: &[],
+            np_related_loading: false,
+            explore_state: &explore_state,
+            search_state: &search_state,
+            artist_page: None,
+            playlist_page: None,
+            is_searching: false,
+            status_msg: "",
+            error_msg: None,
+            has_dismissable_error: false,
+            ram: Default::default(),
+            gpu_adapter_name: "",
+            window_maximized: false,
+            window_fullscreen: false,
+            window_visible: true,
+            window_minimized: false,
+            theme_preset: crate::ui::classic::theme::ThemePreset::M3eTonal,
+            wallpaper_path: None,
+            wallpaper_backdrop: &mut wp_backdrop,
+            artwork: &mut artwork,
+            row_drag: &mut row_drag,
+            volume_wheel: &mut volume_wheel,
+            seek_wheel: &mut seek_wheel,
+            cache_storage: &mut cache_storage,
+            data_dir: std::path::Path::new("."),
+            downloads: &mut downloads,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut out = ClassicFrameOutput::default();
+                let _ = render_focus_sheet_overlay(
+                    ctx,
+                    &palette,
+                    None,
+                    AppLanguage::En,
+                    true,
+                    &classic,
+                    0.016,
+                    1.0,
+                    96.0,
+                    &mut focus_state,
+                    &mut input,
+                    &mut out,
+                );
+                let pop_id = Id::new("m3e_focus_bg_decor_popover");
+                layer_order = ctx.memory(|m| {
+                    m.areas()
+                        .visible_layer_ids()
+                        .into_iter()
+                        .find(|lid| lid.id == pop_id)
+                        .map(|lid| lid.order)
+                });
+            },
+        );
+
+        assert_eq!(
+            layer_order,
+            Some(egui::Order::Tooltip),
+            "m3e_focus_bg_decor_popover must use M3eLayer::PopoverAndMenu (Order::Tooltip)"
+        );
+        assert!(
+            M3eLayer::PopoverAndMenu.order() > M3eLayer::WindowChrome.order(),
+            "PopoverAndMenu must sit above WindowChrome"
+        );
     }
 }
