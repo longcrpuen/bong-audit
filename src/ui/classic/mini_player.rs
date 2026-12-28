@@ -366,7 +366,7 @@ pub fn render_mini_player_with_bg(
                             ("bong_mini_heart", track.id),
                             is_liked,
                             vec2(24.0, 24.0),
-                            15.5,
+                            16.0,
                             theme,
                         );
                         if heart_resp.hovered() {
@@ -406,7 +406,7 @@ pub fn render_mini_player_with_bg(
                                 icons::paint_m3e_backdrop_layers_icon(
                                     p,
                                     c,
-                                    16.0,
+                                    16.5,
                                     fg,
                                     theme.primary,
                                     active_bg,
@@ -1099,13 +1099,18 @@ mod tests {
         let tip = tip_rect.expect("expected BG mode hover tooltip");
         let active_ink = crate::ui::color::mix_rgb(theme.on_surface, theme.primary, 0.35);
         let icon_target = Rect::from_center_size(bg_hover, vec2(24.0, 24.0));
-        let layer_contours = out.shapes.iter().filter(|cs| {
+        let rendered_layers = out.shapes.iter().any(|cs| {
             matches!(&cs.shape, egui::Shape::Mesh(mesh)
-                if mesh.texture_id == egui::TextureId::default()
+                if mesh.texture_id != egui::TextureId::default()
                     && icon_target.contains_rect(mesh.calc_bounds())
-                    && mesh.vertices.iter().any(|vertex| vertex.color == active_ink))
-        }).count();
-        assert_eq!(layer_contours, 2, "BG selector must show two tonal Material Layers contours");
+                    && mesh.vertices.iter().all(|vertex| vertex.color == active_ink))
+        });
+        assert!(rendered_layers, "BG selector must use a tonal vector icon");
+        let glyph = crate::ui::classic::vector::rasterize_icon_for_preset(
+            cfg.preset, crate::ui::classic::vector::IconKey::Layers, 24,
+        );
+        assert_eq!(glyph[(12, 9)].a(), 0, "Upper layer must have a hollow center");
+        assert!(glyph[(12, 19)].a() > 0, "Lower layer must remain visible");
         assert!(out.shapes.iter().any(|cs| {
             matches!(&cs.shape, egui::Shape::Rect(r)
                 if r.fill == theme.surface_container_highest && r.rect.contains_rect(tip)

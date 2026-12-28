@@ -41,6 +41,7 @@ pub enum IconKey {
     UpNext,
     Hamburger,
     Close,
+    Layers,
     Trash,
     ChevronUp,
     ChevronDown,
@@ -67,7 +68,7 @@ pub enum IconKey {
 
 #[cfg(test)]
 impl IconKey {
-    pub const ALL_CORE: [IconKey; 31] = [
+    pub const ALL_CORE: [IconKey; 32] = [
         Self::Home,
         Self::Explore,
         Self::Feed,
@@ -93,6 +94,7 @@ impl IconKey {
         Self::HeartFilled,
         Self::Trash,
         Self::Close,
+        Self::Layers,
         Self::MoreVert,
         Self::MoreHoriz,
         Self::FullscreenEnter,
@@ -142,8 +144,8 @@ const ICON_SPEAKER_HIGH: [VectorIcon; 2] = [
 ];
 
 const ICON_HEART_OUTLINE: [VectorIcon; 1] = [stroke24(
-    "M 12 20.4 C 12 20.4 3.5 14.6 3.5 8.6 C 3.5 5.6 5.9 3.6 8.5 3.6 C 10.2 3.6 11.4 4.5 12 5.6 C 12.6 4.5 13.8 3.6 15.5 3.6 C 18.1 3.6 20.5 5.6 20.5 8.6 C 20.5 14.6 12 20.4 12 20.4 Z",
-    1.9,
+    "M 10.6 19.8 C 7.5 17.5 3.8 13.5 3.8 8.9 C 3.8 6.0 5.8 4.0 8.5 4.0 C 10.0 4.0 11.0 4.7 11.5 5.5 C 11.7 5.8 12.3 5.8 12.5 5.5 C 13.0 4.7 14.0 4.0 15.5 4.0 C 18.2 4.0 20.2 6.0 20.2 8.9 C 20.2 13.5 16.5 17.5 13.4 19.8 C 12.4 20.5 11.6 20.5 10.6 19.8 Z",
+    2.35,
 )];
 
 const ICON_HEART_FILLED: [VectorIcon; 1] = [fill24(
@@ -261,7 +263,15 @@ const ICON_HAMBURGER: [VectorIcon; 1] =
     [stroke24("M 4 6.5 L 20 6.5 M 4 12 L 20 12 M 4 17.5 L 20 17.5", 2.0)];
 
 const ICON_CLOSE: [VectorIcon; 1] =
-    [stroke24("M 5 5 L 19 19 M 19 5 L 5 19", 2.0)];
+    [stroke24("M 6.2 6.2 L 17.8 17.8 M 17.8 6.2 L 6.2 17.8", 2.35)];
+
+const ICON_LAYERS: [VectorIcon; 2] = [
+    stroke24(
+        "M 10.7 4.4 Q 12 3.5 13.3 4.4 L 19.1 8.4 Q 20.6 9.5 19.1 10.6 L 13.3 14.6 Q 12 15.5 10.7 14.6 L 4.9 10.6 Q 3.4 9.5 4.9 8.4 Z",
+        2.35,
+    ),
+    stroke24("M 4.2 14.4 L 10.7 19.0 Q 12 19.9 13.3 19.0 L 19.8 14.4", 2.35),
+];
 
 const ICON_TRASH: [VectorIcon; 1] = [stroke24(
     "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
@@ -318,8 +328,8 @@ const ICON_MINI_PLAYER: [VectorIcon; 2] = [
 ];
 
 const ICON_RESTORE_WINDOW: [VectorIcon; 2] = [
-    stroke24("M 9.5 5.5 L 18.5 5.5 L 18.5 14.5", 2.0),
-    stroke24("M 18.2 5.8 L 5.8 18.2", 2.0),
+    stroke24("M 10 6 L 16 6 Q 18 6 18 8 L 18 14", 2.35),
+    stroke24("M 17.2 6.8 L 6.5 17.5", 2.35),
 ];
 
 // Material 3 Expressive Nav Tab Icons: bold rounded outlines (inactive) and solid silhouettes (active).
@@ -393,6 +403,7 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::UpNext => &ICON_UP_NEXT,
         IconKey::Hamburger => &ICON_HAMBURGER,
         IconKey::Close => &ICON_CLOSE,
+        IconKey::Layers => &ICON_LAYERS,
         IconKey::Trash => &ICON_TRASH,
         IconKey::ChevronUp => &ICON_CHEVRON_UP,
         IconKey::ChevronDown => &ICON_CHEVRON_DOWN,

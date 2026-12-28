@@ -1568,7 +1568,7 @@ fn resolve_opaque_backdrop_params(seed: u64) -> OpaqueBackdropParams {
 }
 
 /// Material Symbols Rounded glyphs shared by the M3E chrome and Mini Player.
-/// Paths are from google/material-design-icons (Apache-2.0), normalized to 24px.
+/// The Tune path is from google/material-design-icons (Apache-2.0), normalized to 24px.
 pub(crate) enum MaterialSymbol {
     Layers,
     Tune,
@@ -1583,41 +1583,14 @@ pub(crate) fn paint_material_symbol(
 ) {
     use super::art_geometry::{PathSegment::{Cubic, Line}, Polygon, sample_path};
 
-    static LAYERS: OnceLock<Vec<Polygon>> = OnceLock::new();
     static TUNE: OnceLock<Vec<Polygon>> = OnceLock::new();
     let contour = |start, path: &[_]| Polygon::new(sample_path(start, path));
     let glyph = match symbol {
-        MaterialSymbol::Layers => LAYERS.get_or_init(|| vec![
-            contour([-7.975, 2.85], &[
-                Cubic([-8.2417, 2.65], [-8.3708, 2.3875], [-8.3625, 2.0625]),
-                Cubic([-8.3542, 1.7375], [-8.2167, 1.475], [-7.95, 1.275]),
-                Cubic([-7.7667, 1.1417], [-7.5667, 1.075], [-7.35, 1.075]),
-                Cubic([-7.1333, 1.075], [-6.9333, 1.1417], [-6.75, 1.275]),
-                Line([0.0, 6.5]),
-                Line([6.75, 1.275]),
-                Cubic([6.9333, 1.1417], [7.1333, 1.075], [7.35, 1.075]),
-                Cubic([7.5667, 1.075], [7.7667, 1.1417], [7.95, 1.275]),
-                Cubic([8.2167, 1.475], [8.3542, 1.7375], [8.3625, 2.0625]),
-                Cubic([8.3708, 2.3875], [8.2417, 2.65], [7.975, 2.85]),
-                Line([1.225, 8.1]),
-                Cubic([0.8583, 8.3833], [0.45, 8.525], [0.0, 8.525]),
-                Cubic([-0.45, 8.525], [-0.8583, 8.3833], [-1.225, 8.1]),
-            ]),
-            contour([-1.225, 3.05], &[
-                Line([-6.975, -1.425]),
-                Cubic([-7.4917, -1.825], [-7.75, -2.35], [-7.75, -3.0]),
-                Cubic([-7.75, -3.65], [-7.4917, -4.175], [-6.975, -4.575]),
-                Line([-1.225, -9.05]),
-                Cubic([-0.8583, -9.3333], [-0.45, -9.475], [0.0, -9.475]),
-                Cubic([0.45, -9.475], [0.8583, -9.3333], [1.225, -9.05]),
-                Line([6.975, -4.575]),
-                Cubic([7.4917, -4.175], [7.75, -3.65], [7.75, -3.0]),
-                Cubic([7.75, -2.35], [7.4917, -1.825], [6.975, -1.425]),
-                Line([1.225, 3.05]),
-                Cubic([0.8583, 3.3333], [0.45, 3.475], [0.0, 3.475]),
-                Cubic([-0.45, 3.475], [-0.8583, 3.3333], [-1.225, 3.05]),
-            ]),
-        ]),
+        MaterialSymbol::Layers => {
+            use crate::ui::classic::vector::{IconKey, paint_icon};
+            paint_icon(painter, IconKey::Layers, center, size, color);
+            return;
+        }
         MaterialSymbol::Tune => TUNE.get_or_init(|| vec![
             contour([0.0, 9.0], &[
                 Cubic([-0.2833, 9.0], [-0.5208, 8.9042], [-0.7125, 8.7125]),
@@ -1775,140 +1748,268 @@ fn mix_backdrop_tones(from: Color32, to: Color32, t: f32) -> Color32 {
     Color32::from_rgb(color.r(), color.g(), color.b())
 }
 
-/// Builds both the raster and live geometry with the same normalized coordinates and layers.
-fn backdrop_geometry(
-    rect: Rect,
+const WAVE_LEFT: f32 = -80.0;
+const WAVE_RIGHT: f32 = 1680.0;
+const WAVE_TOP: f32 = -40.0;
+const WAVE_BOTTOM: f32 = 940.0;
+
+fn backdrop_x(x: f32, flip_x: bool) -> f32 {
+    if flip_x { BACKDROP_VIEWBOX.x - x } else { x }
+}
+
+fn backdrop_wave_contours(p: OpaqueBackdropParams) -> [Vec<Pos2>; 5] {
+    use super::art_geometry::{PathSegment::Cubic, sample_path};
+
+    let mut top = sample_path(
+        [860.0, WAVE_TOP],
+        &[
+            Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
+            Cubic([30.0, 420.0], [-30.0, 455.0], [WAVE_LEFT, 480.0]),
+        ],
+    );
+    top.reverse();
+
+    let [d1, d2, d3, d4] = [p.dy1, p.dy2, p.dy3, p.dy4];
+    let mut waves = [
+        top,
+        sample_path(
+            [WAVE_LEFT, 650.0 + d1],
+            &[
+                Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
+                Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [WAVE_RIGHT, 85.0 + d1]),
+            ],
+        ),
+        sample_path(
+            [WAVE_LEFT, 770.0 + d2],
+            &[
+                Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
+                Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [WAVE_RIGHT, 225.0 + d2]),
+            ],
+        ),
+        sample_path(
+            [560.0, WAVE_BOTTOM],
+            &[Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [WAVE_RIGHT, 420.0 + d3])],
+        ),
+        if p.tier_count == 4 {
+            sample_path(
+                [860.0, WAVE_BOTTOM],
+                &[Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [WAVE_RIGHT, 575.0 + d4])],
+            )
+        } else {
+            Vec::new()
+        },
+    ];
+    if p.flip_x {
+        for contour in &mut waves {
+            for point in &mut *contour {
+                point.x = backdrop_x(point.x, true);
+            }
+            contour.reverse();
+        }
+    }
+    waves
+}
+
+fn wave_anchor(index: usize) -> f32 {
+    if index == 0 { WAVE_TOP } else { WAVE_BOTTOM }
+}
+
+fn anchored_wave(mut points: Vec<Pos2>, anchor: f32, color: Color32) -> OpaqueBackdropLayer {
+    let first = points[0];
+    let last = points[points.len() - 1];
+    if last.y != anchor {
+        points.push(pos2(last.x, anchor));
+    }
+    if first.y != anchor {
+        points.push(pos2(first.x, anchor));
+    }
+    OpaqueBackdropLayer { points, color }
+}
+
+fn wave_y_at(contour: &[Pos2], x: f32, anchor: f32) -> f32 {
+    let right = contour.partition_point(|point| point.x < x);
+    if let Some(point) = contour.get(right).filter(|point| point.x == x) {
+        return point.y;
+    }
+    if right == 0 || right == contour.len() {
+        return anchor;
+    }
+
+    let [a, b] = [contour[right - 1], contour[right]];
+    egui::lerp(a.y..=b.y, (x - a.x) / (b.x - a.x))
+}
+
+fn morph_wave_contour(from: &[Pos2], to: &[Pos2], anchor: f32, t: f32) -> Vec<Pos2> {
+    // The union of both sampled contours captures every bend of the piecewise
+    // linear blend and preserves the exact crest geometry at either endpoint.
+    let mut xs: Vec<f32> = [WAVE_LEFT, WAVE_RIGHT]
+        .into_iter()
+        .chain(from.iter().chain(to).map(|point| point.x))
+        .collect();
+    xs.sort_unstable_by(f32::total_cmp);
+    xs.dedup();
+    xs.into_iter()
+        .map(|x| {
+            let y0 = wave_y_at(from, x, anchor);
+            let y1 = wave_y_at(to, x, anchor);
+            pos2(x, if y0 == y1 { y0 } else { egui::lerp(y0..=y1, t) })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct BackdropBlobMotion {
+    offset_x: f32,
+    spin: f32,
+    scale: f32,
+}
+
+impl BackdropBlobMotion {
+    const REST: Self = Self { offset_x: 0.0, spin: 0.0, scale: 1.0 };
+}
+
+const HERO_CENTER_X: f32 = 1425.0;
+const HERO_RADIUS: f32 = 330.0;
+const SECONDARY_CENTER_X: f32 = 165.0;
+const SECONDARY_RADIUS: f32 = 285.0;
+const BLOB_TUCK_SCALE: f32 = 0.88;
+
+fn backdrop_blob_layers(
     from: OpaqueBackdropParams,
     to: OpaqueBackdropParams,
     t: f32,
-    colors: [Color32; 8],
-    translate_x: f32,
-) -> Vec<OpaqueBackdropLayer> {
-    use super::art_geometry::{
-        PathSegment::{Cubic, Line},
-        sample_path,
-    };
-
-    let scale = (rect.width() / BACKDROP_VIEWBOX.x).max(rect.height() / BACKDROP_VIEWBOX.y);
-    let origin = rect.center() - BACKDROP_VIEWBOX * (scale * 0.5);
-    let mut layers = Vec::with_capacity(8);
-    let mut push = |raw_points: Vec<Pos2>, color_index: usize| {
-        let depth = match color_index {
-            0 | 1 => 0.75,
-            2..=4 => 1.0,
-            _ => 1.25,
-        };
-        let points = raw_points.into_iter().map(|pt| {
-            let x = if from.flip_x { BACKDROP_VIEWBOX.x - pt.x } else { pt.x };
-            origin + vec2(x * scale + translate_x * depth, pt.y * scale)
-        }).collect();
-        layers.push(OpaqueBackdropLayer { points, color: colors[color_index] });
-    };
-    let wave_drift = |a, b| egui::lerp(a..=b, t);
-
-    // 1) topWave (upper-left counter-wave)
-    push(
-        sample_path(
-            [-80.0, -40.0],
-            &[
-                Line([860.0, -40.0]),
-                Cubic([700.0, 205.0], [390.0, 115.0], [160.0, 310.0]),
-                Cubic([30.0, 420.0], [-30.0, 455.0], [-80.0, 480.0]),
-            ],
-        ),
-        0,
-    );
-
-    // 2) wave1 (bottom S-curve outer)
-    let d1 = wave_drift(from.dy1, to.dy1);
-    push(
-        sample_path(
-            [-80.0, 650.0 + d1],
-            &[
-                Cubic([290.0, 270.0 + d1], [640.0, 800.0 + d1], [1100.0, 330.0 + d1]),
-                Cubic([1310.0, 115.0 + d1], [1480.0, 175.0 + d1], [1680.0, 85.0 + d1]),
-                Line([1680.0, 940.0]),
-                Line([-80.0, 940.0]),
-            ],
-        ),
-        1,
-    );
-
-    // 3) wave2 (bottom S-curve mid)
-    let d2 = wave_drift(from.dy2, to.dy2);
-    push(
-        sample_path(
-            [-80.0, 770.0 + d2],
-            &[
-                Cubic([340.0, 410.0 + d2], [690.0, 860.0 + d2], [1150.0, 435.0 + d2]),
-                Cubic([1365.0, 235.0 + d2], [1525.0, 305.0 + d2], [1680.0, 225.0 + d2]),
-                Line([1680.0, 940.0]),
-                Line([-80.0, 940.0]),
-            ],
-        ),
-        2,
-    );
-
-    // 4) wave3 (bottom S-curve lower-right crest)
-    let d3 = wave_drift(from.dy3, to.dy3);
-    push(
-        sample_path(
-            [560.0, 940.0],
-            &[
-                Cubic([860.0, 680.0 + d3], [1160.0, 615.0 + d3], [1680.0, 420.0 + d3]),
-                Line([1680.0, 940.0]),
-            ],
-        ),
-        3,
-    );
-
-    // 5) optional wave4 (strictly below wave3 when parametric tier_count == 4)
-    if from.tier_count == 4 || to.tier_count == 4 {
-        let lift = wave_drift(
-            if from.tier_count == 4 { 0.0 } else { 420.0 },
-            if to.tier_count == 4 { 0.0 } else { 420.0 },
-        );
-        let d4 = wave_drift(from.dy4, to.dy4) + lift;
-        let bottom = 940.0 + lift;
-        push(
-            sample_path(
-                [860.0, bottom],
-                &[
-                    Cubic([1100.0, 770.0 + d4], [1340.0, 720.0 + d4], [1680.0, 575.0 + d4]),
-                    Line([1680.0, bottom]),
-                ],
-            ),
-            4,
-        );
-    }
-
-    let blob = |poly: ShapePolygon, center: Pos2, radius: f32, rotation_deg: f32| {
-        rotate_polygon(&poly, rotation_deg.to_radians())
+    colors: [Color32; 3],
+    motion: BackdropBlobMotion,
+) -> [OpaqueBackdropLayer; 3] {
+    let blob = |poly: ShapePolygon, center: Pos2, radius: f32, rotation_deg: f32, color| {
+        let points = rotate_polygon(&poly, rotation_deg.to_radians())
             .points
             .into_iter()
-            .map(|[x, y]| center + vec2(x, y) * radius)
-            .collect()
+            .map(|[x, y]| {
+                let pt = center + vec2(x, y) * (radius * motion.scale);
+                pos2(backdrop_x(pt.x, from.flip_x) + motion.offset_x, pt.y)
+            })
+            .collect();
+        OpaqueBackdropLayer { points, color }
     };
-    let hero_center = pos2(1425.0, 150.0);
-    let hero_rot = wave_drift(from.hero_rot_deg, to.hero_rot_deg);
-    push(
-        blob(from.hero_shape.morph(to.hero_shape, 288.0 / 330.0, t), hero_center, 330.0, hero_rot),
-        5,
-    );
-    push(
-        blob(from.hero_shape.morph(to.hero_shape, 152.0 / 178.0, t), hero_center, 178.0, hero_rot + 15.0),
-        6,
-    );
-    push(
+    let hero_center = pos2(HERO_CENTER_X, 150.0);
+    let hero_rot = egui::lerp(from.hero_rot_deg..=to.hero_rot_deg, t);
+    let sec_rot = egui::lerp(from.sec_rot_deg..=to.sec_rot_deg, t);
+    [
+        blob(
+            from.hero_shape.morph(to.hero_shape, 288.0 / HERO_RADIUS, t),
+            hero_center, HERO_RADIUS, hero_rot + 68.0 * motion.spin, colors[0],
+        ),
+        blob(
+            from.hero_shape.morph(to.hero_shape, 152.0 / 178.0, t),
+            hero_center, 178.0, hero_rot + 15.0 + 96.0 * motion.spin, colors[1],
+        ),
         blob(
             from.sec_shape.morph(to.sec_shape, t),
-            pos2(165.0, 780.0),
-            285.0,
-            wave_drift(from.sec_rot_deg, to.sec_rot_deg),
+            pos2(SECONDARY_CENTER_X, 780.0), SECONDARY_RADIUS,
+            sec_rot - 56.0 * motion.spin, colors[2],
         ),
-        7,
-    );
+    ]
+}
+
+fn static_backdrop_geometry(p: OpaqueBackdropParams, colors: [Color32; 8]) -> Vec<OpaqueBackdropLayer> {
+    let mut layers = Vec::with_capacity(8);
+    for (i, contour) in backdrop_wave_contours(p).into_iter().enumerate() {
+        if !contour.is_empty() {
+            layers.push(anchored_wave(contour, wave_anchor(i), colors[i]));
+        }
+    }
+    layers.extend(backdrop_blob_layers(
+        p, p, 0.0, [colors[5], colors[6], colors[7]], BackdropBlobMotion::REST,
+    ));
     layers
+}
+
+fn morph_backdrop_geometry(
+    from: OpaqueBackdropParams,
+    to: OpaqueBackdropParams,
+    c0: [Color32; 8],
+    c1: [Color32; 8],
+    t: f32,
+    viewport_width: f32,
+) -> Vec<OpaqueBackdropLayer> {
+    if t <= 0.0 {
+        return static_backdrop_geometry(from, c0);
+    }
+    if t >= 1.0 {
+        return static_backdrop_geometry(to, c1);
+    }
+
+    let eased = t * t * (3.0 - 2.0 * t);
+    let colors: [Color32; 8] = std::array::from_fn(|i| mix_backdrop_tones(c0[i], c1[i], eased));
+    let mut layers = Vec::with_capacity(12);
+    let from_waves = backdrop_wave_contours(from);
+    let to_waves = backdrop_wave_contours(to);
+    for (i, (a, b)) in from_waves.iter().zip(&to_waves).enumerate() {
+        if a.is_empty() && b.is_empty() {
+            continue;
+        }
+        let anchor = wave_anchor(i);
+        let contour = morph_wave_contour(a, b, anchor, eased);
+        // A partial wave can touch the anchor between crests. Close each visible
+        // lobe separately so the triangulator only receives simple polygons.
+        let mut start = 0;
+        while start < contour.len() {
+            let rest = &contour[start..];
+            let Some(first) = rest.iter().position(|point| point.y != anchor) else {
+                break;
+            };
+            let first = start + first;
+            let end = contour[first..]
+                .iter()
+                .position(|point| point.y == anchor)
+                .map_or(contour.len(), |offset| first + offset);
+            let lobe = &contour[first.saturating_sub(1)..(end + 1).min(contour.len())];
+            layers.push(anchored_wave(lobe.to_vec(), anchor, colors[i]));
+            start = end;
+        }
+    }
+
+    if from.flip_x == to.flip_x {
+        layers.extend(backdrop_blob_layers(
+            from, to, eased, [colors[5], colors[6], colors[7]], BackdropBlobMotion::REST,
+        ));
+    } else {
+        let spin_dir = if from.flip_x { -1.0 } else { 1.0 };
+        // The secondary starts on the far side of the exit edge. Allow enough
+        // travel to clear it fully even at the widest cover aspect ratio.
+        let far_extent = BACKDROP_VIEWBOX.x * 0.5 - SECONDARY_CENTER_X
+            + SECONDARY_RADIUS * BLOB_TUCK_SCALE;
+        let travel = (viewport_width * 0.65 + 420.0).max(viewport_width * 0.5 + far_extent);
+        let enter_t = ((t - 0.10) / 0.90).clamp(0.0, 1.0);
+        let enter_remaining = (1.0 - enter_t).powi(3);
+        let exit = BackdropBlobMotion {
+            offset_x: spin_dir * travel * eased,
+            spin: spin_dir * eased,
+            scale: egui::lerp(1.0..=BLOB_TUCK_SCALE, eased),
+        };
+        let enter = BackdropBlobMotion {
+            offset_x: -spin_dir * travel * enter_remaining,
+            spin: -spin_dir * enter_remaining,
+            scale: egui::lerp(1.0..=BLOB_TUCK_SCALE, enter_remaining),
+        };
+        layers.extend(backdrop_blob_layers(from, from, 0.0, [c0[5], c0[6], c0[7]], exit));
+        layers.extend(backdrop_blob_layers(to, to, 0.0, [c1[5], c1[6], c1[7]], enter));
+    }
+    layers
+}
+
+fn backdrop_cover(rect: Rect) -> (Pos2, f32) {
+    let scale = (rect.width() / BACKDROP_VIEWBOX.x).max(rect.height() / BACKDROP_VIEWBOX.y);
+    (rect.center() - BACKDROP_VIEWBOX * (scale * 0.5), scale)
+}
+
+fn map_backdrop_layers(layers: &mut [OpaqueBackdropLayer], origin: Pos2, scale: f32) {
+    for layer in layers {
+        for point in &mut layer.points {
+            *point = origin + point.to_vec2() * scale;
+        }
+    }
 }
 
 pub(super) fn build_opaque_backdrop_layers(
@@ -1918,7 +2019,9 @@ pub(super) fn build_opaque_backdrop_layers(
 ) -> (Color32, Vec<OpaqueBackdropLayer>) {
     let (is_dark, _) = hash_backdrop_palette(palette);
     let p = resolve_opaque_backdrop_params(seed);
-    let layers = backdrop_geometry(rect, p, p, 0.0, backdrop_role_colors(palette, p.role_perm, is_dark), 0.0);
+    let mut layers = static_backdrop_geometry(p, backdrop_role_colors(palette, p.role_perm, is_dark));
+    let (origin, scale) = backdrop_cover(rect);
+    map_backdrop_layers(&mut layers, origin, scale);
     (opaque_backdrop_base(palette, is_dark), layers)
 }
 
@@ -2015,31 +2118,14 @@ pub(super) fn paint_morphed_opaque_hct_backdrop(
         }
     };
 
-    let t = t.clamp(0.0, 1.0);
-    let eased = t * t * (3.0 - 2.0 * t);
-    let mut p0 = resolve_opaque_backdrop_params(from_seed);
-    let mut p1 = resolve_opaque_backdrop_params(to_seed);
+    let p0 = resolve_opaque_backdrop_params(from_seed);
+    let p1 = resolve_opaque_backdrop_params(to_seed);
     let c0 = backdrop_role_colors(palette, p0.role_perm, is_dark);
     let c1 = backdrop_role_colors(palette, p1.role_perm, is_dark);
-
-    if p0.flip_x == p1.flip_x {
-        let colors = std::array::from_fn(|i| mix_backdrop_tones(c0[i], c1[i], eased));
-        paint_layers(backdrop_geometry(rect, p0, p1, eased, colors, 0.0));
-    } else {
-        // Clear even the slowest layer at the viewport edge and allow for cropped cover geometry.
-        let cover_width = rect.width().max(rect.height() * BACKDROP_VIEWBOX.x / BACKDROP_VIEWBOX.y);
-        let travel = cover_width * 1.65;
-        if t < 1.0 {
-            p0.hero_rot_deg += 18.0 * eased;
-            p0.sec_rot_deg += 14.0 * eased;
-            paint_layers(backdrop_geometry(rect, p0, p0, 0.0, c0, travel * eased));
-        }
-        if t > 0.0 {
-            p1.hero_rot_deg -= 18.0 * (1.0 - eased);
-            p1.sec_rot_deg -= 14.0 * (1.0 - eased);
-            paint_layers(backdrop_geometry(rect, p1, p1, 0.0, c1, -travel * (1.0 - eased)));
-        }
-    }
+    let (origin, scale) = backdrop_cover(rect);
+    let mut layers = morph_backdrop_geometry(p0, p1, c0, c1, t, rect.width() / scale);
+    map_backdrop_layers(&mut layers, origin, scale);
+    paint_layers(layers);
 }
 
 /// Paints the locked Bản 1 (`100% Opaque HCT`) app backdrop over `viewport_rect`.
@@ -3911,6 +3997,44 @@ mod tests {
             assert_eq!(morphed.len(), expected.len());
             for (actual, expected) in morphed.iter().zip(expected) {
                 assert_eq!(actual.as_ref(), &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_flip_morph_keeps_waves_full_width_and_spins_both_blob_groups() {
+        let viewport = Rect::from_min_size(pos2(12.0, 36.0), vec2(1000.0, 600.0));
+        let (origin, scale) = backdrop_cover(viewport);
+        let unflipped = resolve_opaque_backdrop_params(0);
+        let flipped = (1..100)
+            .map(resolve_opaque_backdrop_params)
+            .find(|p| p.flip_x && p.tier_count == 4)
+            .unwrap();
+        let c0 = [Color32::from_rgb(55, 70, 94); 8];
+        let c1 = [Color32::from_rgb(82, 63, 91); 8];
+
+        for (from, to) in [(unflipped, flipped), (flipped, unflipped)] {
+            let mut layers = morph_backdrop_geometry(from, to, c0, c1, 0.5, viewport.width() / scale);
+            map_backdrop_layers(&mut layers, origin, scale);
+
+            for wave in &layers[1..=2] {
+                let bounds = Rect::from_points(&wave.points);
+                assert!(bounds.left() <= viewport.left() && bounds.right() >= viewport.right());
+                assert_eq!(wave.color, mix_backdrop_tones(c0[1], c1[1], 0.5));
+            }
+
+            let static_blobs = [from, to].into_iter().flat_map(|p| {
+                backdrop_blob_layers(p, p, 0.0, [Color32::WHITE; 3], BackdropBlobMotion::REST)
+            });
+            let remaining = (5.0_f32 / 9.0).powi(3);
+            let expected_turns = [34.0, 48.0, -28.0, 68.0 * remaining, 96.0 * remaining, -56.0 * remaining];
+            let chord = |layer: &OpaqueBackdropLayer| layer.points[8] - layer.points[0];
+            let moving_blobs = &layers[layers.len() - 6..];
+            for ((moving, rest), expected) in moving_blobs.iter().zip(static_blobs).zip(expected_turns) {
+                let a = chord(&rest);
+                let b = chord(moving);
+                let turn = (a.x * b.y - a.y * b.x).atan2(a.dot(b)).to_degrees();
+                assert!((turn - expected).abs() < 0.01, "expected {expected}°, got {turn}°");
             }
         }
     }

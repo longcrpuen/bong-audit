@@ -16,7 +16,7 @@ const MIN_TEX_DIM: usize = 64;
 const MAX_TEX_DIM: usize = 960;
 const SUB_SCANLINES: usize = 4;
 const CROSSFADE_SECS: f32 = 0.30;
-const VECTOR_MORPH_SECS: f32 = 0.50;
+const VECTOR_MORPH_SECS: f32 = 0.56;
 const CROSSFADE_PREV_OVERSCAN: f32 = 0.02;
 
 /// Expands `rect` around its center with a strict overscan floor (`scale >= 1.0`) so
@@ -775,11 +775,13 @@ mod tests {
         assert_eq!(out_vm.textures_delta.set.len(), 1, "destination upload starts with the morph");
         let (_, misses_mid) = cache.cache_stats();
         assert_eq!(misses_mid, 3);
-        for _ in 0..12 {
-            let (_, frame) = step(&mut cache, &pal_b, 2, 0.05);
+        for _ in 0..10 {
+            let (active, frame) = step(&mut cache, &pal_b, 2, 0.05);
+            assert!(active && cache.transition_state().2, "morph must still run through 550 ms");
             assert!(frame.textures_delta.set.is_empty(), "morph must reuse its pre-baked texture");
         }
         let (rep_settled, settled) = step(&mut cache, &pal_b, 2, 0.05);
+        assert!(settled.textures_delta.set.is_empty(), "settling must reuse the destination texture");
         assert_eq!(settled.shapes.len(), 1);
         assert!(!rep_settled);
         assert_eq!(cache.transition_state().0, 1.0);
