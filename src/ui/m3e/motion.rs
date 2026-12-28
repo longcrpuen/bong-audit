@@ -57,6 +57,8 @@ pub const FAST_SPATIAL: SpringSpec = SpringSpec::new(800.0, 0.60);
 pub const FAST_EFFECTS: SpringSpec = SpringSpec::new(3800.0, 1.0);
 /// Official M3E default effects spring (critically damped tonal color/alpha transitions).
 pub const DEFAULT_EFFECTS: SpringSpec = SpringSpec::new(1600.0, 1.0);
+/// Official M3E slow effects spring (critically damped opacity decay).
+pub const SLOW_EFFECTS: SpringSpec = SpringSpec::new(800.0, 1.0);
 /// Official M3E 7-shape loading indicator morph spring (subtle ~9.5% overshoot).
 pub const LOADING_MORPH: SpringSpec = SpringSpec::new(200.0, 0.60);
 /// Silky deceleration slide spring (~480–520 ms) for Focus Up Next & side drawers.

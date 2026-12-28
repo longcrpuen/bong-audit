@@ -39,7 +39,7 @@ use crate::ui::m3e::controls::{
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     optical_safe_pad_x, optical_safe_pad_y,
 };
-use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{FAST_SPATIAL, SLOW_EFFECTS, Spring1D, SpringSpec};
 use crate::ui::m3e::queue_list::{
     QUEUE_LIST_TOP_PAD, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, paint_queue_track_row,
     queue_row_responses, queue_row_rounding, queue_scroll_area,
@@ -1621,6 +1621,7 @@ pub struct BentoState {
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
     up_next_trace_progress: f32,
+    up_next_dwell_secs: f32,
     up_next_trace_alpha: Spring1D,
     up_next_lock_pulse: Spring1D,
     up_next_keyboard_held: bool,
@@ -1665,7 +1666,8 @@ impl Default for BentoState {
             queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, SpringSpec::new(180.0, 1.0)),
             up_next_trace_progress: 0.0,
-            up_next_trace_alpha: Spring1D::new(0.0, FAST_EFFECTS),
+            up_next_dwell_secs: 0.0,
+            up_next_trace_alpha: Spring1D::new(0.0, SLOW_EFFECTS),
             up_next_lock_pulse: Spring1D::new(0.0, FAST_SPATIAL),
             up_next_keyboard_held: false,
             up_next_pointer_held: false,
@@ -1692,6 +1694,7 @@ impl BentoState {
             self.up_next_flash.snap(1.0);
             self.up_next_flash.set_target(0.0);
             self.up_next_trace_progress = 0.0;
+            self.up_next_dwell_secs = 0.0;
             self.up_next_lock_pulse.snap(0.0);
             self.up_next_trace_alpha.snap(1.0);
             self.up_next_trace_active = true;
@@ -1720,31 +1723,36 @@ impl BentoState {
         if !self.up_next_trace_active {
             return false;
         }
-        const TRACE_SECS: f32 = 0.50;
+        const TRACE_SECS: f32 = 0.72;
+        const TAP_DWELL_SECS: f32 = 0.24;
         let step_dt = dt.clamp(0.0, 0.05);
         let held = self.up_next_is_held();
         if self.up_next_trace_progress < 1.0 {
             self.up_next_trace_progress =
                 (self.up_next_trace_progress + step_dt / TRACE_SECS).min(1.0);
-            if self.up_next_trace_progress == 1.0 && held {
+            if self.up_next_trace_progress == 1.0 {
                 self.up_next_lock_pulse.set_target(1.0);
             }
             return true;
         }
+        // Give a tap the full bloom, and count time spent locked toward that same dwell.
+        let dwell_remaining = TAP_DWELL_SECS - self.up_next_dwell_secs;
+        self.up_next_dwell_secs = (self.up_next_dwell_secs + step_dt).min(TAP_DWELL_SECS);
+        let pulse_animating = self.up_next_lock_pulse.step(step_dt);
         if held {
-            let animating = self.up_next_lock_pulse.step(step_dt);
-            if self.up_next_lock_pulse.value >= 1.0 {
-                self.up_next_lock_pulse.snap(1.0);
-                return false;
-            }
-            return animating;
+            return pulse_animating;
         }
-        // Keep the lock width during release. Only its intensity and tint fade.
+        if step_dt < dwell_remaining {
+            return true;
+        }
+
         self.up_next_trace_alpha.set_target(0.0);
-        let needs_repaint = self.up_next_trace_alpha.step(step_dt);
+        let needs_repaint = self.up_next_trace_alpha.step(step_dt - dwell_remaining);
         if !needs_repaint {
             self.up_next_trace_progress = 0.0;
+            self.up_next_dwell_secs = 0.0;
             self.up_next_trace_active = false;
+            self.up_next_lock_pulse.snap(0.0);
         }
         needs_repaint
     }
@@ -3990,9 +3998,10 @@ fn render_queue_card(
     let (surface, _, _) = safe_role.resolve(palette);
     let flash = bento.up_next_flash.value.clamp(0.0, 1.0);
     let trace_alpha = bento.up_next_trace_alpha.value;
-    let lock = bento.up_next_lock_pulse.value.clamp(0.0, 1.0);
+    let lock_pulse = bento.up_next_lock_pulse.value.max(0.0);
+    let lock = lock_pulse.min(1.0);
     let flash_fill = mix_rgb(surface, palette.secondary_container, flash * 0.24);
-    let card_fill = mix_rgb(flash_fill, palette.primary, trace_alpha * lock * 0.06);
+    let card_fill = mix_rgb(flash_fill, palette.primary, trace_alpha * lock * 0.11);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
 
     let radius = f32::from(card_r.nw);
@@ -4076,7 +4085,7 @@ fn render_queue_card(
             card_r,
             bento.up_next_trace_progress,
             trace_alpha,
-            2.5 + 0.5 * lock,
+            lock_pulse,
             palette,
         );
     }
@@ -4087,100 +4096,108 @@ fn chasing_arc(progress: f32) -> (f32, f32) {
     (tail, tail + progress)
 }
 
-/// Strokes the clockwise arc and its leading highlight along the rounded perimeter.
+/// Paints the chase and lock on the same clockwise rounded perimeter.
 fn paint_rounded_rect_perimeter_trace(
     painter: &egui::Painter,
     rect: Rect,
     rounding: CornerRadius,
     progress: f32,
     alpha: f32,
-    width: f32,
+    lock_pulse: f32,
     palette: &M3ePalette,
 ) {
+    use std::f32::consts::FRAC_PI_2;
+
     let p = progress.clamp(0.0, 1.0);
     let a = alpha.clamp(0.0, 1.0);
-    if p <= 0.001 || a <= 0.001 || !rect.is_positive() {
+    let inset_rect = rect.shrink(1.5);
+    if p <= 0.001 || a <= 0.001 || !inset_rect.is_positive() {
         return;
     }
-    let inset_rect = rect.shrink(1.25);
-    if p >= 1.0 {
-        painter.rect_stroke(
-            rect,
-            rounding,
-            Stroke::new(width, unorm_tint(palette.primary, a)),
-            StrokeKind::Inside,
-        );
-        return;
-    }
-    let max_r = (inset_rect.width().min(inset_rect.height()) * 0.5).max(1.0);
-    let r = (f32::from(rounding.nw) - 1.25).clamp(0.0, max_r);
-    let (l, t, ri, b) = (inset_rect.left(), inset_rect.top(), inset_rect.right(), inset_rect.bottom());
-    let mut pts = Vec::with_capacity(96);
-    let push_seg = |pts: &mut Vec<Pos2>, from: Pos2, to: Pos2, steps: usize| {
-        for i in 0..steps {
-            let u = i as f32 / steps as f32;
-            pts.push(pos2(egui::lerp(from.x..=to.x, u), egui::lerp(from.y..=to.y, u)));
-        }
-    };
-    let push_arc = |pts: &mut Vec<Pos2>, c: Pos2, a0: f32, a1: f32, steps: usize| {
-        for i in 0..steps {
-            let ang = egui::lerp(a0..=a1, i as f32 / steps as f32);
-            pts.push(pos2(c.x + r * ang.cos(), c.y + r * ang.sin()));
-        }
-    };
-    let cx = inset_rect.center().x;
-    push_seg(&mut pts, pos2(cx, t), pos2(ri - r, t), 12);
-    push_arc(&mut pts, pos2(ri - r, t + r), -std::f32::consts::FRAC_PI_2, 0.0, 10);
-    push_seg(&mut pts, pos2(ri, t + r), pos2(ri, b - r), 16);
-    push_arc(&mut pts, pos2(ri - r, b - r), 0.0, std::f32::consts::FRAC_PI_2, 10);
-    push_seg(&mut pts, pos2(ri - r, b), pos2(l + r, b), 20);
-    push_arc(&mut pts, pos2(l + r, b - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 10);
-    push_seg(&mut pts, pos2(l, b - r), pos2(l, t + r), 16);
-    push_arc(&mut pts, pos2(l + r, t + r), std::f32::consts::PI, std::f32::consts::PI * 1.5, 10);
-    push_seg(&mut pts, pos2(l + r, t), pos2(cx, t), 12);
-    pts.push(pos2(cx, t));
 
-    let mut cum = Vec::with_capacity(pts.len());
-    cum.push(0.0_f32);
-    for w in pts.windows(2) {
-        let len = (w[1] - w[0]).length();
-        cum.push(*cum.last().unwrap_or(&0.0) + len);
+    let max_r = inset_rect.width().min(inset_rect.height()) * 0.5;
+    let r = (f32::from(rounding.nw) - 1.5).clamp(0.0, max_r);
+    let top_center = pos2(inset_rect.center().x, inset_rect.top());
+    let corners = [
+        (inset_rect.right_top() + vec2(-r, r), -FRAC_PI_2),
+        (inset_rect.right_bottom() + vec2(-r, -r), 0.0),
+        (inset_rect.left_bottom() + vec2(r, -r), FRAC_PI_2),
+        (inset_rect.left_top() + vec2(r, r), 2.0 * FRAC_PI_2),
+    ];
+    const ARC_STEPS: u16 = 10;
+    let mut points = Vec::with_capacity(2 + corners.len() * (usize::from(ARC_STEPS) + 1));
+    points.push(top_center);
+    for (center, start) in corners {
+        for i in 0..=ARC_STEPS {
+            let angle = start + FRAC_PI_2 * (f32::from(i) / f32::from(ARC_STEPS));
+            points.push(center + Vec2::angled(angle) * r);
+        }
     }
-    let total = *cum.last().unwrap_or(&0.0);
+    // A zero radius or a capsule can make corner samples coincide.
+    points.dedup_by(|a, b| a.distance_sq(*b) < 1e-8);
+    if points.last().is_some_and(|end| end.distance_sq(top_center) < 1e-8) {
+        points.pop();
+    }
+
+    let lock_clamped = lock_pulse.min(1.0);
+    let core_width = 2.6 + 1.15 * lock_pulse;
+    let halo = Stroke::new(
+        core_width + 4.0,
+        unorm_tint(palette.primary_container, a * (0.34 + 0.24 * lock_clamped)),
+    );
+    let core_color = mix_rgb(palette.primary, palette.tertiary, (lock_pulse - 0.85).clamp(0.0, 0.35));
+    let core = Stroke::new(core_width, unorm_tint(core_color, a));
+
+    if p >= 1.0 {
+        painter.add(Shape::closed_line(points.clone(), halo));
+        painter.add(Shape::closed_line(points, core));
+        return;
+    }
+
+    points.push(top_center);
+    let mut distances = Vec::with_capacity(points.len());
+    distances.push(0.0);
+    let mut total = 0.0;
+    for segment in points.windows(2) {
+        total += segment[0].distance(segment[1]);
+        distances.push(total);
+    }
     if total <= 1.0 {
         return;
     }
-    let sample_at = |dist: f32| -> Pos2 {
-        let idx = cum.partition_point(|&d| d < dist).clamp(1, pts.len() - 1);
-        let d0 = cum[idx - 1];
-        let d1 = cum[idx];
-        let frac = if d1 > d0 { ((dist - d0) / (d1 - d0)).clamp(0.0, 1.0) } else { 0.0 };
-        pos2(egui::lerp(pts[idx - 1].x..=pts[idx].x, frac), egui::lerp(pts[idx - 1].y..=pts[idx].y, frac))
+    let sample_at = |dist: f32| {
+        let dist = dist.rem_euclid(total);
+        let idx = distances.partition_point(|&d| d <= dist).clamp(1, points.len() - 1);
+        let d0 = distances[idx - 1];
+        let d1 = distances[idx];
+        points[idx - 1].lerp(points[idx], (dist - d0) / (d1 - d0))
     };
-    let (tail, head) = chasing_arc(p);
-    let stroke_arc = |start: f32, end: f32, stroke: Stroke| {
-        let start = start * total;
-        let end = end * total;
-        let mut arc = vec![sample_at(start.rem_euclid(total))];
-        for lap in 0..=1 {
-            let offset = lap as f32 * total;
-            for (&point, &distance) in pts.iter().zip(&cum).take(pts.len() - 1) {
+    let arc_points = |tail: f32, head: f32| {
+        let start = tail * total;
+        let end = head * total;
+        let mut arc = vec![sample_at(start)];
+        for offset in [0.0, total] {
+            for (&point, &distance) in points.iter().zip(&distances).take(points.len() - 1) {
                 let distance = distance + offset;
                 if distance > start && distance < end {
                     arc.push(point);
                 }
             }
         }
-        arc.push(sample_at(end.rem_euclid(total)));
-        painter.add(egui::Shape::line(arc, stroke));
+        arc.push(sample_at(end));
+        arc
     };
-    stroke_arc(tail, head, Stroke::new(width, unorm_tint(palette.primary, a)));
-    let tip_alpha = ((1.0 - p) / 0.2).min(1.0) * a;
-    stroke_arc(
-        tail.max(head - 0.18),
-        head,
-        Stroke::new(width + 0.3, unorm_tint(palette.tertiary, tip_alpha)),
-    );
+
+    let eased_p = p * p * (3.0 - 2.0 * p);
+    let (tail, head) = chasing_arc(eased_p);
+    let arc = arc_points(tail, head);
+    painter.add(Shape::line(arc.clone(), halo));
+    painter.add(Shape::line(arc, core));
+    let tip_alpha = ((1.0 - p) / 0.22).clamp(0.0, 1.0) * a;
+    painter.add(Shape::line(
+        arc_points(tail.max(head - 0.22), head),
+        Stroke::new(core_width + 0.6, unorm_tint(palette.tertiary, tip_alpha)),
+    ));
 }
 
 fn render_up_next_list(
@@ -8982,10 +8999,36 @@ mod tests {
         let mut bento = BentoState::default();
         bento.focus_up_next_card();
         assert_eq!(bento.up_next_trace_progress, 0.0);
-        for _ in 0..20 {
-            bento.step_up_next_trace(0.04);
+        assert_eq!(bento.up_next_dwell_secs, 0.0);
+        for _ in 0..17 {
+            assert!(bento.step_up_next_trace(0.04));
+        }
+        assert!((bento.up_next_trace_progress - 0.68 / 0.72).abs() < 1e-5);
+        assert_eq!(bento.up_next_lock_pulse.value, 0.0);
+        assert!(bento.step_up_next_trace(0.041));
+        assert_eq!(bento.up_next_trace_progress, 1.0);
+        assert_eq!(bento.up_next_lock_pulse.target, 1.0);
+
+        let mut peak = 0.0_f32;
+        for _ in 0..23 {
+            assert!(bento.step_up_next_trace(0.01));
+            peak = peak.max(bento.up_next_lock_pulse.value);
+            assert_eq!(bento.up_next_trace_alpha.value, 1.0);
+        }
+        assert!(peak > 1.08, "tap bloom should overshoot, got {peak}");
+        assert!(bento.step_up_next_trace(0.02));
+        assert!((0.95..0.99).contains(&bento.up_next_trace_alpha.value));
+        for _ in 0..6 {
+            assert!(bento.step_up_next_trace(0.05));
+        }
+        for _ in 0..4 {
+            bento.step_up_next_trace(0.05);
         }
         assert!(!bento.up_next_trace_active);
+        assert_eq!(bento.up_next_trace_progress, 0.0);
+        assert_eq!(bento.up_next_dwell_secs, 0.0);
+        assert_eq!(bento.up_next_trace_alpha.value, 0.0);
+        assert_eq!(bento.up_next_lock_pulse.value, 0.0);
     }
 
     #[test]
@@ -9011,14 +9054,29 @@ mod tests {
         };
         assert!(update_key(&mut bento, true));
         assert!(bento.up_next_trace_active);
-        for _ in 0..24 {
-            bento.step_up_next_trace(0.04);
+        for _ in 0..17 {
+            assert!(bento.step_up_next_trace(0.04));
         }
+        assert!(bento.up_next_trace_progress < 1.0);
+        assert!(bento.step_up_next_trace(0.041));
+        let mut peak = 0.0_f32;
+        for _ in 0..60 {
+            let animating = bento.step_up_next_trace(0.01);
+            peak = peak.max(bento.up_next_lock_pulse.value);
+            assert_eq!(bento.up_next_trace_alpha.value, 1.0);
+            if !animating {
+                break;
+            }
+        }
+        assert!(peak > 1.08, "hold bloom should overshoot, got {peak}");
         assert_eq!(bento.up_next_trace_progress, 1.0);
         assert_eq!(bento.up_next_lock_pulse.value, 1.0);
         assert_eq!(bento.up_next_trace_alpha.value, 1.0);
         assert!(!bento.step_up_next_trace(0.04));
 
+        bento.set_up_next_pointer_held(true);
+        bento.set_up_next_pointer_held(false);
+        assert!(!bento.step_up_next_trace(0.04));
         bento.set_up_next_pointer_held(true);
         assert!(!update_key(&mut bento, false));
         assert!(!bento.step_up_next_trace(0.04));
@@ -9026,10 +9084,58 @@ mod tests {
         assert!(bento.step_up_next_trace(0.05));
         assert!((0.0..1.0).contains(&bento.up_next_trace_alpha.value));
         for _ in 0..5 {
+            assert!(bento.step_up_next_trace(0.05));
+        }
+        for _ in 0..4 {
             bento.step_up_next_trace(0.05);
         }
         assert!(!bento.up_next_trace_active);
         assert!(!bento.step_up_next_trace(0.05));
+    }
+
+    #[test]
+    fn up_next_perimeter_closes_on_the_chase_geometry() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 160.0));
+        let paint = |progress, lock| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                paint_rounded_rect_perimeter_trace(
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    rect,
+                    CornerRadius::same(24),
+                    progress,
+                    1.0,
+                    lock,
+                    &palette,
+                );
+            })
+            .shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                Shape::Path(path) => Some(path),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let chase = paint(0.99, 0.0);
+        let lock = paint(1.0, 1.095);
+        assert_eq!(chase.len(), 3);
+        assert_eq!(lock.len(), 2);
+        assert!(!chase[0].closed && !chase[1].closed && !chase[2].closed);
+        assert!(lock[0].closed && lock[1].closed);
+        assert_eq!(chase[0].points, chase[1].points);
+        assert_eq!(lock[0].points, lock[1].points);
+        assert_ne!(lock[1].points.first(), lock[1].points.last());
+        assert_eq!(Rect::from_points(&chase[1].points), rect.shrink(1.5));
+        assert_eq!(Rect::from_points(&lock[1].points), rect.shrink(1.5));
+        assert!((lock[0].stroke.width - lock[1].stroke.width - 4.0).abs() < 1e-5);
+        assert!(lock[1].stroke.width > 2.6 + 1.15, "bloom uses the spring overshoot");
     }
 
     #[test]
