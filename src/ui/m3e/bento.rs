@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bong::audio::AudioState;
 use bong::config::{
-    AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
+    AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, HeatmapRange, M3E_CARD_RADIUS_MAX,
     M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eConfig,
     M3eWidgetPlacement,
 };
@@ -104,6 +104,11 @@ const RECENT_PAGE_DURATION: f32 = 0.28;
 #[inline]
 fn seeded_recent_hover_shape(index: usize, seed: u64) -> M3eShapeKind {
     super::shapes::seeded_official_shape(seed, index)
+}
+
+fn is_light_card_fill(color: Color32) -> bool {
+    color == Color32::WHITE
+        || crate::ui::artwork::rgb_to_oklch(color.r(), color.g(), color.b()).1 >= 0.024
 }
 
 /// Surface token role assigned to a Bento card by the M3E 60-30-10 + Adjacent Graph Solver.
@@ -200,8 +205,23 @@ pub fn bento_cards_adjacent(a: &M3eWidgetPlacement, b: &M3eWidgetPlacement) -> b
 fn candidate_roles_for_widget(
     id: &str,
     strategy: M3eBentoColorStrategy,
+    is_light: bool,
 ) -> &'static [BentoSurfaceRole] {
     use BentoSurfaceRole::*;
+    if is_light {
+        match id {
+            WIDGET_PLAYER_CONTROLS => {
+                return &[SurfaceContainerHigh, SurfaceContainerLowest, SurfaceContainerHighest, PrimaryContainer];
+            }
+            WIDGET_UP_NEXT | WIDGET_QUICK_PICKS => {
+                return &[SurfaceContainerLowest, SurfaceContainerHigh, SurfaceContainerHighest, SurfaceContainer];
+            }
+            WIDGET_STATS | WIDGET_HEATMAP => {
+                return &[SurfaceContainerLowest, SurfaceContainerHigh, SurfaceContainerHighest, SecondaryContainer];
+            }
+            _ => {}
+        }
+    }
     match id {
         // Media-Neutral Rule: artwork-heavy shelves MUST stay neutral tonal surfaces.
         WIDGET_QUICK_PICKS => &[
@@ -216,6 +236,7 @@ fn candidate_roles_for_widget(
             SurfaceContainerLow,
             SurfaceContainerHigh,
             SurfaceContainerHighest,
+            SurfaceContainerLowest,
         ],
         WIDGET_PLAYER_CONTROLS => &[
             SurfaceContainerHigh,
@@ -336,6 +357,7 @@ fn candidate_roles_for_widget(
 pub fn solve_bento_surface_roles(
     widgets: &[M3eWidgetPlacement],
     strategy: M3eBentoColorStrategy,
+    light_palette: Option<&M3ePalette>,
 ) -> HashMap<String, BentoSurfaceRole> {
     let cards: Vec<&M3eWidgetPlacement> = widgets
         .iter()
@@ -358,20 +380,34 @@ pub fn solve_bento_surface_roles(
         (anchor, std::cmp::Reverse(adj[i].len()), cards[i].id.as_str())
     });
 
+    let candidates: Vec<Vec<BentoSurfaceRole>> = cards
+        .iter()
+        .map(|card| {
+            let mut roles: Vec<_> = candidate_roles_for_widget(&card.id, strategy, light_palette.is_some())
+                .iter()
+                .copied()
+                .filter(|role| light_palette.is_none_or(|p| is_light_card_fill(role.resolve(p).0)))
+                .collect();
+            if roles.is_empty() {
+                roles.push(BentoSurfaceRole::SurfaceContainerLowest);
+            }
+            roles
+        })
+        .collect();
     let mut assigned: Vec<Option<BentoSurfaceRole>> = vec![None; n];
     fn backtrack(
         depth: usize,
         order: &[usize],
         cards: &[&M3eWidgetPlacement],
         adj: &[Vec<usize>],
-        strategy: M3eBentoColorStrategy,
+        roles: &[Vec<BentoSurfaceRole>],
         assigned: &mut [Option<BentoSurfaceRole>],
     ) -> bool {
         if depth == order.len() {
             return true;
         }
         let u = order[depth];
-        let mut candidates = candidate_roles_for_widget(&cards[u].id, strategy).to_vec();
+        let mut candidates = roles[u].clone();
         if !matches!(cards[u].id.as_str(), WIDGET_CLOCK | WIDGET_PLAYER_CONTROLS) {
             candidates.sort_by_key(|role| {
                 adj[u]
@@ -390,7 +426,7 @@ pub fn solve_bento_surface_roles(
                 .any(|&v| assigned[v].is_some_and(|r| r == role));
             if !clash {
                 assigned[u] = Some(role);
-                if backtrack(depth + 1, order, cards, adj, strategy, assigned) {
+                if backtrack(depth + 1, order, cards, adj, roles, assigned) {
                     return true;
                 }
                 assigned[u] = None;
@@ -399,14 +435,10 @@ pub fn solve_bento_surface_roles(
         false
     }
 
-    let solved = backtrack(0, &order, &cards, &adj, strategy, &mut assigned);
+    let solved = backtrack(0, &order, &cards, &adj, &candidates, &mut assigned);
     let mut out = HashMap::with_capacity(n);
     for (idx, card) in cards.iter().enumerate() {
-        let role = if solved {
-            assigned[idx].unwrap_or(BentoSurfaceRole::SurfaceContainerLow)
-        } else {
-            candidate_roles_for_widget(&card.id, strategy)[0]
-        };
+        let role = if solved { assigned[idx] } else { None }.unwrap_or(candidates[idx][0]);
         out.insert(card.id.clone(), role);
     }
     out
@@ -448,7 +480,7 @@ pub fn widget_bounds(id: &str) -> WidgetBounds {
         },
         WIDGET_HEATMAP => WidgetBounds {
             min_w: 2,
-            min_h: 1,
+            min_h: 2,
             max_w: BENTO_COLS,
             max_h: BENTO_ROWS,
         },
@@ -1754,7 +1786,6 @@ impl BentoState {
         const CHASE_SECS: f32 = 0.56;
         const ORBIT_SPEED: f32 = 0.62;
         const TAP_FOLLOW_SECS: f32 = 0.44;
-        const BURST_SECS: f32 = 0.42;
         const BURST_MIN_CHARGE: f32 = 0.08;
 
         let mut step_dt = dt.clamp(0.0, 0.05);
@@ -1787,7 +1818,7 @@ impl BentoState {
                 self.up_next_burst_charge = std::mem::take(&mut self.up_next_charge);
                 self.up_next_burst_progress = 0.0;
             }
-            self.up_next_burst_progress = (self.up_next_burst_progress + step_dt / BURST_SECS).min(1.0);
+            self.up_next_burst_progress = (self.up_next_burst_progress + step_dt / QUEUE_BURST_SECS).min(1.0);
             if self.up_next_burst_progress >= 1.0 {
                 self.reset_up_next_trace();
                 return false;
@@ -1923,11 +1954,13 @@ pub(super) fn widget_label_key_for_bar(id: &str) -> M3eTextKey {
 }
 
 #[inline]
-fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32) -> f32 {
-    match level {
-        M3eBlockDecorLevel::Off => 0.0,
-        M3eBlockDecorLevel::Subtle => base * 0.52,
-        M3eBlockDecorLevel::Expressive => base,
+fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32, is_dark: bool) -> f32 {
+    match (level, is_dark) {
+        (M3eBlockDecorLevel::Off, _) => 0.0,
+        (M3eBlockDecorLevel::Subtle, true) => base * 0.52,
+        (M3eBlockDecorLevel::Expressive, true) => base,
+        (M3eBlockDecorLevel::Subtle, false) => 0.105,
+        (M3eBlockDecorLevel::Expressive, false) => 0.165,
     }
 }
 
@@ -1943,10 +1976,11 @@ fn paint_seeded_block_decor(
     morph_t: f32,
     ink: Color32,
     base_alpha: f32,
+    is_dark: bool,
 ) {
     let min_dim = card_rect.width().min(card_rect.height());
     let base = base_alpha.clamp(0.06, 0.11);
-    let alpha = block_decor_alpha(level, base);
+    let alpha = block_decor_alpha(level, base, is_dark);
     if alpha <= 0.005 || min_dim < 120.0 {
         return;
     }
@@ -1984,7 +2018,7 @@ pub fn render_bento_canvas(
     bento: &mut BentoState,
     mut input: BentoRenderInput<'_>,
 ) -> BentoRenderOutput {
-    let _ = (input.is_dark, input.dsp);
+    let _ = input.dsp;
     let mut out = BentoRenderOutput::default();
     ensure_valid_widgets(config);
 
@@ -2066,8 +2100,11 @@ pub fn render_bento_canvas(
             }
 
             let card_r = card_corner_radius(config);
-            let surface_roles =
-                solve_bento_surface_roles(&config.bento_widgets, config.bento_color_strategy);
+            let surface_roles = solve_bento_surface_roles(
+                &config.bento_widgets,
+                config.bento_color_strategy,
+                (!input.is_dark).then_some(palette),
+            );
             let arrive_since = if input.arrive_active {
                 crate::ui::arrive::group(ui, "m3e_v8_now_playing_grid")
             } else {
@@ -2103,7 +2140,7 @@ pub fn render_bento_canvas(
                 let mut draw_widget = |ui: &mut Ui| {
                     // Only the trace can extend outside the card clip, and it still follows arrival.
                     let queue_trace_painter = (placement.id == WIDGET_UP_NEXT && bento.up_next_trace_active)
-                        .then(|| ui.painter().with_clip_rect(cell_rect.expand(26.0)));
+                        .then(|| ui.painter().with_clip_rect(cell_rect.expand(30.0)));
                     ui.scope_builder(
                         UiBuilder::new()
                             .id_salt(("m3e_bento_cell", placement.id.as_str()))
@@ -2152,7 +2189,7 @@ pub fn render_bento_canvas(
                                         paint_rounded_rect_perimeter_trace(painter, cell_rect, card_r, bento, input.palette);
                                     }
                                 }
-                                WIDGET_HEATMAP => render_heatmap_widget(
+                                WIDGET_HEATMAP => out.config_changed |= render_heatmap_widget(
                                     ui,
                                     cell_rect,
                                     config,
@@ -2711,6 +2748,7 @@ fn render_player_card(
         bento.decor_morph_spring.value,
         palette.primary,
         0.075,
+        input.is_dark,
     );
 
     let bg_focus_resp = if !bento.edit_mode {
@@ -3710,7 +3748,7 @@ fn render_recent_recommended_card(
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    let safe_role = if role.is_accent_container() {
+    let safe_role = if input.is_dark && role.is_accent_container() {
         BentoSurfaceRole::SurfaceContainer
     } else {
         role
@@ -3729,6 +3767,7 @@ fn render_recent_recommended_card(
         bento.decor_morph_spring.value,
         palette.secondary,
         0.065,
+        input.is_dark,
     );
 
     let radius = f32::from(card_r.nw);
@@ -4039,13 +4078,13 @@ fn render_queue_card(
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
-    let safe_role = if role.is_accent_container() {
+    let safe_role = if input.is_dark && role.is_accent_container() {
         BentoSurfaceRole::SurfaceContainer
     } else {
         role
     };
     let (surface, _, _) = safe_role.resolve(palette);
-    let flash = if bento.up_next_is_held() || bento.up_next_trace_progress >= 1.0 {
+    let flash = if !input.is_dark || bento.up_next_is_held() || bento.up_next_trace_progress >= 1.0 {
         0.0
     } else {
         bento.up_next_flash.value.clamp(0.0, 1.0)
@@ -4210,6 +4249,14 @@ impl QueuePerimeter {
             .collect()
     }
 
+    fn corner_phases(&self) -> [f32; 4] {
+        let arc_len = self.radius * FRAC_PI_2;
+        let first = (self.horizontal + arc_len) * 0.5;
+        let next = first + arc_len + self.vertical;
+        let opposite = next + arc_len + self.horizontal;
+        [first, next, opposite, opposite + arc_len + self.vertical].map(|d| d / self.total)
+    }
+
     fn ring(&self, sample: impl Fn(f32) -> Pos2) -> Vec<Pos2> {
         (0..self.samples as usize).map(|i| sample(i as f32 / self.samples)).collect()
     }
@@ -4225,38 +4272,76 @@ fn rounded_queue_arc(points: Vec<Pos2>, stroke: Stroke) -> Shape {
     ])
 }
 
-fn paint_queue_trace_burst(painter: &egui::Painter, path: &QueuePerimeter, bento: &BentoState, palette: &M3ePalette) {
+const QUEUE_SNAP_SECS: f32 = 0.36;
+const QUEUE_ECHO_DELAY: f32 = 0.06;
+const QUEUE_ECHO_SECS: f32 = 0.42;
+const QUEUE_BURST_SECS: f32 = QUEUE_ECHO_DELAY + QUEUE_ECHO_SECS;
+
+fn paint_queue_trace_burst(
+    painter: &egui::Painter,
+    path: &QueuePerimeter,
+    bento: &BentoState,
+    palette: &M3ePalette,
+) {
     const SHARD_COUNT: u16 = 12;
     let charge = bento.up_next_burst_charge;
-    let remaining = 1.0 - bento.up_next_burst_progress;
+    let t = bento.up_next_burst_progress;
+    let age = t * QUEUE_BURST_SECS;
+    let remaining = 1.0 - t;
     let b = 1.0 - remaining.powi(3);
-    let fade = remaining.powi(2);
-    let span = (0.86 - 0.64 * b) / f32::from(SHARD_COUNT);
-    let radial = (4.0 + 14.0 * charge) * b;
-    let wave_amp = 3.4 * charge * (1.0 - b);
-    let sample = |u| path.sample_wavy(u, wave_amp, bento.up_next_wave_phase, radial);
-    let width = (2.6 + 3.6 * charge) * (1.0 - 0.55 * b);
-    let color = mix_rgb(palette.primary, palette.tertiary, 0.80 * charge);
-    let core = Stroke::new(width, unorm_tint(color, fade));
-    let halo = Stroke::new(width + 3.5, unorm_tint(palette.primary_container, 0.35 * fade));
+    let fade = remaining.powf(1.25);
+    let phase = bento.up_next_wave_phase;
+    let drift = (18.0 + 22.0 * charge) * b / path.total;
+    let shard_color = mix_rgb(palette.primary, palette.tertiary, 0.80 * charge);
+    let core = Stroke::new((2.6 + 3.6 * charge) * (1.0 - 0.55 * b), unorm_tint(shard_color, fade));
+    let halo = Stroke::new(
+        core.width + 3.5,
+        unorm_tint(palette.primary_container, 0.35 * fade),
+    );
 
     for i in 0..SHARD_COUNT {
-        let center = bento.up_next_orbit_phase + f32::from(i) / f32::from(SHARD_COUNT);
-        let points = path.arc(center - span * 0.5, center + span * 0.5, sample);
+        let long = i % 2 == 0;
+        let center = bento.up_next_orbit_phase + f32::from(i) / f32::from(SHARD_COUNT) + drift;
+        let reach = if long { 20.0 } else { 13.0 };
+        let span = (0.86 - 0.64 * b) * if long { 1.10 } else { 0.72 } / f32::from(SHARD_COUNT);
+        let radial = (4.0 + reach * charge) * b;
+        let points = path.arc(center - span * 0.5, center + span * 0.5, |u| {
+            path.sample_wavy(u, 3.4 * charge * (1.0 - b), phase, radial)
+        });
         painter.add(Shape::Vec(vec![
             rounded_queue_arc(points.clone(), halo),
             rounded_queue_arc(points, core),
         ]));
     }
+    let accent = Stroke::new(1.8 + charge, unorm_tint(palette.tertiary, fade));
+    for corner in path.corner_phases() {
+        let (_, tangent) = path.sample_base(corner);
+        let normal = vec2(tangent.y, -tangent.x);
+        let anchor = path.sample_wavy(corner, 0.0, 0.0, (5.0 + 17.0 * charge) * b);
+        let wing = (4.0 + 4.0 * charge) * (1.0 - 0.42 * b);
+        painter.add(rounded_queue_arc(
+            vec![anchor - tangent * wing - normal * 3.0, anchor, anchor + tangent * wing - normal * 3.0],
+            accent,
+        ));
+    }
 
-    let shock_radius = (6.0 + 18.0 * charge) * b;
-    painter.add(Shape::closed_line(
-        path.ring(|u| path.sample_wavy(u, 0.0, 0.0, shock_radius)),
-        Stroke::new(
-            (2.4 + 1.4 * charge) * (1.0 - 0.70 * b),
-            unorm_tint(palette.tertiary, 0.58 * charge * fade),
-        ),
-    ));
+    for (delay, duration, reach, width, ripple, color) in [
+        (0.0, QUEUE_SNAP_SECS, 28.0, 1.8, 0.0, palette.tertiary),
+        (QUEUE_ECHO_DELAY, QUEUE_ECHO_SECS, 16.0, 3.2, 2.0, palette.primary_container),
+    ] {
+        let band_t = (age - delay) / duration;
+        if !(0.0..1.0).contains(&band_t) {
+            continue;
+        }
+        let remaining = 1.0 - band_t;
+        let expansion = 1.0 - remaining.powi(3);
+        let offset = reach * charge * expansion;
+        let amplitude = ripple * charge * (1.0 - expansion);
+        painter.add(Shape::closed_line(
+            path.ring(|u| path.sample_wavy(u, amplitude, phase + std::f32::consts::PI, offset)),
+            Stroke::new(width * remaining.powf(1.25), color),
+        ));
+    }
 }
 
 /// Uses one perimeter for the chasing arc, closed wave and releasing shards.
@@ -4333,7 +4418,7 @@ fn render_up_next_list(
     ui.scope_builder(
         UiBuilder::new().id_salt("bento_up_next_area").max_rect(expanded),
         |ui| {
-            let _ = queue_scroll_area(ui, "bento_up_next_scroll", card_fill, 1.0, QUEUE_LIST_TOP_PAD, |ui, row_w| {
+            let _ = queue_scroll_area(ui, "bento_up_next_scroll", card_fill, 1.0, QUEUE_LIST_TOP_PAD, true, |ui, row_w| {
                 let count = input.audio.queue.len();
                 for (idx, track) in input.audio.queue.iter().enumerate() {
                     let is_active = input.audio.queue_index == Some(idx);
@@ -4422,7 +4507,7 @@ fn render_liked_list(
     ui.scope_builder(
         UiBuilder::new().id_salt("bento_liked_area").max_rect(expanded),
         |ui| {
-            let _ = queue_scroll_area(ui, "bento_liked_scroll", card_fill, 1.0, QUEUE_LIST_TOP_PAD, |ui, row_w| {
+            let _ = queue_scroll_area(ui, "bento_liked_scroll", card_fill, 1.0, QUEUE_LIST_TOP_PAD, true, |ui, row_w| {
                 let count = liked_slice.len();
                 for (idx, track) in liked_slice.iter().enumerate() {
                     let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
@@ -4507,25 +4592,27 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
-const HEATMAP_MIN_CELL_PX: f32 = 10.0;
-const HEATMAP_MIN_WEEKS: usize = 16;
+const HEATMAP_MIN_CELL_PX: f32 = 13.0;
+const HEATMAP_RANGES: [(HeatmapRange, &str); 3] = [
+    (HeatmapRange::W4, "4W"),
+    (HeatmapRange::W8, "8W"),
+    (HeatmapRange::W16, "16W"),
+];
 
-/// Computes readable heatmap cell size (`>= 10.0 px`), gap, and week column count
-/// so narrow tiles scroll horizontally instead of crushing cells unreadable.
-fn heatmap_grid_metrics(avail_w: f32, avail_h: f32) -> (Vec2, f32, usize) {
-    let cell_gap = (avail_h * 0.025).clamp(2.0, 4.0);
-    let cell_h = ((avail_h - cell_gap * 6.0) / 7.0).clamp(HEATMAP_MIN_CELL_PX, 56.0);
-    let min_cell_w = cell_h.max(HEATMAP_MIN_CELL_PX);
-    let fit_weeks = (((avail_w + cell_gap) / (min_cell_w + cell_gap)).floor() as usize).max(1);
-    let weeks = fit_weeks.clamp(HEATMAP_MIN_WEEKS, 52);
-    let cell_w = if fit_weeks >= HEATMAP_MIN_WEEKS {
-        ((avail_w - cell_gap * (weeks - 1) as f32) / weeks as f32).max(HEATMAP_MIN_CELL_PX)
-    } else {
-        min_cell_w
+/// Keeps cells readable and leaves horizontal overflow to the scroll area.
+fn heatmap_grid_metrics(avail_w: f32, avail_h: f32, range: HeatmapRange) -> (Vec2, f32, usize) {
+    let weeks = match range {
+        HeatmapRange::W4 => 4,
+        HeatmapRange::W8 => 8,
+        HeatmapRange::W16 => 16,
     };
-    (vec2(cell_w, cell_h), cell_gap, weeks)
+    let gap = (avail_h * 0.025).clamp(2.0, 4.0);
+    let cell_h = ((avail_h - 6.0 * gap) / 7.0).clamp(HEATMAP_MIN_CELL_PX, 56.0);
+    let cell_w = ((avail_w - (weeks - 1) as f32 * gap) / weeks as f32).clamp(HEATMAP_MIN_CELL_PX, 56.0);
+    (vec2(cell_w, cell_h), gap, weeks)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_heatmap_header(
     ui: &mut Ui,
     width: f32,
@@ -4534,8 +4621,11 @@ fn paint_heatmap_header(
     streak_days: u32,
     card_fg: Color32,
     palette: &M3ePalette,
+    range: &mut HeatmapRange,
 ) {
+    let available = (width - edit_inset).max(0.0);
     let badge = match lang {
+        AppLanguage::Vi if available < 180.0 => format!("{streak_days} ngày"),
         AppLanguage::Vi => format!("{streak_days} ngày liên tiếp"),
         AppLanguage::En => format!("{streak_days}d streak"),
     };
@@ -4545,8 +4635,15 @@ fn paint_heatmap_header(
         palette.on_primary_container,
     );
     let pill_h = badge_g.size().y + 4.0;
-    let pill_w = (badge_g.size().x + 12.0).min((width - edit_inset - 32.0).max(0.0));
-    let avail_title_w = (width - pill_w - edit_inset - 8.0).max(24.0);
+    let badge_w = badge_g.size().x + 12.0;
+    let range_gap = 3.0;
+    let range_w = (available - 6.0 * range_gap).clamp(0.0, 102.0);
+    let separate_row = available < 180.0 || (available < badge_w + range_w + 80.0
+        && ui.available_height() >= 164.0);
+    let badge_fits = available >= badge_w + 56.0 + if separate_row { 0.0 } else { range_w };
+    let pill_w = if badge_fits { badge_w } else { 0.0 };
+    let badge_inset = if separate_row { 0.0 } else { range_w + 8.0 };
+    let avail_title_w = (available - pill_w - badge_inset - 8.0).max(0.0);
     let (header, _) = ui.allocate_exact_size(vec2(width, pill_h.max(20.0)), Sense::hover());
     let title_rect =
         Rect::from_min_size(header.min, vec2(avail_title_w.min(width), header.height()));
@@ -4578,7 +4675,7 @@ fn paint_heatmap_header(
     if pill_w > 0.0 {
         let pill_rect = Rect::from_center_size(
             pos2(
-                header.right() - edit_inset - pill_w * 0.5,
+                header.right() - edit_inset - badge_inset - pill_w * 0.5,
                 header.center().y,
             ),
             vec2(pill_w, pill_h),
@@ -4591,19 +4688,53 @@ fn paint_heatmap_header(
             palette.on_primary_container,
         );
     }
+    let range_height = 20.0;
+    let range_right = header.right() - edit_inset;
+    let range_rect = if separate_row {
+        ui.allocate_exact_size(vec2(width, range_height), Sense::hover()).0
+    } else {
+        header
+    };
+    let option_w = ((range_w - 2.0 * range_gap) / 3.0).max(0.0);
+    for (index, (value, label)) in HEATMAP_RANGES.into_iter().enumerate() {
+        let left = range_right - range_w + index as f32 * (option_w + range_gap);
+        let rect = Rect::from_center_size(
+            pos2(left + option_w * 0.5, range_rect.center().y),
+            vec2(option_w, range_height),
+        );
+        let selected = *range == value;
+        let response = ui.interact(
+            rect,
+            ui.id().with(("heatmap_range", index)),
+            if edit_inset > 0.0 { Sense::hover() } else { Sense::click() },
+        );
+        let (bg, fg) = if selected {
+            (palette.secondary_container, palette.on_secondary_container)
+        } else {
+            (palette.surface_container, palette.on_surface_variant)
+        };
+        let fill = mix_rgb(bg, fg, super::controls::m3e_state_layer_alpha(&response));
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 10.0, fill);
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font_mono_bold(ui.ctx(), 10.5), fg);
+        if response.clicked() {
+            *range = value;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    config: &M3eConfig,
+    config: &mut M3eConfig,
     edit_mode: bool,
     decor_morph: Option<(u64, f32)>,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
     role: BentoSurfaceRole,
-) {
+) -> bool {
+    let previous_range = config.heatmap_range;
     let palette = input.palette;
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
@@ -4619,6 +4750,7 @@ fn render_heatmap_widget(
             decor_morph.map_or(1.0, |(_, t)| t),
             card_fg,
             0.08,
+            input.is_dark,
         );
     }
     let radius = f32::from(card_r.nw);
@@ -4637,6 +4769,7 @@ fn render_heatmap_widget(
                 input.listening_stats.active_streak_days,
                 card_fg,
                 palette,
+                &mut config.heatmap_range,
             );
 
             ui.add_space(if card_rect.height() < 110.0 { 3.0 } else { 6.0 });
@@ -4646,7 +4779,7 @@ fn render_heatmap_widget(
                 return;
             }
             let (cell_size, cell_gap, weeks) =
-                heatmap_grid_metrics(avail_rect.width(), avail_rect.height());
+                heatmap_grid_metrics(avail_rect.width(), avail_rect.height(), config.heatmap_range);
             let cell_r = CornerRadius::same((cell_size.min_elem() * 0.25).round().min(5.0) as u8);
             let empty = mix_rgb(card_fill, card_fg, 0.14);
             let unavailable = unorm_tint(card_fg, 0.06);
@@ -4770,6 +4903,7 @@ fn render_heatmap_widget(
                 });
         },
     );
+    config.heatmap_range != previous_range
 }
 
 /// Computes 4 harmonious stepped tonal fills `(tile_bg, tile_fg, watermark_back, watermark_front)`
@@ -4891,12 +5025,12 @@ fn render_stats_widget(
     role: BentoSurfaceRole,
 ) {
     let palette = input.palette;
-    let safe_role = match role {
-        BentoSurfaceRole::PrimaryContainer
-        | BentoSurfaceRole::SecondaryContainer
-        | BentoSurfaceRole::TertiaryContainer
-        | BentoSurfaceRole::SurfaceContainerHighest => BentoSurfaceRole::SurfaceContainerLow,
-        _ => role,
+    let safe_role = if input.is_dark
+        && (role.is_accent_container() || role == BentoSurfaceRole::SurfaceContainerHighest)
+    {
+        BentoSurfaceRole::SurfaceContainerLow
+    } else {
+        role
     };
     let (card_fill, card_fg, _) = safe_role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
@@ -5704,6 +5838,7 @@ fn render_note_widget(
             bento.decor_morph_spring.value,
             card_fg,
             0.11,
+            input.is_dark,
         );
     }
     let accent = [
@@ -8835,7 +8970,7 @@ mod tests {
         ];
         for strategy in M3eBentoColorStrategy::ALL {
             for widgets in [preset_widgets("center_stage"), custom_all_visible.clone()] {
-                let roles = solve_bento_surface_roles(&widgets, strategy);
+                let roles = solve_bento_surface_roles(&widgets, strategy, None);
                 for w in widgets.iter().filter(|w| w.visible && w.id != WIDGET_HERO_ART) {
                     let r = roles.get(&w.id).copied().expect("assigned role");
                     if w.id == WIDGET_QUICK_PICKS || w.id == WIDGET_UP_NEXT {
@@ -8863,10 +8998,10 @@ mod tests {
                 }
             }
         }
-        let bal = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Balanced);
+        let bal = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Balanced, None);
         assert_eq!(bal[WIDGET_PLAYER_CONTROLS], BentoSurfaceRole::SurfaceContainerHigh);
         assert_eq!(bal[WIDGET_CLOCK], BentoSurfaceRole::SecondaryContainer);
-        let expr = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Expressive);
+        let expr = solve_bento_surface_roles(&custom_all_visible, M3eBentoColorStrategy::Expressive, None);
         assert_eq!(expr[WIDGET_CLOCK], BentoSurfaceRole::PrimaryContainer);
 
         // Verify 4 Listening Stats tiles use 4 distinct M3E tonal roles with WCAG >= 4.5.
@@ -9178,14 +9313,34 @@ mod tests {
         assert_eq!(bento.up_next_charge, 0.0);
         assert!(bento.up_next_burst_progress > 0.0);
         let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(240.0, 160.0));
+        let first = queue_trace_shapes(&bento, rect);
+        assert_eq!(first.len(), 17, "the wave echo starts 60 ms after the snap ring");
+        assert!(bento.step_up_next_trace(0.05));
         let fragments = queue_trace_shapes(&bento, rect);
-        let [shards @ .., Shape::Path(shockwave)] = fragments.as_slice() else {
-            panic!("expected shards followed by one closed shockwave");
+        let [shards @ .., Shape::Path(outer), Shape::Path(echo)] = fragments.as_slice() else {
+            panic!("expected 16 shards followed by two shockwaves");
         };
-        assert_eq!(shards.len(), 12);
-        assert!(shards.iter().all(|shape| matches!(shape, Shape::Vec(layers) if layers.len() == 2)));
-        assert!(shockwave.closed);
-        assert!(Rect::from_points(&shockwave.points).contains_rect(rect.expand(5.0)));
+        assert_eq!(shards.len(), 16);
+        assert!(shards[..12].iter().all(|shape| matches!(shape, Shape::Vec(layers) if layers.len() == 2)));
+
+        let perimeter = QueuePerimeter::new(rect, CornerRadius::same(24)).unwrap();
+        for (shape, corner) in shards[12..].iter().zip(perimeter.corner_phases()) {
+            let Shape::Vec(layers) = shape else { panic!("expected a corner shard") };
+            let Shape::Path(chevron) = &layers[0] else { panic!("expected a corner chevron") };
+            let (base, tangent) = perimeter.sample_base(corner);
+            assert_eq!(chevron.points.len(), 3);
+            assert!((chevron.points[1] - base).dot(tangent).abs() < 0.01);
+            assert!(chevron.points[1].distance(base) <= 22.0);
+        }
+        let outer_bounds = Rect::from_points(&outer.points);
+        assert!(outer_bounds.contains_rect(Rect::from_points(&echo.points)));
+        assert!(rect.expand(28.0).contains_rect(outer_bounds));
+        assert!(outer.stroke.width < echo.stroke.width);
+        for band in [outer, echo] {
+            assert!(band.closed);
+            assert!(matches!(band.stroke.color, egui::epaint::ColorMode::Solid(color) if color.is_opaque()));
+            assert_eq!(band.fill, Color32::TRANSPARENT, "shockwaves must never flood the card");
+        }
 
         for _ in 0..7 {
             assert!(bento.step_up_next_trace(0.05));
@@ -9385,7 +9540,7 @@ mod tests {
         );
         let has_edge_fade_mesh = out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Mesh(m) => {
-                m.vertices.len() == 4
+                m.vertices.len() == 12
                     && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)
                     && m.vertices.iter().any(|v| v.color.a() == 255)
             }
@@ -9447,7 +9602,7 @@ mod tests {
                         let mut state = egui::scroll_area::State::default();
                         state.offset.y = offset;
                         state.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
-                        let _ = queue_scroll_area(ui, id, card_fill, 1.0, QUEUE_LIST_TOP_PAD, |content, _row_w| {
+                        let _ = queue_scroll_area(ui, id, card_fill, 1.0, QUEUE_LIST_TOP_PAD, true, |content, _row_w| {
                             clip = content.clip_rect();
                             let (_, first) = content.allocate_space(vec2(120.0, QUEUE_ROW_H));
                             assert_eq!(first.top() - clip.top() + offset, QUEUE_LIST_TOP_PAD);
@@ -9460,13 +9615,13 @@ mod tests {
                     Shape::Rect(rect) if rect.fill == Color32::WHITE && rect.rect.height() == QUEUE_ROW_H
                 )));
                 let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
-                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 3.5 => Some(rect.rect),
+                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 0.5 => Some(rect.rect),
                     _ => None,
                 }).collect();
                 assert_eq!(caps.len(), if offset == 0.0 { 1 } else { 2 }, "{id}");
-                assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 1.5);
+                assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 0.5);
                 if offset > 0.0 {
-                    assert_eq!(caps[0].top(), clip.top() - 1.5);
+                    assert_eq!(caps[0].top(), clip.top() - 0.5);
                 }
             }
         }
@@ -10178,7 +10333,7 @@ mod tests {
             placement(WIDGET_HEATMAP, 8, 5, 4, 2),
             placement(WIDGET_NOTE, 8, 7, 4, 1),
         ];
-        let bal = solve_bento_surface_roles(&all_widgets, M3eBentoColorStrategy::Balanced);
+        let bal = solve_bento_surface_roles(&all_widgets, M3eBentoColorStrategy::Balanced, None);
         assert_eq!(bal[WIDGET_CLOCK], BentoSurfaceRole::SecondaryContainer);
         assert_eq!(bal[WIDGET_NOTE], BentoSurfaceRole::TertiaryContainer);
 
@@ -10214,6 +10369,38 @@ mod tests {
     }
 
     #[test]
+    fn light_bento_cards_and_stats_decor_use_clear_tonal_colors() {
+        use super::super::color::{M3eColorPreset, palette_for_preset};
+
+        let widgets = [
+            placement(WIDGET_PLAYER_CONTROLS, 0, 0, 4, 3),
+            placement(WIDGET_QUICK_PICKS, 4, 0, 4, 3),
+            placement(WIDGET_UP_NEXT, 8, 0, 4, 3),
+            placement(WIDGET_HEATMAP, 0, 3, 6, 3),
+            placement(WIDGET_STATS, 6, 3, 6, 3),
+        ];
+        for preset in [M3eColorPreset::Indigo, M3eColorPreset::OceanBlue, M3eColorPreset::Emerald, M3eColorPreset::Coral] {
+            let palette = palette_for_preset(preset, M3eColorScheme::Expressive, M3eContrast::Standard, false);
+            assert_eq!(palette.surface_container_lowest, Color32::WHITE);
+            assert!(contrast_ratio(palette.surface_container_low, palette.surface_container_highest) >= 1.15);
+            for strategy in [M3eBentoColorStrategy::Balanced, M3eBentoColorStrategy::Expressive, M3eBentoColorStrategy::CalmTonal] {
+                let roles = solve_bento_surface_roles(&widgets, strategy, Some(&palette));
+                for (id, role) in roles {
+                    let (fill, ink, _) = role.resolve(&palette);
+                    assert!(is_light_card_fill(fill), "{preset:?} {id} used {fill:?}");
+                    assert!(contrast_ratio(ink, fill) >= 4.5);
+                }
+            }
+            for (bg, fg) in stats_tile_tones(&palette, false) {
+                let decor = stats_tile_decor_fill(bg, fg, false);
+                let separation = contrast_ratio(decor, bg);
+                assert!(separation >= 1.60, "{preset:?} decor separation {separation:.2}");
+                assert!(contrast_ratio(fg, decor) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
     fn narrow_heatmap_header_separates_title_and_streak_in_both_languages() {
         let ctx = egui::Context::default();
         configure_vietnamese_fonts(&ctx);
@@ -10238,6 +10425,7 @@ mod tests {
                             5,
                             palette.on_surface,
                             &palette,
+                            &mut HeatmapRange::default(),
                         );
                     });
                 });
@@ -10270,26 +10458,27 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_has_lower_min_span_and_enforces_ten_px_cell_floor() {
+    fn heatmap_range_preserves_the_cell_floor_and_scrolls_when_narrow() {
         let bounds = widget_bounds(WIDGET_HEATMAP);
-        assert!(bounds.min_w <= 2, "heatmap min_w should allow small resizing, got {}", bounds.min_w);
-        assert!(bounds.min_h <= 1, "heatmap min_h should allow small resizing, got {}", bounds.min_h);
+        assert_eq!((bounds.min_w, bounds.min_h), (2, 2));
+        for (range, expected_weeks) in [(HeatmapRange::W4, 4), (HeatmapRange::W8, 8), (HeatmapRange::W16, 16)] {
+            for (w, h) in [(90.0, 60.0), (140.0, 90.0), (420.0, 140.0), (2200.0, 180.0)] {
+                let (cell, _, weeks) = heatmap_grid_metrics(w, h, range);
+                assert!(cell.x >= 13.0 && cell.y >= 13.0);
+                assert_eq!(weeks, expected_weeks);
+            }
+            let (cell, gap, weeks) = heatmap_grid_metrics(30.0, 60.0, range);
+            assert!(weeks as f32 * (cell.x + gap) - gap > 30.0);
 
-        for (w, h) in [(90.0_f32, 60.0_f32), (140.0, 90.0), (420.0, 140.0)] {
-            let (cell, _gap, weeks) = heatmap_grid_metrics(w, h);
-            assert!(
-                cell.x >= HEATMAP_MIN_CELL_PX && cell.y >= HEATMAP_MIN_CELL_PX,
-                "heatmap cell {cell:?} fell below 10px floor for ({w}, {h})"
-            );
-            assert!(weeks >= HEATMAP_MIN_WEEKS);
+            let config = M3eConfig { heatmap_range: range, ..Default::default() };
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<M3eConfig>(&saved).unwrap().heatmap_range, range);
         }
-
+        assert_eq!(serde_json::from_str::<M3eConfig>("{}").unwrap().heatmap_range, HeatmapRange::W16);
         for height in [220.0, 320.0, 410.0] {
-            let (cell, gap, _) = heatmap_grid_metrics(420.0, height);
+            let (cell, gap, _) = heatmap_grid_metrics(420.0, height, HeatmapRange::W16);
             assert!((7.0 * cell.y + 6.0 * gap - height).abs() < 0.01);
         }
-        let (cell, gap, weeks) = heatmap_grid_metrics(90.0, 60.0);
-        assert!(weeks as f32 * (cell.x + gap) - gap > 90.0);
     }
 
     #[test]
@@ -10512,7 +10701,7 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
-        let cfg = M3eConfig::default();
+        let mut cfg = M3eConfig::default();
         let audio = sample_audio(false, false);
         let dsp = AudioDspConfig::default();
         let liked_ids = HashSet::new();
@@ -10558,7 +10747,7 @@ mod tests {
                         render_heatmap_widget(
                             ui,
                             zone,
-                            &cfg,
+                            &mut cfg,
                             false,
                             None,
                             &input,

@@ -57,6 +57,9 @@ const CURATED_HEX_SWATCHES: [&str; 6] = [
 const INSPECTOR_WIDTH_PX: f32 = 310.0;
 const DRAWER_OUTER_RADIUS_PX: f32 = 30.0;
 const DRAWER_SCROLL_SIDE_PAD_PX: f32 = 8.0;
+const SETTINGS_EDGE_FADE_H: f32 = 24.0;
+const DRAWER_CORNER_CLEARANCE: i8 = 8;
+const RAIL_BOTTOM_SPACE: i8 = 28;
 const DRAWER_SCROLLBAR_GUTTER_PX: f32 = 14.0;
 const GROUP_PAD_PX: f32 = 10.0;
 
@@ -607,9 +610,12 @@ pub fn render_m3e_settings_drawer(
                     se: 0,
                 })
                 .stroke(Stroke::NONE)
-                .inner_margin(Margin { bottom: 28, ..Margin::ZERO })
+                .inner_margin(Margin { bottom: DRAWER_CORNER_CLEARANCE, ..Margin::ZERO })
                 .show(ui, |ui| {
-                    let body_size = vec2(sheet_w, (sheet_rect.height() - 28.0).max(0.0));
+                    let body_size = vec2(
+                        sheet_w,
+                        (sheet_rect.height() - f32::from(DRAWER_CORNER_CLEARANCE)).max(0.0),
+                    );
                     ui.set_min_size(body_size);
                     ui.set_max_size(body_size);
 
@@ -617,16 +623,18 @@ pub fn render_m3e_settings_drawer(
 
                     let clip_margin = ui.visuals().clip_rect_margin;
                     ui.visuals_mut().clip_rect_margin = 0.0;
-                    let scroll = m3e_vertical_scroll(ui, "bong_m3e_settings_scroll", false, |ui| {
-                        let side_pad = DRAWER_SCROLL_SIDE_PAD_PX.round() as i8;
+                    let mut scroll_frame = Frame::new()
+                        .inner_margin(Margin { left: DRAWER_CORNER_CLEARANCE, ..Margin::ZERO })
+                        .begin(ui);
+                    let scroll = m3e_vertical_scroll(&mut scroll_frame.content_ui, "bong_m3e_settings_scroll", false, |ui| {
                         let right_pad =
                             (DRAWER_SCROLL_SIDE_PAD_PX + DRAWER_SCROLLBAR_GUTTER_PX).round() as i8;
                         Frame::new()
                             .inner_margin(Margin {
-                                left: side_pad,
+                                left: 0,
                                 right: right_pad,
                                 top: 6,
-                                bottom: 16,
+                                bottom: 28,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -702,6 +710,7 @@ pub fn render_m3e_settings_drawer(
                                 render_group_clock_styles(ui, appearance, &input, &mut out);
                             });
                     });
+                    scroll_frame.end(ui);
                     ui.visuals_mut().clip_rect_margin = clip_margin;
                     let can_up = scroll.state.offset.y > 1.0;
                     let can_down =
@@ -710,7 +719,7 @@ pub fn render_m3e_settings_drawer(
                         ui.painter(),
                         scroll.inner_rect,
                         input.palette.surface_container_low,
-                        5.0,
+                        SETTINGS_EDGE_FADE_H,
                         can_up,
                         can_down,
                     );
@@ -850,6 +859,9 @@ fn render_full_settings_content(
     floating_clearance: f32,
 ) {
     let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
+    let clip_margin = ui.visuals().clip_rect_margin;
+    ui.visuals_mut().clip_rect_margin = 0.0;
+    ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, input.palette.bg_base);
     let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
         let studio_module = (drawer_state.active_tab == M3eSettingsTab::Studio)
             .then_some(drawer_state.studio_module);
@@ -914,6 +926,15 @@ fn render_full_settings_content(
         }
         ui.add_space(24.0 + floating_clearance);
     });
+    ui.visuals_mut().clip_rect_margin = clip_margin;
+    crate::ui::classic::queue::paint_scroll_edge_fades(
+        ui.painter(),
+        scroll_out.inner_rect,
+        input.palette.bg_base,
+        SETTINGS_EDGE_FADE_H,
+        scroll_out.state.offset.y > 1.0,
+        scroll_out.state.offset.y + scroll_out.inner_rect.height() < scroll_out.content_size.y - 1.0,
+    );
     out.scroll_offset_y = scroll_out.state.offset.y;
 }
 
@@ -935,12 +956,12 @@ fn render_settings_rail(
     needs_repaint: &mut bool,
 ) {
     const WIDTH: f32 = 196.0;
-    const RAIL_BASE_H: f32 = 5.0 * 34.0 + 4.0 * 4.0 + 12.0;
+    const RAIL_BASE_H: f32 = 5.0 * 34.0 + 4.0 * 4.0 + RAIL_BOTTOM_SPACE as f32;
     const PAD: Margin = Margin {
         left: 14,
         right: 14,
         top: 20,
-        bottom: 16,
+        bottom: 1,
     };
     let height = ui.available_height();
     ui.allocate_ui_with_layout(vec2(WIDTH, height), Layout::top_down(Align::LEFT), |ui| {
@@ -976,6 +997,8 @@ fn render_settings_rail(
                         }
                     }
                 }
+                let clip_margin = ui.visuals().clip_rect_margin;
+                ui.visuals_mut().clip_rect_margin = 0.0;
                 let mut scroll = scroll_area.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     render_settings_navigation(
@@ -987,8 +1010,9 @@ fn render_settings_rail(
                         true,
                         needs_repaint,
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(f32::from(RAIL_BOTTOM_SPACE));
                 });
+                ui.visuals_mut().clip_rect_margin = clip_margin;
                 state.rail_scroll_id = Some(scroll.id);
                 let actual_max_y = (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
                 if scroll.state.offset.y > actual_max_y + 0.5 {
@@ -999,7 +1023,7 @@ fn render_settings_rail(
                     ui.painter(),
                     scroll.inner_rect,
                     palette.surface_container_low,
-                    5.0,
+                    SETTINGS_EDGE_FADE_H,
                     scroll.state.offset.y > 1.0,
                     scroll.state.offset.y + scroll.inner_rect.height()
                         < scroll.content_size.y - 1.0,
@@ -5983,10 +6007,10 @@ mod tests {
             );
 
             assert!(!frame.shapes.iter().any(|entry| matches!(&entry.shape,
-                Shape::Mesh(mesh) if mesh.vertices.len() == 4 && mesh.indices.len() == 6
+                Shape::Mesh(mesh) if mesh.vertices.len() == 12 && mesh.indices.len() == 30
                     && mesh.vertices[0].color == palette.surface_container_low
-                    && mesh.vertices[2].color == Color32::TRANSPARENT
-                    && mesh.vertices[2].pos.y > mesh.vertices[0].pos.y
+                    && mesh.vertices[10].color == Color32::TRANSPARENT
+                    && mesh.vertices[10].pos.y > mesh.vertices[0].pos.y
             )), "Studio must have no top fade at the initial scroll position");
             let strategy_title = tr(lang, "Chiến lược màu Bento", "Bento Color Strategy");
             let strategy_top = frame.shapes.iter().find_map(|entry| match &entry.shape {
@@ -6064,6 +6088,48 @@ mod tests {
     }
 
     #[test]
+    fn full_settings_rail_and_content_share_the_24px_fade() {
+        let ctx = egui::Context::default();
+        fonts::configure_vietnamese_fonts(&ctx);
+        let palette = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 230.0));
+        let mut state = M3eSettingsDrawerState::default();
+        let mut appearance = AppearanceConfig::default();
+        let frame = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_m3e_full_settings_view(
+                    ui,
+                    &mut appearance,
+                    &mut state,
+                    M3eSettingsInput {
+                        palette: &palette,
+                        seed: DEFAULT_M3E_SEED,
+                        lang: AppLanguage::En,
+                        is_dark: true,
+                        edit_mode: false,
+                        wallpaper_loading: false,
+                        wallpaper_error: None,
+                        top_inset: 0.0,
+                        bottom_inset: 0.0,
+                        crossfade_ms: 2000,
+                        crossfade_style: CrossfadeStyle::Smooth,
+                        instant_pause: false,
+                    },
+                    None,
+                );
+            });
+        });
+        for bg in [palette.surface_container_low, palette.bg_base] {
+            assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Mesh(mesh)
+                if mesh.vertices.len() == 12
+                    && mesh.vertices[0].color == bg
+                    && mesh.vertices[10].color == Color32::TRANSPARENT
+                    && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y - 24.0).abs() < 0.01
+            )), "missing bottom fade for {bg:?}");
+        }
+    }
+
+    #[test]
     fn studio_drawer_scroll_fade_stays_above_rounded_bottom_left_corner() {
         let ctx = egui::Context::default();
         fonts::install_m3e_fonts(&ctx, false, M3eFontPairing::default());
@@ -6110,27 +6176,26 @@ mod tests {
                 },
             );
         }
-        let fade_bottom = last_frame
+        let bottom_edge = last_frame
             .shapes
             .iter()
-            .filter_map(|cs| match &cs.shape {
-                Shape::Rect(rs)
-                    if rs.fill == palette.surface_container_low
-                        && rs.rect.left() >= drawer_rect.left() - 0.5
-                        && rs.rect.bottom() > drawer_rect.center().y
-                        && rs.rect.height() <= 6.0 =>
+            .find_map(|cs| match &cs.shape {
+                Shape::Mesh(mesh)
+                    if mesh.vertices.len() == 12
+                        && mesh.vertices[0].color == palette.surface_container_low
+                        && mesh.vertices[10].color == Color32::TRANSPARENT
+                        && mesh.vertices[0].pos.y > mesh.vertices[10].pos.y =>
                 {
-                    Some(rs.rect.bottom())
+                    Some((mesh.vertices[0].pos, mesh.vertices[10].pos))
                 }
                 _ => None,
             })
-            .fold(f32::NEG_INFINITY, f32::max);
-        if fade_bottom.is_finite() {
-            assert!(
-                fade_bottom <= drawer_rect.bottom() - 26.0 + 0.5,
-                "bottom scroll cap {fade_bottom} leaked into sw=26 corner of {drawer_rect:?}"
-            );
-        }
+            .expect("overflowing Studio drawer paints a bottom fade");
+        let (edge, end) = bottom_edge;
+        assert!((edge.y - end.y - SETTINGS_EDGE_FADE_H).abs() < 0.01);
+        let corner_center = drawer_rect.left_bottom() + vec2(26.0, -26.0);
+        assert!(edge.distance(corner_center) < 26.0, "bottom fade enters the rounded corner");
+        assert!(drawer_rect.bottom() - edge.y <= f32::from(DRAWER_CORNER_CLEARANCE) + 0.5);
     }
 
     #[test]

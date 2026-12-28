@@ -682,6 +682,16 @@ impl HotkeyConfig {
     }
 }
 
+/// Number of calendar-week columns in the Bento activity heatmap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeatmapRange {
+    W4,
+    W8,
+    #[default]
+    W16,
+}
+
 /// Persisted Material 3 Expressive shell preferences stored under `"m3e"` in `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -717,6 +727,8 @@ pub struct M3eConfig {
     pub custom_note_text: String,
     #[serde(default)]
     pub show_heatmap_widget: bool,
+    #[serde(default)]
+    pub heatmap_range: HeatmapRange,
     #[serde(default)]
     pub show_stats_widget: bool,
     #[serde(default)]
@@ -771,6 +783,7 @@ impl Default for M3eConfig {
             guest_display_name: String::new(),
             custom_note_text: String::new(),
             show_heatmap_widget: false,
+            heatmap_range: HeatmapRange::default(),
             show_stats_widget: false,
             show_clock_widget: false,
             clock_style: ClockStyle::Pixel2x2,
@@ -1219,6 +1232,7 @@ mod tests {
             guest_display_name: "Linh".to_string(),
             custom_note_text: "Focus session\nLo-fi".to_string(),
             show_heatmap_widget: true,
+            heatmap_range: HeatmapRange::W8,
             show_stats_widget: true,
             show_clock_widget: false,
             clock_style: ClockStyle::KineticWedge,

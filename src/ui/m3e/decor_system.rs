@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use bong::config::{AppLanguage, BlockDecorMode, M3eConfig, PlayerSurfaceBgMode};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Vec2, pos2, vec2};
 
-use crate::ui::artwork::ArtworkCache;
+use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
 use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::i18n::tr;
 use crate::ui::m3e::art_geometry::{AA_FEATHER_PX, PathSegment, Polygon, rounded_rect, sample_path};
@@ -168,7 +168,7 @@ pub fn paint_resolved_block_decor(
     ink: Color32,
     base_alpha: f32,
 ) {
-    let alpha = (base_alpha * resolved.alpha_scale).clamp(0.0, 0.14);
+    let alpha = (base_alpha * resolved.alpha_scale).clamp(0.0, 0.18);
     if alpha <= 0.005 {
         return;
     }
@@ -272,7 +272,7 @@ pub fn paint_morphed_block_decor(
         return;
     }
     let alpha_scale = egui::lerp(from.alpha_scale..=to.alpha_scale, t);
-    let alpha = (base_alpha * alpha_scale).clamp(0.0, 0.14);
+    let alpha = (base_alpha * alpha_scale).clamp(0.0, 0.18);
     if alpha <= 0.005 {
         return;
     }
@@ -299,26 +299,28 @@ pub fn paint_morphed_block_decor(
 
 /// Picks a subtle tonal backdrop decor fill that strictly preserves `>= 4.5:1` contrast under `tile_fg`.
 pub fn stats_tile_decor_fill(tile_bg: Color32, tile_fg: Color32, is_dark: bool) -> Color32 {
-    let target_pole = if is_dark { Color32::WHITE } else { Color32::BLACK };
+    if !is_dark {
+        let (lightness, chroma, hue) = rgb_to_oklch(tile_bg.r(), tile_bg.g(), tile_bg.b());
+        for factor in [0.28_f32, 0.24, 0.20, 0.16] {
+            let candidate = oklch_to_color(lightness * (1.0 - 0.70 * factor), chroma * 1.12, hue);
+            if contrast_ratio(tile_fg, candidate) >= 4.5 {
+                return candidate;
+            }
+        }
+        return tile_bg;
+    }
+
     for factor in [0.15_f32, 0.11, 0.08, 0.05] {
         let candidate = mix_rgb(tile_bg, tile_fg, factor);
         if contrast_ratio(tile_fg, candidate) >= 4.5 {
             return candidate;
         }
     }
-    let alt = mix_rgb(tile_bg, target_pole, 0.08);
+    let alt = mix_rgb(tile_bg, Color32::WHITE, 0.08);
     if contrast_ratio(tile_fg, alt) >= 4.5 {
         alt
     } else {
-        mix_rgb(
-            tile_bg,
-            if is_dark {
-                Color32::BLACK
-            } else {
-                Color32::WHITE
-            },
-            0.10,
-        )
+        mix_rgb(tile_bg, Color32::BLACK, 0.10)
     }
 }
 

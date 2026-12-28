@@ -18,7 +18,7 @@ use crate::ui::classic::queue::{child_no_advance, paint_scroll_edge_fades};
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
-use crate::ui::m3e::controls::{font_mono_bold, m3e_vertical_scroll, render_artist_link};
+use crate::ui::m3e::controls::{font_mono_bold, render_artist_link};
 use crate::ui::m3e::shapes::paint_rounded_artwork;
 use crate::ui::m3e::shell::{font_body, font_semibold};
 use crate::ui::state::format_duration_ms;
@@ -156,22 +156,28 @@ pub fn queue_scroll_area(
     card_fill: Color32,
     fade_alpha: f32,
     top_pad: f32,
+    interactive: bool,
     render_rows: impl FnOnce(&mut Ui, f32),
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     let fade_alpha = fade_alpha.clamp(0.0, 1.0);
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
-    let scroll = m3e_vertical_scroll(ui, id, false, |ui| {
-        if top_pad > 0.0 {
-            ui.add_space(top_pad);
-        }
-        ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
-        let row_w = queue_row_width_for_scroll(ui.available_width());
-        render_rows(ui, row_w);
-        // Trailing inner padding stays >= 12px after subtracting the last row's gap.
-        let bottom_pad = (QUEUE_LIST_BOTTOM_PAD - QUEUE_ROW_GAP).max(12.0);
-        ui.add_space(bottom_pad);
-    });
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .auto_shrink([false, false])
+        .enable_scrolling(interactive)
+        .show(ui, |ui| {
+            if top_pad > 0.0 {
+                ui.add_space(top_pad);
+            }
+            ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
+            let row_w = queue_row_width_for_scroll(ui.available_width());
+            render_rows(ui, row_w);
+            // Trailing inner padding stays >= 12px after subtracting the last row's gap.
+            let bottom_pad = (QUEUE_LIST_BOTTOM_PAD - QUEUE_ROW_GAP).max(12.0);
+            ui.add_space(bottom_pad);
+        });
     ui.visuals_mut().clip_rect_margin = clip_margin;
     if fade_alpha > 0.01 {
         let fade_col = unorm_tint(card_fill, fade_alpha);

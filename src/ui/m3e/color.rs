@@ -154,13 +154,13 @@ impl ColorSpec2025 {
             };
             match role {
                 SurfaceRole2025::SurfaceContainerLowest => (100.0, 0.0),
-                SurfaceRole2025::SurfaceContainerLow => (97.0 + shift * 0.4, 0.35),
-                SurfaceRole2025::Surface => (94.5 + shift * 0.4, 0.55),
-                SurfaceRole2025::SurfaceContainer => (92.0 + shift * 0.4, 0.72),
-                SurfaceRole2025::SurfaceContainerHigh => (88.5 + shift * 0.4, 0.92),
-                SurfaceRole2025::SurfaceContainerHighest => (84.5 + shift * 0.4, 1.10),
-                SurfaceRole2025::SurfaceDim => (82.0 + shift * 0.4, 1.18),
-                SurfaceRole2025::BgBase => (91.0 + shift * 0.4, 1.15),
+                SurfaceRole2025::SurfaceContainerLow => (97.0 + shift * 0.4, 0.55),
+                SurfaceRole2025::Surface => (94.5 + shift * 0.4, 0.76),
+                SurfaceRole2025::SurfaceContainer => (92.0 + shift * 0.4, 0.94),
+                SurfaceRole2025::SurfaceContainerHigh => (90.0 + shift * 0.4, 1.10),
+                SurfaceRole2025::SurfaceContainerHighest => (86.0 + shift * 0.4, 1.26),
+                SurfaceRole2025::SurfaceDim => (83.0 + shift * 0.4, 1.32),
+                SurfaceRole2025::BgBase => (93.0 + shift * 0.4, 1.10),
                 SurfaceRole2025::SurfaceBright => (100.0, 0.0),
             }
         }
@@ -632,12 +632,12 @@ pub fn generate_palette(
 
     let (base_surf_c, surf_h) = match scheme {
         M3eColorScheme::Monochrome => (0.0_f32, 0.0_f32),
-        M3eColorScheme::Rainbow if !is_dark => (0.031, 85.0),
+        M3eColorScheme::Rainbow if !is_dark => (0.042, 85.0),
         M3eColorScheme::Neutral => (
             if is_dark {
                 spec.neutral_c.max(0.014)
             } else {
-                spec.neutral_c.max(0.008)
+                spec.neutral_c.max(0.032)
             },
             spec.neutral_h,
         ),
@@ -660,14 +660,14 @@ pub fn generate_palette(
                     if is_dark { 0.062 } else { 0.034 }
                 }
                 M3eColorScheme::Expressive => {
-                    if is_dark { 0.058 } else { 0.028 }
+                    if is_dark { 0.058 } else { 0.045 }
                 }
                 M3eColorScheme::Fidelity => {
-                    if is_dark { 0.048 } else { 0.022 }
+                    if is_dark { 0.048 } else { 0.040 }
                 }
                 M3eColorScheme::Rainbow => spec.neutral_c,
                 M3eColorScheme::TonalSpot => {
-                    if is_dark { 0.040 } else { 0.014 }
+                    if is_dark { 0.040 } else { 0.039 }
                 }
                 M3eColorScheme::Neutral | M3eColorScheme::Monochrome => 0.0,
             };
@@ -1059,7 +1059,7 @@ fn apply_curated_preset_anchors(preset: M3eColorPreset, is_dark: bool, p: &mut M
             p.surface = Color32::from_rgb(0xF9, 0xF7, 0xFF);
             p.surface_container = Color32::from_rgb(0xF6, 0xF3, 0xFF);
             p.surface_container_high = Color32::from_rgb(0xF4, 0xF0, 0xFF);
-            p.surface_container_highest = Color32::from_rgb(0xE8, 0xE0, 0xFF);
+            p.surface_container_highest = Color32::from_rgb(0xE3, 0xD9, 0xFF);
             p.surface_bright = Color32::WHITE;
             p.primary = Color32::from_rgb(0x57, 0x3C, 0xC4);
             p.on_primary = Color32::WHITE;
@@ -1077,6 +1077,39 @@ fn apply_curated_preset_anchors(preset: M3eColorPreset, is_dark: bool, p: &mut M
             p.bg_dash = Color32::from_rgb(0x7B, 0x61, 0xE8);
             p.bg_doodle = Color32::from_rgb(0xFF, 0xE2, 0x99);
             p.bg_doodle_2 = Color32::from_rgb(0xFF, 0xC9, 0x4D);
+        }
+        (M3eColorPreset::OceanBlue, false) => {
+            p.bg_base = Color32::from_rgb(0xDC, 0xEE, 0xFF);
+            p.surface_dim = Color32::from_rgb(0xC2, 0xDC, 0xFB);
+            p.surface_container_low = Color32::from_rgb(0xF3, 0xF9, 0xFF);
+            p.surface = Color32::from_rgb(0xEC, 0xF6, 0xFF);
+            p.surface_container = Color32::from_rgb(0xE4, 0xF2, 0xFF);
+            p.surface_container_high = Color32::from_rgb(0xD3, 0xE9, 0xFF);
+            p.surface_container_highest = Color32::from_rgb(0xC7, 0xE1, 0xFC);
+            p.primary_container = Color32::from_rgb(0xBD, 0xDD, 0xFF);
+            p.secondary_container = Color32::from_rgb(0xD5, 0xE8, 0xFF);
+        }
+        (M3eColorPreset::Emerald, false) => {
+            p.bg_base = Color32::from_rgb(0xDA, 0xF3, 0xE8);
+            p.surface_dim = Color32::from_rgb(0xB8, 0xE4, 0xD2);
+            p.surface_container_low = Color32::from_rgb(0xF0, 0xFB, 0xF6);
+            p.surface = Color32::from_rgb(0xEB, 0xF8, 0xF1);
+            p.surface_container = Color32::from_rgb(0xE2, 0xF6, 0xEC);
+            p.surface_container_high = Color32::from_rgb(0xCE, 0xEF, 0xDF);
+            p.surface_container_highest = Color32::from_rgb(0xBF, 0xE8, 0xD7);
+            p.primary_container = Color32::from_rgb(0xB8, 0xEC, 0xD6);
+            p.secondary_container = Color32::from_rgb(0xD0, 0xF0, 0xE9);
+        }
+        (M3eColorPreset::Coral, false) => {
+            p.bg_base = Color32::from_rgb(0xFF, 0xE6, 0xE1);
+            p.surface_dim = Color32::from_rgb(0xF8, 0xCB, 0xC1);
+            p.surface_container_low = Color32::from_rgb(0xFF, 0xF6, 0xF3);
+            p.surface = Color32::from_rgb(0xFF, 0xF1, 0xED);
+            p.surface_container = Color32::from_rgb(0xFF, 0xEB, 0xE6);
+            p.surface_container_high = Color32::from_rgb(0xFF, 0xDE, 0xD6);
+            p.surface_container_highest = Color32::from_rgb(0xFF, 0xD2, 0xC7);
+            p.primary_container = Color32::from_rgb(0xFF, 0xC9, 0xBD);
+            p.secondary_container = Color32::from_rgb(0xFF, 0xDF, 0xDB);
         }
         (M3eColorPreset::OceanBlue, true) => {
             p.bg_base = Color32::from_rgb(0x08, 0x13, 0x26);

@@ -21,7 +21,7 @@ use crate::ui::classic::widgets::{
     render_auto_vibe_row, render_track_context_menu_button_with_download, row_hover_t,
     row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll,
 };
-use crate::ui::color::{ease_out_cubic, unorm_black, unorm_ink, unorm_tint};
+use crate::ui::color::{ease_out_cubic, lerp_color, unorm_black, unorm_ink, unorm_tint};
 use crate::ui::row_drag::{self, RowDrag, Rows};
 use crate::ui::state::{DownloadMenuAction, ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
@@ -82,11 +82,15 @@ pub(crate) fn queue_row_dissolve_alpha(row_top: f32, row_h: f32, cutoff_y: f32) 
         0.0
     } else {
         let t = ((cutoff_y - row_mid) / QUEUE_DISSOLVE_H).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+        smoothstep(t)
     }
 }
 
-/// Paints opaque scroll-edge seals and gradients only where content continues offscreen.
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Dissolves clipped content into the surrounding card color at active scroll edges.
 pub(crate) fn paint_scroll_edge_fades(
     painter: &egui::Painter,
     clip_rect: Rect,
@@ -116,9 +120,9 @@ pub(crate) fn paint_scroll_edge_fades_rounded(
     can_scroll_down: bool,
     bottom_rounding: egui::CornerRadius,
 ) {
-    const CAP: f32 = 2.0;
-    const OUTWARD_SEAL: f32 = 1.5;
-    if clip_rect.height() < 2.0 * CAP || !clip_rect.is_positive() || card_bg.a() == 0 {
+    const OUTWARD_SEAL: f32 = 0.5;
+    const STOPS: u32 = 6;
+    if !clip_rect.is_positive() || card_bg.a() == 0 || fade_h <= 0.0 {
         return;
     }
     let fade_h = fade_h.min(clip_rect.height() * 0.5);
@@ -139,25 +143,27 @@ pub(crate) fn paint_scroll_edge_fades_rounded(
         if !active {
             continue;
         }
-        let cap_end = edge + CAP * direction;
-        let cap = Rect::from_two_pos(
+        let seal = Rect::from_two_pos(
             pos2(clip_rect.left(), edge - OUTWARD_SEAL * direction),
-            pos2(clip_rect.right(), cap_end),
+            pos2(clip_rect.right(), edge),
         );
         painter.add(
-            egui::epaint::RectShape::filled(cap, cap_rounding, card_bg).with_round_to_pixels(false),
+            egui::epaint::RectShape::filled(seal, cap_rounding, card_bg).with_round_to_pixels(false),
         );
-        if fade_h > CAP {
-            let mut mesh = egui::Mesh::default();
-            let fade_end = edge + fade_h * direction;
-            for (y, color) in [(cap_end, card_bg), (fade_end, Color32::TRANSPARENT)] {
-                mesh.colored_vertex(pos2(clip_rect.left(), y), color);
-                mesh.colored_vertex(pos2(clip_rect.right(), y), color);
+        let mut mesh = egui::Mesh::default();
+        for stop in 0..STOPS {
+            let t = stop as f32 / (STOPS - 1) as f32;
+            let y = edge + fade_h * t * direction;
+            let color = lerp_color(card_bg, Color32::TRANSPARENT, smoothstep(t));
+            mesh.colored_vertex(pos2(clip_rect.left(), y), color);
+            mesh.colored_vertex(pos2(clip_rect.right(), y), color);
+            if stop > 0 {
+                let i = 2 * (stop - 1);
+                mesh.add_triangle(i, i + 1, i + 2);
+                mesh.add_triangle(i + 1, i + 3, i + 2);
             }
-            mesh.add_triangle(0, 1, 2);
-            mesh.add_triangle(1, 3, 2);
-            painter.add(egui::Shape::mesh(mesh));
         }
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -167,11 +173,12 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
     let ctx = egui::Context::default();
     let viewport = Rect::from_min_max(pos2(30.0, 30.25), pos2(130.0, 130.75));
     let color = Color32::from_rgb(30, 40, 50);
+    let fade_h = 24.0;
     for (up, down) in [(false, true), (true, false), (true, true), (false, false)] {
         let parent = viewport.expand(1.0);
         let frame = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(parent);
-            paint_scroll_edge_fades(&painter, viewport, color, 18.0, up, down);
+            paint_scroll_edge_fades(&painter, viewport, color, fade_h, up, down);
         });
         let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| {
             assert_eq!(entry.clip_rect, parent);
@@ -185,13 +192,26 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
         }).collect();
         let mut expected = Vec::new();
         if up {
-            expected.push((viewport.top() - 1.5, viewport.top() + 2.0));
+            expected.push((viewport.top() - 0.5, viewport.top()));
         }
         if down {
-            expected.push((viewport.bottom() - 2.0, viewport.bottom() + 1.5));
+            expected.push((viewport.bottom(), viewport.bottom() + 0.5));
         }
         assert_eq!(caps, expected);
         assert_eq!(frame.shapes.len(), 2 * expected.len());
+        let edges = [(up, viewport.top(), 1.0), (down, viewport.bottom(), -1.0)];
+        let meshes = frame.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        });
+        for (mesh, (_, edge, direction)) in meshes.zip(edges.into_iter().filter(|e| e.0)) {
+            assert_eq!(mesh.vertices.len(), 12);
+            assert_eq!(mesh.vertices[0].pos.y, edge);
+            assert_eq!(mesh.vertices[0].color, color);
+            assert_eq!(mesh.vertices[10].pos.y, edge + direction * fade_h);
+            assert_eq!(mesh.vertices[10].color, Color32::TRANSPARENT);
+            assert!(mesh.vertices.iter().step_by(2).map(|v| v.color.a()).is_sorted_by(|a, b| a > b));
+        }
     }
 }
 
