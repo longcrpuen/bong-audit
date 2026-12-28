@@ -9230,7 +9230,7 @@ mod tests {
         h.click(&ctx, screen, edit.center(), 0.10);
         let cfg = &h.classic.appearance.m3e;
         assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (2, 1));
-        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
         h.shell.bento_state.exit_edit_mode();
 
         h.shell.toggle_focus();
@@ -9248,7 +9248,7 @@ mod tests {
         let cfg = &h.classic.appearance.m3e;
         assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (3, 2));
         assert_eq!(cfg.focus_bg_mode, PlayerSurfaceBgMode::AppBackdrop);
-        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
 
         h.classic.appearance.m3e.sync_decor_random = false;
         time += 0.048;
@@ -13007,7 +13007,7 @@ mod tests {
             settings_frame = h.step(&ctx, tall_screen, t, Vec::new(), false).0;
         }
         let full_text = collect_rendered_text(&settings_frame.shapes);
-        assert!(full_text.contains("M3E Studio Settings"));
+        assert!(full_text.contains("Settings"));
         assert!(full_text.contains("Color & Theme"));
         assert!(full_text.contains("Backdrop & Decor"));
         assert!(full_text.contains("Type, Clock & Motion"));

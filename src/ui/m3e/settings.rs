@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use bong::audio::{ProcessMemoryMb, eq};
 use bong::config::{
-    AppLanguage, ClockFontPreference, CloseAction, M3E_CARD_RADIUS_MAX, M3E_CARD_RADIUS_MIN, M3E_SCRIM_DEFAULT,
+    AppLanguage, ClockFontPreference, CloseAction, M3E_SCRIM_DEFAULT,
     M3E_SCRIM_MAX, M3E_SCRIM_MIN, M3eBentoColorStrategy,
     M3eBlockDecorLevel, M3eColorPreset, M3eColorScheme, M3eContrast, M3eFontPairing,
     M3eMotionPreset, M3ePlayerBarStyle, M3eSeedSource, UiFamily, format_hex_rgb, parse_hex_rgb,
@@ -40,7 +40,7 @@ use crate::ui::m3e::color::{M3ePalette, generate_palette, palette_for_preset};
 use crate::ui::m3e::controls::{
     self, DynamicButtonGroupState, ExpressiveSwitchState, concentric_corner_radius,
     concentric_radius, font_mono_bold, m3e_connected_button_group, m3e_expressive_switch,
-    m3e_state_layer_alpha, m3e_stationary_pill_tabs, m3e_vertical_scroll,
+    m3e_state_layer_alpha, m3e_vertical_scroll,
 };
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
@@ -151,9 +151,7 @@ pub struct M3eSettingsDrawerState {
     note_widget_switch: ExpressiveSwitchState,
     edit_mode_switch: ExpressiveSwitchState,
     wallpaper_switch: ExpressiveSwitchState,
-    settings_tab_group: DynamicButtonGroupState,
     studio_module: StudioModule,
-    studio_module_tabs: DynamicButtonGroupState,
     pub arrive_epoch: u64,
     pub reset_scroll_next_frame: bool,
     pub recording_hotkey: Option<bong::config::HotkeyAction>,
@@ -210,9 +208,7 @@ impl Default for M3eSettingsDrawerState {
             note_widget_switch: ExpressiveSwitchState::default(),
             edit_mode_switch: ExpressiveSwitchState::default(),
             wallpaper_switch: ExpressiveSwitchState::default(),
-            settings_tab_group: DynamicButtonGroupState::default(),
             studio_module: StudioModule::default(),
-            studio_module_tabs: DynamicButtonGroupState::default(),
             arrive_epoch: 0,
             reset_scroll_next_frame: false,
             recording_hotkey: None,
@@ -707,8 +703,7 @@ pub fn render_m3e_settings_drawer(
     out
 }
 
-/// Renders the dedicated 4-tab desktop Full Settings view
-/// (`M3E Studio` | `Audio` | `Equalizer` | `System`).
+/// Renders full Settings with pinned navigation and a scrolling content pane.
 pub fn render_m3e_full_settings_view(
     ui: &mut Ui,
     appearance: &mut AppearanceConfig,
@@ -720,20 +715,13 @@ pub fn render_m3e_full_settings_view(
     drawer_state.sync_hex_from_config(&appearance.m3e.custom_seed_hex);
     let p = input.palette;
     let lang = input.lang;
-    let motion = appearance.m3e.motion_preset;
 
-    let floating_clearance = if super::shell::is_floating_player_bar(appearance.m3e.player_bar_style) {
-        super::shell::playbar_reserved_bottom_height(appearance.m3e.player_bar_style) + 12.0
-    } else {
-        0.0
-    };
-    let card_r_px = appearance
-        .m3e
-        .card_radius_px
-        .clamp(M3E_CARD_RADIUS_MIN, M3E_CARD_RADIUS_MAX);
-    let safe_pad_x = controls::optical_safe_pad_x(card_r_px).ceil() as i8;
-    let safe_pad_y = controls::optical_safe_pad_y(card_r_px).ceil().max(16.0) as i8;
-    let hdr_card_r = controls::corner_u8(card_r_px);
+    let floating_clearance =
+        if super::shell::is_floating_player_bar(appearance.m3e.player_bar_style) {
+            super::shell::playbar_reserved_bottom_height(appearance.m3e.player_bar_style) + 12.0
+        } else {
+            0.0
+        };
     if drawer_state.active_tab != M3eSettingsTab::Shortcuts {
         drawer_state.recording_hotkey = None;
     }
@@ -756,8 +744,7 @@ pub fn render_m3e_full_settings_view(
                     target,
                     binding.clone(),
                 );
-                drawer_state.hotkey_conflict_notice =
-                    swapped.map(|other| (target, other, binding));
+                drawer_state.hotkey_conflict_notice = swapped.map(|other| (target, other, binding));
                 drawer_state.recording_hotkey = None;
                 out.config_changed = true;
                 out.needs_repaint = true;
@@ -765,166 +752,318 @@ pub fn render_m3e_full_settings_view(
             crate::ui::hotkeys::CaptureResult::None => {}
         }
     }
+
+    let desktop = ui.available_width() >= 880.0;
+    let mut render_content =
+        |ui: &mut Ui, state: &mut M3eSettingsDrawerState, out: &mut M3eSettingsOutput| {
+            render_full_settings_content(
+                ui,
+                appearance,
+                state,
+                &input,
+                extras.as_mut(),
+                out,
+                floating_clearance,
+            );
+        };
     Frame::new()
-        .inner_margin(Margin { left: 22, right: 22, top: 8, bottom: 0 })
+        .inner_margin(Margin {
+            left: 22,
+            right: 22,
+            top: 8,
+            bottom: 0,
+        })
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 14.0;
-
-            Frame::new()
-                .fill(unorm_tint(p.surface_container_low, 0.90))
-                .corner_radius(hdr_card_r)
-                .inner_margin(Margin::symmetric(safe_pad_x, safe_pad_y))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(tr(lang, "Cài đặt M3E Studio", "M3E Studio Settings"))
-                            .font(fonts::font_display_round(ui.ctx(), 26.0))
-                            .color(p.on_surface),
-                    );
-                    ui.add_space(2.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(ui.available_width().min(540.0), 0.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(tr(
-                                        lang,
-                                        "Tùy chỉnh giao diện Bento, âm thanh, equalizer 10 băng tần, hệ thống và phím tắt",
-                                        "Customize Bento studio, audio playback, 10-band equalizer, system & hotkeys",
-                                    ))
-                                    .font(font_body(ui.ctx(), 13.5))
-                                    .color(p.on_surface_variant),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
-                    ui.add_space(10.0);
-                    let tab_opts = [
-                        (M3eSettingsTab::Studio, "M3E Studio"),
-                        (M3eSettingsTab::Audio, tr(lang, "Âm thanh", "Audio")),
-                        (M3eSettingsTab::Equalizer, "Equalizer"),
-                        (M3eSettingsTab::System, tr(lang, "Hệ thống", "System")),
-                        (M3eSettingsTab::Shortcuts, tr(lang, "Phím tắt", "Shortcuts")),
-                    ];
-                    let (picked_tab, tab_rep) = m3e_connected_button_group(
-                        ui,
-                        "m3e_full_settings_tabs",
-                        &tab_opts,
-                        drawer_state.active_tab,
-                        38.0,
-                        p,
-                        motion,
-                        &mut drawer_state.settings_tab_group,
-                    );
-                    out.needs_repaint |= tab_rep;
-                    if let Some(next_tab) = picked_tab {
-                        if next_tab != drawer_state.active_tab {
-                            drawer_state.active_tab = next_tab;
-                            drawer_state.arrive_epoch =
-                                drawer_state.arrive_epoch.wrapping_add(1);
-                            drawer_state.reset_scroll_next_frame = true;
-                        }
-                    }
+            if desktop {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    render_settings_rail(ui, drawer_state, p, lang);
+                    let pane = ui.available_size();
+                    ui.allocate_ui_with_layout(pane, Layout::top_down(Align::LEFT), |ui| {
+                        ui.set_width(pane.x);
+                        render_content(ui, drawer_state, &mut out);
+                    });
                 });
+            } else {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                render_settings_navigation(ui, drawer_state, p, lang, false);
+                render_content(ui, drawer_state, &mut out);
+            }
+        });
+    out
+}
 
-            if drawer_state.active_tab == M3eSettingsTab::Studio {
-                let (picked, repaint) = m3e_stationary_pill_tabs(
+fn render_full_settings_content(
+    ui: &mut Ui,
+    appearance: &mut AppearanceConfig,
+    drawer_state: &mut M3eSettingsDrawerState,
+    input: &M3eSettingsInput<'_>,
+    extras: Option<&mut M3eFullSettingsExtras<'_>>,
+    out: &mut M3eSettingsOutput,
+    floating_clearance: f32,
+) {
+    let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
+    let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
+        let studio_module = (drawer_state.active_tab == M3eSettingsTab::Studio)
+            .then_some(drawer_state.studio_module);
+        let content_since = crate::ui::arrive::group(
+            ui,
+            (
+                "m3e_full_settings_content",
+                drawer_state.active_tab,
+                studio_module,
+                drawer_state.arrive_epoch,
+            ),
+        );
+        let avail_w = ui.available_width();
+        let col_gap = 16.0;
+        match drawer_state.active_tab {
+            M3eSettingsTab::Studio => {
+                render_studio_module(ui, appearance, drawer_state, input, out, content_since);
+            }
+            M3eSettingsTab::Audio => {
+                crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
+                    render_settings_audio_tab(
+                        ui,
+                        avail_w,
+                        col_gap,
+                        appearance,
+                        drawer_state,
+                        input,
+                        extras,
+                        out,
+                    );
+                });
+            }
+            M3eSettingsTab::Equalizer => {
+                crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
+                    render_settings_equalizer_tab(ui, appearance, drawer_state, input, extras, out);
+                });
+            }
+            M3eSettingsTab::System => {
+                crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
+                    render_settings_system_tab(
+                        ui,
+                        avail_w,
+                        col_gap,
+                        appearance,
+                        drawer_state,
+                        input,
+                        extras,
+                        out,
+                    );
+                });
+            }
+            M3eSettingsTab::Shortcuts => {
+                render_settings_shortcuts_tab(
                     ui,
-                    "m3e_studio_modules",
-                    &StudioModule::options(lang),
-                    drawer_state.studio_module,
-                    34.0,
-                    p,
-                    motion,
-                    &mut drawer_state.studio_module_tabs,
+                    content_since,
+                    appearance,
+                    drawer_state,
+                    input,
+                    out,
                 );
-                out.needs_repaint |= repaint;
-                if let Some(module) = picked {
-                    drawer_state.studio_module = module;
-                    drawer_state.arrive_epoch = drawer_state.arrive_epoch.wrapping_add(1);
-                    drawer_state.reset_scroll_next_frame = true;
+            }
+        }
+        ui.add_space(24.0 + floating_clearance);
+    });
+    out.scroll_offset_y = scroll_out.state.offset.y;
+}
+
+fn render_settings_rail(
+    ui: &mut Ui,
+    state: &mut M3eSettingsDrawerState,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+) {
+    const WIDTH: f32 = 196.0;
+    const PAD: i8 = 8;
+    let height = ui.available_height();
+    ui.allocate_ui_with_layout(vec2(WIDTH, height), Layout::top_down(Align::LEFT), |ui| {
+        ui.set_width(WIDTH);
+        Frame::new()
+            .fill(palette.surface_container_low)
+            .corner_radius(18.0)
+            .inner_margin(Margin::same(PAD))
+            .show(ui, |ui| {
+                ui.set_width(WIDTH - 2.0 * f32::from(PAD));
+                ui.set_min_height((height - 2.0 * f32::from(PAD)).max(0.0));
+                ui.label(
+                    RichText::new(tr(lang, "Cài đặt", "Settings"))
+                        .font(fonts::font_display_round(ui.ctx(), 16.0))
+                        .color(palette.on_surface),
+                );
+                ui.add_space(6.0);
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt("m3e_settings_rail")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        render_settings_navigation(ui, state, palette, lang, true);
+                        ui.add_space(12.0);
+                    });
+                crate::ui::classic::queue::paint_scroll_edge_fades(
+                    ui.painter(),
+                    scroll.inner_rect,
+                    palette.surface_container_low,
+                    5.0,
+                    scroll.state.offset.y > 1.0,
+                    scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
+                );
+            });
+    });
+}
+
+fn render_settings_navigation(
+    ui: &mut Ui,
+    state: &mut M3eSettingsDrawerState,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    rail: bool,
+) {
+    let tabs = [
+        (M3eSettingsTab::Studio, "M3E Studio"),
+        (M3eSettingsTab::Audio, tr(lang, "Âm thanh", "Audio")),
+        (M3eSettingsTab::Equalizer, "Equalizer"),
+        (M3eSettingsTab::System, tr(lang, "Hệ thống", "System")),
+        (M3eSettingsTab::Shortcuts, tr(lang, "Phím tắt", "Shortcuts")),
+    ];
+    let modules = StudioModule::options(lang);
+    let previous = (state.active_tab, state.studio_module);
+    if rail {
+        for (tab, label) in tabs {
+            if settings_nav_pill(
+                ui,
+                palette,
+                label,
+                state.active_tab == tab,
+                vec2(ui.available_width(), 34.0),
+                true,
+            ) {
+                state.active_tab = tab;
+            }
+            if tab == M3eSettingsTab::Studio && state.active_tab == tab {
+                for (module, label) in modules {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(14.0);
+                        if settings_nav_pill(
+                            ui,
+                            palette,
+                            label,
+                            state.studio_module == module,
+                            vec2(ui.available_width(), 30.0),
+                            true,
+                        ) {
+                            state.studio_module = module;
+                        }
+                    });
                 }
             }
+        }
+    } else {
+        if let Some(tab) = settings_nav_row(ui, palette, tabs, state.active_tab, 32.0) {
+            state.active_tab = tab;
+        }
+        if state.active_tab == M3eSettingsTab::Studio {
+            if let Some(module) = settings_nav_row(ui, palette, modules, state.studio_module, 28.0)
+            {
+                state.studio_module = module;
+            }
+        }
+    }
+    if previous != (state.active_tab, state.studio_module) {
+        state.arrive_epoch = state.arrive_epoch.wrapping_add(1);
+        state.reset_scroll_next_frame = true;
+        ui.ctx().request_repaint();
+    }
+}
 
-            let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
-            let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
-                let studio_module = (drawer_state.active_tab == M3eSettingsTab::Studio)
-                    .then_some(drawer_state.studio_module);
-                let content_since = crate::ui::arrive::group(
-                    ui,
-                    (
-                        "m3e_full_settings_content",
-                        drawer_state.active_tab,
-                        studio_module,
-                        drawer_state.arrive_epoch,
-                    ),
-                );
-                let avail_w = ui.available_width();
-                let col_gap = 16.0;
-                match drawer_state.active_tab {
-                    M3eSettingsTab::Studio => {
-                        render_studio_module(ui, appearance, drawer_state, &input, &mut out, content_since);
-                    }
-                    M3eSettingsTab::Audio => {
-                        crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
-                            render_settings_audio_tab(
-                                ui,
-                                avail_w,
-                                col_gap,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                extras.as_mut(),
-                                &mut out,
-                            );
-                        });
-                    }
-                    M3eSettingsTab::Equalizer => {
-                        crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
-                            render_settings_equalizer_tab(
-                                ui,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                extras.as_mut(),
-                                &mut out,
-                            );
-                        });
-                    }
-                    M3eSettingsTab::System => {
-                        crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
-                            render_settings_system_tab(
-                                ui,
-                                avail_w,
-                                col_gap,
-                                appearance,
-                                drawer_state,
-                                &input,
-                                extras.as_mut(),
-                                &mut out,
-                            );
-                        });
-                    }
-                    M3eSettingsTab::Shortcuts => {
-                        render_settings_shortcuts_tab(
-                            ui,
-                            content_since,
-                            appearance,
-                            drawer_state,
-                            &input,
-                            &mut out,
-                        );
-                    }
-                }
-                ui.add_space(24.0 + floating_clearance);
-            });
-            out.scroll_offset_y = scroll_out.state.offset.y;
-        });
+fn settings_nav_row<T: Copy + Eq, const N: usize>(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    options: [(T, &str); N],
+    active: T,
+    height: f32,
+) -> Option<T> {
+    const GAP: f32 = 6.0;
+    let font = font_medium(ui.ctx(), 12.5);
+    let widths = options.map(|(_, label)| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), palette.on_surface)
+            .size()
+            .x
+            + 24.0
+    });
+    let total: f32 = widths.iter().sum();
+    let row_width = (ui.available_width() - GAP * (N - 1) as f32).max(1.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        let mut picked = None;
+        for ((value, label), width) in options.into_iter().zip(widths) {
+            let width = (width * row_width / total).floor();
+            if settings_nav_pill(
+                ui,
+                palette,
+                label,
+                value == active,
+                vec2(width, height),
+                false,
+            ) {
+                picked = Some(value);
+            }
+        }
+        picked
+    })
+    .inner
+}
 
-    out
+fn settings_nav_pill(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    label: &str,
+    active: bool,
+    size: Vec2,
+    left_aligned: bool,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
+    let response = ui
+        .interact(rect, Id::new(("m3e_settings_nav", label)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
+    let (fill, ink) = if active {
+        (palette.primary_container, palette.on_primary_container)
+    } else {
+        (palette.surface_container, palette.on_surface)
+    };
+    let painter = ui.painter();
+    if ui.is_rect_visible(rect) {
+        painter.rect_filled(
+            rect,
+            rect.height() * 0.5,
+            mix_rgb(fill, ink, m3e_state_layer_alpha(&response)),
+        );
+        let mut font = font_medium(ui.ctx(), 12.5);
+        let mut text = painter.layout_no_wrap(label.to_owned(), font.clone(), ink);
+        let text_width = (rect.width() - 16.0).max(1.0);
+        if text.size().x > text_width {
+            font.size *= text_width / text.size().x;
+            text = painter.layout_no_wrap(label.to_owned(), font, ink);
+        }
+        let x = if left_aligned {
+            rect.left() + 8.0
+        } else {
+            rect.center().x - text.size().x * 0.5
+        };
+        painter.with_clip_rect(rect).galley(
+            pos2(x, rect.center().y - text.size().y * 0.5),
+            text,
+            ink,
+        );
+    }
+    response.clicked()
 }
 
 fn render_studio_module(
@@ -960,7 +1099,7 @@ fn render_studio_module(
         }
     };
 
-    if ui.available_width() >= 760.0 {
+    if ui.available_width() >= 740.0 {
         ui.spacing_mut().item_spacing.x = 16.0;
         ui.columns(2, |columns| {
             for (index, column) in columns.iter_mut().enumerate() {
@@ -2454,7 +2593,7 @@ fn render_settings_audio_tab(
     mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
     out: &mut M3eSettingsOutput,
 ) {
-    if avail_w >= 760.0 {
+    if avail_w >= 740.0 {
         let col_w = ((avail_w - col_gap) * 0.5).floor();
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
@@ -3078,7 +3217,7 @@ fn render_settings_system_tab(
     mut extras: Option<&mut M3eFullSettingsExtras<'_>>,
     out: &mut M3eSettingsOutput,
 ) {
-    if avail_w >= 760.0 {
+    if avail_w >= 740.0 {
         let col_w = ((avail_w - col_gap) * 0.5).floor();
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
@@ -4920,6 +5059,122 @@ mod tests {
         }
         assert!(!drawer_out.needs_repaint, "drawer must settle cleanly");
         assert!(collect_rendered_text(&drawer_shapes).contains("Audio & Equalizer"));
+    }
+
+
+    #[test]
+    fn full_settings_reclaims_desktop_height_and_keeps_narrow_navigation_in_two_rows() {
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        for (width, desktop) in [(1280.0, true), (880.0, false), (700.0, false)] {
+            // The central panel adds an 8px margin on each side.
+            for lang in [AppLanguage::En, AppLanguage::Vi] {
+                let ctx = egui::Context::default();
+                fonts::configure_vietnamese_fonts(&ctx);
+                let mut appearance = AppearanceConfig::default();
+                let mut state = M3eSettingsDrawerState::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 720.0));
+                let mut frame = egui::FullOutput::default();
+                for step in 0..30 {
+                    frame = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(step as f64 * 0.04),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                render_m3e_full_settings_view(
+                                    ui,
+                                    &mut appearance,
+                                    &mut state,
+                                    M3eSettingsInput {
+                                        palette: &palette,
+                                        seed: DEFAULT_M3E_SEED,
+                                        lang,
+                                        is_dark: true,
+                                        edit_mode: false,
+                                        wallpaper_loading: false,
+                                        wallpaper_error: None,
+                                        top_inset: 0.0,
+                                        bottom_inset: 0.0,
+                                        crossfade_ms: 0,
+                                        crossfade_style: CrossfadeStyle::Smooth,
+                                        instant_pause: false,
+                                    },
+                                    None,
+                                );
+                            });
+                        },
+                    );
+                }
+                let find_label = |label| {
+                    frame
+                        .shapes
+                        .iter()
+                        .find_map(|entry| match &entry.shape {
+                            Shape::Text(text) if text.galley.text() == label => Some((
+                                Rect::from_min_size(text.pos, text.galley.size()),
+                                entry.clip_rect,
+                            )),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {label} at width {width}, {lang:?}"))
+                };
+                let primary = [
+                    "M3E Studio",
+                    tr(lang, "Âm thanh", "Audio"),
+                    "Equalizer",
+                    tr(lang, "Hệ thống", "System"),
+                    tr(lang, "Phím tắt", "Shortcuts"),
+                ]
+                .map(|label| find_label(label).0);
+                let modules = StudioModule::options(lang).map(|(_, label)| find_label(label).0);
+                let (content, clip) = find_label(m3e_text(lang, M3eTextKey::ExpressivePalette));
+                if desktop {
+                    let rail = frame
+                        .shapes
+                        .iter()
+                        .find_map(|entry| match &entry.shape {
+                            Shape::Rect(rect)
+                                if rect.fill == palette.surface_container_low
+                                    && rect.rect.width() == 196.0 =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("196px navigation rail");
+                    assert!(content.left() >= rail.right() + 16.0);
+                    assert!(content.top() < 55.0 && clip.height() > 640.0);
+                    assert!(
+                        primary
+                            .iter()
+                            .chain(&modules)
+                            .all(|rect| rail.contains_rect(*rect))
+                    );
+                    assert!(modules[0].left() >= primary[0].left() + 14.0);
+                    assert!(
+                        modules[0].top() > primary[0].bottom()
+                            && primary[1].top() > modules[3].bottom()
+                    );
+                } else {
+                    let fits_row = |row: &[Rect]| {
+                        assert!(row.iter().all(|rect| screen.contains_rect(*rect)));
+                        assert!(row.windows(2).all(|pair| pair[0].right() < pair[1].left()
+                            && (pair[0].center().y - pair[1].center().y).abs() < 1.0));
+                    };
+                    fits_row(&primary);
+                    fits_row(&modules);
+                    assert!(modules[0].top() > primary[0].bottom());
+                    assert!(content.top() > modules[0].bottom() && content.top() < 125.0);
+                }
+            }
+        }
     }
 
     #[test]

@@ -38,7 +38,6 @@ pub fn trigger_block_decor_randomize(cfg: &mut M3eConfig) {
     } else {
         reroll_block_decor(cfg);
     }
-    cfg.block_decor_mode = BlockDecorMode::Random;
 }
 
 pub fn reset_m3e_random_seeds(cfg: &mut M3eConfig) {
@@ -430,10 +429,20 @@ mod tests {
         trigger_m3e_randomize(&mut cfg);
         assert_eq!(cfg.backdrop_seed, 1);
         assert_eq!(cfg.block_decor_seed, 0);
-        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
 
         trigger_block_decor_randomize(&mut cfg);
         assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (1, 1));
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
+
+        cfg.block_decor_mode = BlockDecorMode::Random;
+        trigger_block_decor_randomize(&mut cfg);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        for synced in [false, true] {
+            cfg.sync_decor_random = synced;
+            trigger_m3e_randomize(&mut cfg);
+            assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        }
         reset_m3e_random_seeds(&mut cfg);
         assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (0, 0));
     }
