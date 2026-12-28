@@ -1648,6 +1648,17 @@ pub fn m3e_expressive_switch(
     motion: M3eMotionPreset,
     state: &mut ExpressiveSwitchState,
 ) -> (Response, bool) {
+    m3e_expressive_switch_alpha(ui, on, palette, 1.0, motion, state)
+}
+
+pub fn m3e_expressive_switch_alpha(
+    ui: &mut Ui,
+    on: bool,
+    palette: &M3ePalette,
+    alpha: f32,
+    motion: M3eMotionPreset,
+    state: &mut ExpressiveSwitchState,
+) -> (Response, bool) {
     let (rect, mut response) = ui.allocate_exact_size(vec2(52.0, 32.0), Sense::click());
     response = response.on_hover_cursor(CursorIcon::PointingHand);
 
@@ -1663,12 +1674,12 @@ pub fn m3e_expressive_switch(
         let track_r = corner_u8(16.0);
 
         let track_fill = mix_rgb(palette.surface_container_highest, palette.primary, t);
-        painter.rect_filled(rect, track_r, track_fill);
+        painter.rect_filled(rect, track_r, unorm_tint(track_fill, alpha));
         if t < 0.99 {
             painter.rect_stroke(
                 rect,
                 track_r,
-                Stroke::new(1.5_f32, unorm_tint(palette.outline, 1.0 - t)),
+                Stroke::new(1.5_f32, unorm_tint(palette.outline, (1.0 - t) * alpha)),
                 StrokeKind::Inside,
             );
         }
@@ -1681,15 +1692,15 @@ pub fn m3e_expressive_switch(
         let state_alpha = m3e_state_layer_alpha(&response);
         if state_alpha > 0.0 {
             let halo_base = mix_rgb(palette.on_surface, palette.primary, t);
-            painter.circle_filled(thumb_center, 18.0, unorm_tint(halo_base, state_alpha));
+            painter.circle_filled(thumb_center, 18.0, unorm_tint(halo_base, state_alpha * alpha));
         }
 
         let thumb_color = mix_rgb(palette.outline, palette.on_primary, t);
-        painter.circle_filled(thumb_center, thumb_diam * 0.5, thumb_color);
+        painter.circle_filled(thumb_center, thumb_diam * 0.5, unorm_tint(thumb_color, alpha));
 
         if t > 0.35 {
             let check_alpha = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
-            let check_color = unorm_tint(palette.primary, check_alpha);
+            let check_color = unorm_tint(palette.primary, check_alpha * alpha);
             let s = thumb_diam * 0.5;
             let pts = vec![
                 thumb_center + vec2(-0.30 * s, 0.02 * s),
@@ -1713,7 +1724,18 @@ pub fn m3e_skeleton_rect(
     is_loading: bool,
     palette: &M3ePalette,
 ) -> bool {
-    if !is_loading || !ui.is_rect_visible(rect) {
+    m3e_skeleton_rect_alpha(ui, rect, rounding, is_loading, palette, 1.0)
+}
+
+pub fn m3e_skeleton_rect_alpha(
+    ui: &Ui,
+    rect: Rect,
+    rounding: CornerRadius,
+    is_loading: bool,
+    palette: &M3ePalette,
+    alpha: f32,
+) -> bool {
+    if !is_loading || alpha <= 0.0 || !ui.is_rect_visible(rect) {
         return false;
     }
 
@@ -1725,7 +1747,7 @@ pub fn m3e_skeleton_rect(
         palette.surface_container_highest,
         pulse,
     );
-    ui.painter().rect_filled(rect, rounding, color);
+    ui.painter().rect_filled(rect, rounding, unorm_tint(color, alpha));
     let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|d| {
         d.insert_temp(crate::ui::classic::widgets::skeleton_id(), pass);
@@ -2265,6 +2287,9 @@ pub fn m3e_seekbar_with_timestamps(
     const ROW_H: f32 = 22.0;
     // The shared playbar places a 44px transport row up to 6px above this row.
     const TRANSPORT_CLEARANCE: f32 = 44.0 + 6.0;
+    let slot = ui.available_rect_before_wrap();
+    let row_top = slot.center().y - ROW_H * 0.5;
+    ui.add_space((row_top - slot.top()).max(0.0));
     let above_boundary = ui.cursor().top() - TRANSPORT_CLEARANCE;
 
     let mut needs_repaint = false;

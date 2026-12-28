@@ -45,7 +45,7 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::layers::{M3eLayer, enforce_m3e_layer_stack};
 use crate::ui::m3e::motion::{PANEL_SLIDE, Spring1D};
 use super::{clock, studio_swatches};
-use super::studio_decor_controls::render_studio_decor_controls;
+use super::studio_decor_controls::{render_studio_decor_controls, studio_decor_title};
 use crate::ui::state::{AccountUiState, DownloadsUiState, ViewsActions};
 use crate::ui::volume_wheel;
 use super::shell::{font_body, font_medium, font_semibold};
@@ -961,7 +961,7 @@ fn render_settings_rail(
         left: 14,
         right: 14,
         top: 20,
-        bottom: 1,
+        bottom: 12,
     };
     let height = ui.available_height();
     ui.allocate_ui_with_layout(vec2(WIDTH, height), Layout::top_down(Align::LEFT), |ui| {
@@ -1303,7 +1303,7 @@ fn settings_nav_pill(
                     18.0,
                     ink,
                 );
-                36.0
+                38.0
             }
             SettingsNavItem::Submodule(icon) => {
                 vector::paint_icon(
@@ -1313,7 +1313,7 @@ fn settings_nav_pill(
                     15.5,
                     ink,
                 );
-                30.0
+                32.0
             }
             SettingsNavItem::Strip => 8.0,
         };
@@ -1719,9 +1719,14 @@ fn render_group_surfaces_randomizer(
     input: &M3eSettingsInput<'_>,
     out: &mut M3eSettingsOutput,
 ) {
-    let decor = render_studio_decor_controls(ui, &mut appearance.m3e, input.palette, input.lang);
-    out.config_changed |= decor.config_changed;
-    out.needs_repaint |= decor.needs_repaint;
+    inspector_group(ui, input.palette, |ui| {
+        group_title(ui, input.palette, studio_decor_title(input.lang));
+        let decor = render_studio_decor_controls(
+            ui, &mut appearance.m3e, input.palette, input.lang, false,
+        );
+        out.config_changed |= decor.config_changed;
+        out.needs_repaint |= decor.needs_repaint;
+    });
 }
 
 fn render_group_font_pairing(
@@ -2353,7 +2358,7 @@ fn render_group_color_scheme(
         } else {
             88.0
         };
-        let rounding = CornerRadius::same(22);
+        let rounding = CornerRadius::same(20);
         for (row, schemes) in M3eColorScheme::ALL.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -5478,8 +5483,8 @@ mod tests {
                     let studio_pill = active_pill(palette.primary_container, 34.0);
                     let module_pill = active_pill(palette.primary, 30.0);
                     assert_eq!(module_pill.left() - studio_pill.left(), 14.0);
-                    assert_eq!(primary[0].left() - studio_pill.left(), 36.0);
-                    assert_eq!(modules[0].left() - module_pill.left(), 30.0);
+                    assert_eq!(primary[0].left() - studio_pill.left(), 38.0);
+                    assert_eq!(modules[0].left() - module_pill.left(), 32.0);
                     assert!(
                         modules[0].top() > primary[0].bottom()
                             && primary[1].top() > modules[3].bottom()
@@ -6316,7 +6321,7 @@ mod tests {
             let mut cols = 0usize;
             for entry in &frame.shapes {
                 if let Shape::Rect(rs) = &entry.shape {
-                    if rs.corner_radius == CornerRadius::same(22)
+                    if rs.corner_radius == CornerRadius::same(20)
                         && rs.fill != Color32::TRANSPARENT
                         && rs.rect.height() >= 70.0
                         && rs.rect.height() <= 96.0

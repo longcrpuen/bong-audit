@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use egui::{
-    Align, Align2, CornerRadius, CursorIcon, Frame, Layout, Order, Rect, Sense, Stroke, UiBuilder,
+    Align, Align2, CornerRadius, CursorIcon, Layout, Order, Rect, Sense, Stroke, UiBuilder,
     Vec2, pos2, vec2,
 };
 
@@ -17,6 +17,28 @@ pub fn render_toast(
     toast: &mut ToastState,
     player_bar_h: f32,
     now: Instant,
+) -> Option<ToastUndoAction> {
+    render_toast_with_fill(ctx, theme, toast, player_bar_h, now, None)
+}
+
+pub fn render_m3e_toast(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    toast: &mut ToastState,
+    player_bar_h: f32,
+    now: Instant,
+    tonal_fill: egui::Color32,
+) -> Option<ToastUndoAction> {
+    render_toast_with_fill(ctx, theme, toast, player_bar_h, now, Some(tonal_fill))
+}
+
+fn render_toast_with_fill(
+    ctx: &egui::Context,
+    theme: &BongTheme,
+    toast: &mut ToastState,
+    player_bar_h: f32,
+    now: Instant,
+    tonal_fill: Option<egui::Color32>,
 ) -> Option<ToastUndoAction> {
     if !toast.is_visible(now) {
         toast.clear();
@@ -93,7 +115,9 @@ pub fn render_toast(
         .show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(toast_size, Sense::hover());
             let rounding = CornerRadius::same(14);
-            if theme.is_light {
+            if let Some(fill) = tonal_fill {
+                toast_painter.rect_filled(rect, rounding, fill);
+            } else if theme.is_light {
                 toast_painter.add(
                     egui::epaint::Shadow {
                         offset: [0, 4],
@@ -150,7 +174,9 @@ pub fn render_toast(
                         if hovered {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
-                        let bg = if hovered {
+                        let bg = if hovered && tonal_fill.is_some() {
+                            crate::ui::color::mix_rgb(theme.primary_container, theme.on_surface, 0.08)
+                        } else if hovered {
                             theme.primary_container.linear_multiply(1.12)
                         } else {
                             theme.primary_container
@@ -175,7 +201,11 @@ pub fn render_toast(
                         toast_painter.circle_filled(
                             close_rect.center(),
                             14.0,
-                            unorm_ink(theme.is_light, 0.10),
+                            if tonal_fill.is_some() {
+                                crate::ui::color::unorm_tint(theme.on_surface, 0.08)
+                            } else {
+                                unorm_ink(theme.is_light, 0.10)
+                            },
                         );
                     }
                     let close_fg = if close_hovered {
@@ -190,9 +220,6 @@ pub fn render_toast(
                 },
             );
         });
-
-    let _ = Frame::NONE;
-    let _ = Stroke::NONE;
 
     if dismiss {
         toast.clear();

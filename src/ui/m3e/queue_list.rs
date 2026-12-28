@@ -270,7 +270,7 @@ pub fn paint_queue_track_row(
 
     let thumb_rounding = CornerRadius::same(8);
     let thumb_rect = Rect::from_center_size(
-        pos2(row_rect.left() + 26.0, row_rect.center().y),
+        pos2(row_rect.left() + 27.0, row_rect.center().y),
         vec2(40.0, 40.0),
     );
     let tex_id = track

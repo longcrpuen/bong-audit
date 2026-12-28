@@ -132,10 +132,31 @@ pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBa
     let left = avail_rect.center().x - bar_w * 0.5;
     Rect::from_min_size(pos2(left, bottom - bar_h), vec2(bar_w, bar_h))
 }
+
+fn playbar_center_rows(bar_rect: Rect, center_rect: Rect, style: M3ePlayerBarStyle) -> (Rect, Rect) {
+    let transport_h = 44.0;
+    let (seek_gap, seek_h) = if style == M3ePlayerBarStyle::SculptedWave {
+        (6.0, 24.0)
+    } else {
+        (4.0, 22.0)
+    };
+    let stack_h = transport_h + seek_gap + seek_h;
+    let transport_rect = Rect::from_min_size(
+        pos2(center_rect.left(), bar_rect.center().y - stack_h * 0.5),
+        vec2(center_rect.width(), transport_h),
+    );
+    let seek_rect = Rect::from_min_size(
+        pos2(center_rect.left(), transport_rect.bottom() + seek_gap),
+        vec2(center_rect.width(), seek_h),
+    );
+    (transport_rect, seek_rect)
+}
+
 pub const SHELF_CARD_W: f32 = 160.0;
 pub const SHELF_CARD_GAP: f32 = 16.0;
 pub const SHELF_CARD_H: f32 = 220.0;
 const SEARCH_PILL_MIN_WIDTH: f32 = 104.0;
+const TOP_PILL_INSET: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M3eSkeletonKind {
@@ -488,6 +509,7 @@ pub struct M3eShellState {
     wp_rx: mpsc::Receiver<WallpaperAsyncEvent>,
     last_needs_repaint: bool,
     avatar_spring: Option<Spring1D>,
+    account_popover_spring: Spring1D,
     vibe_edit_spring: Option<Spring1D>,
     mini_player_spring: Option<Spring1D>,
     settings_spring: Option<Spring1D>,
@@ -576,6 +598,7 @@ impl Default for M3eShellState {
             wp_rx,
             last_needs_repaint: false,
             avatar_spring: None,
+            account_popover_spring: Spring1D::new(0.0, SpringSpec::new(420.0, 0.88)),
             vibe_edit_spring: None,
             mini_player_spring: None,
             settings_spring: None,
@@ -1706,17 +1729,21 @@ impl M3eShellState {
         );
         self.last_settings_drawer_rect = settings_out.drawer_rect;
 
-        if input.account.popover_open {
+        let popover_repaint = self.step_account_popover(input.account.popover_open, dt);
+        if self.account_popover_spring.value > 0.005 || input.account.popover_open {
             self.render_m3e_account_popover(ctx, &palette, lang, &mut input, &mut out.view_actions);
         }
+        // A popover action or an outside press can change the target after this frame's step.
+        let popover_closed = self.account_popover_spring.target > 0.0 && !input.account.popover_open;
 
         let toast_theme = m3e_drag_theme(&classic.theme, &palette, is_dark);
-        out.toast_undo = crate::ui::classic::toast::render_toast(
+        out.toast_undo = crate::ui::classic::toast::render_m3e_toast(
             ctx,
             &toast_theme,
             &mut classic.toast,
             playbar_bottom_inset,
             now,
+            palette.surface_container_high,
         );
 
         self.apply_settings_drawer_output(
@@ -1762,6 +1789,8 @@ impl M3eShellState {
         classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
 
         self.last_needs_repaint = top_nav_repaint
+            || popover_repaint
+            || popover_closed
             || backdrop_repaint
             || bento_needs_repaint
             || shared_bar_repaint
@@ -2516,7 +2545,7 @@ impl M3eShellState {
             Sense::click_and_drag(),
         );
 
-        let island_fill = unorm_tint(palette.surface_container_low, 0.88);
+        let island_fill = palette.surface_container_low;
         const ISLAND_H: f32 = action_island::HEIGHT;
         let island_top = bar_rect.center().y - ISLAND_H * 0.5;
         let pill_r = CornerRadius::same(21);
@@ -2664,7 +2693,7 @@ impl M3eShellState {
             tab_widths[idx] = tw;
             tabs_inner_w += tw;
         }
-        let nav_w = (10.0 + tabs_inner_w + 4.0 * 3.0).ceil();
+        let nav_w = (2.0 * TOP_PILL_INSET + tabs_inner_w + 4.0 * 3.0).ceil();
 
         // Reserve the full normal width for search while the contextual slots animate.
         let remaining = (bar_rect.width() - side_pad * 2.0)
@@ -2672,13 +2701,6 @@ impl M3eShellState {
             - nav_w
             - top_actions.search_reserved_width
             - gap * 3.0;
-        let search_outer_w = if remaining >= SEARCH_PILL_MIN_WIDTH {
-            remaining.min(190.0)
-        } else if remaining >= 42.0 {
-            42.0
-        } else {
-            0.0
-        };
 
         let brand_rect = Rect::from_min_size(
             pos2(bar_rect.left() + side_pad, island_top),
@@ -2691,14 +2713,10 @@ impl M3eShellState {
             pos2(nav_x, island_top),
             vec2(nav_w.min((center_max_x - nav_x).max(0.0)), ISLAND_H),
         );
-        let search_rect = if search_outer_w > 0.0 {
-            let sx = nav_rect.right() + gap;
-            let sw = search_outer_w.min((center_max_x - sx).max(0.0));
-            if sw >= 42.0 {
-                Rect::from_min_size(pos2(sx, island_top), vec2(sw, ISLAND_H))
-            } else {
-                Rect::NOTHING
-            }
+        let search_left = nav_rect.right() + gap;
+        let search_width = center_max_x - search_left;
+        let search_rect = if search_width >= ISLAND_H {
+            Rect::from_min_size(pos2(search_left, island_top), vec2(search_width, ISLAND_H))
         } else {
             Rect::NOTHING
         };
@@ -2736,16 +2754,17 @@ impl M3eShellState {
                 .layout(Layout::top_down(Align::LEFT)),
             |ui| {
                 ui.set_clip_rect(nav_rect.intersect(ui.clip_rect()));
-                let nav_resp = Frame::new()
-                    .fill(island_fill)
-                    .corner_radius(pill_r)
-                    .inner_margin(Margin::symmetric(5, 4))
+                ui.painter().rect_filled(nav_rect, pill_r, island_fill);
+                let nav_inner = nav_rect.shrink(TOP_PILL_INSET);
+                Frame::new()
+                    .inner_margin(Margin::same(4))
                     .show(ui, |ui| {
+                        ui.set_clip_rect(nav_inner.intersect(ui.clip_rect()));
                         let bg_shape_idx = ui.painter().add(egui::Shape::Noop);
                         let mut tab_rects = [Rect::NOTHING; 4];
 
                         ui.allocate_ui_with_layout(
-                            vec2((nav_rect.width() - 10.0).max(20.0), 34.0),
+                            vec2(nav_inner.width().max(0.0), nav_inner.height()),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -2806,16 +2825,16 @@ impl M3eShellState {
                         needs_repaint |= self.nav_indicator.step(target_bounds, motion, dt);
 
                         let ind_alpha = self.nav_indicator.alpha.value.clamp(0.0, 1.0);
-                        if ind_alpha > 0.01 && tab_rects[0].is_positive() {
-                            let min_x = nav_rect.left() + 4.0;
-                            let max_x = (nav_rect.right() - 4.0).max(min_x);
+                        if ind_alpha > 0.01 && nav_inner.is_positive() {
+                            let min_x = nav_inner.left();
+                            let max_x = nav_inner.right();
                             let ind_left = (nav_origin_x + self.nav_indicator.left.value)
                                 .clamp(min_x, max_x);
                             let ind_right = (nav_origin_x + self.nav_indicator.right.value)
                                 .clamp(ind_left, max_x);
                             let ind_rect = Rect::from_min_max(
-                                pos2(ind_left, tab_rects[0].top()),
-                                pos2(ind_right, tab_rects[0].bottom()),
+                                pos2(ind_left, nav_inner.top()),
+                                pos2(ind_right, nav_inner.bottom()),
                             );
                             if ind_rect.is_positive() {
                                 self.last_nav_indicator_rect = Some(ind_rect);
@@ -2834,7 +2853,7 @@ impl M3eShellState {
                             self.last_nav_indicator_rect = None;
                         }
                     });
-                self.last_nav_pill_rect = nav_resp.response.rect;
+                self.last_nav_pill_rect = nav_rect;
             },
         );
 
@@ -2848,7 +2867,7 @@ impl M3eShellState {
         let ctx = ui.ctx().clone();
         let mut edit = None;
         self.last_search_pill_rect = Rect::NOTHING;
-        if search_rect.width() >= SEARCH_PILL_MIN_WIDTH {
+        if remaining >= SEARCH_PILL_MIN_WIDTH && search_width >= SEARCH_PILL_MIN_WIDTH {
             let mut search_ui = ui.new_child(
                 UiBuilder::new()
                     .id_salt("m3e_top_search_island")
@@ -2858,7 +2877,7 @@ impl M3eShellState {
             search_ui.set_clip_rect(ui.clip_rect().intersect(search_rect));
             let (rect, output) = render_search_pill(
                 &mut search_ui,
-                search_rect.width(),
+                search_rect,
                 palette,
                 lang,
                 [island_fill, search_bg],
@@ -2875,9 +2894,9 @@ impl M3eShellState {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(i18n::m3e_text(lang, M3eTextKey::GlobalSearchHint));
                 ui.painter().rect_filled(search_rect, pill_r, island_fill);
-                ui.painter().circle_filled(
-                    search_rect.center(),
-                    16.0,
+                ui.painter().rect_filled(
+                    search_rect.shrink(TOP_PILL_INSET),
+                    CornerRadius::same(17),
                     if button.hovered() {
                         palette.surface_container_highest
                     } else {
@@ -2912,7 +2931,7 @@ impl M3eShellState {
                     .show(&ctx, |ui| {
                         render_search_pill(
                             ui,
-                            width,
+                            bounds,
                             palette,
                             lang,
                             [island_fill, search_bg],
@@ -2965,7 +2984,9 @@ impl M3eShellState {
         }
         self.search_pill_had_focus_last_frame = ctx.memory(|m| m.has_focus(edit_id));
 
-        let pointer_in_interactive_island = bg_drag_resp.interact_pointer_pos().is_some_and(|p| {
+        let press_origin = ctx.input(|i| i.pointer.press_origin())
+            .or_else(|| bg_drag_resp.interact_pointer_pos());
+        let pointer_in_interactive_island = press_origin.is_some_and(|p| {
             self.last_nav_pill_rect.contains(p)
                 || (self.last_search_pill_rect.is_positive()
                     && self.last_search_pill_rect.contains(p))
@@ -3137,7 +3158,11 @@ impl M3eShellState {
             M3ePlayerBarStyle::SculptedWave => (CornerRadius::same(28), 22.0),
             M3ePlayerBarStyle::CleanDocked => (CornerRadius::ZERO, 16.0),
         };
-        let pad_x = pad_x.max(controls::optical_safe_pad_x(f32::from(bar_corner_r.nw)));
+        let pad_x = if bar_corner_r == CornerRadius::ZERO {
+            pad_x
+        } else {
+            pad_x.max(controls::optical_safe_pad_x(f32::from(bar_corner_r.nw)))
+        };
         let show_back_to_vibe = self.destination != M3eDestination::Bento
             || input.playlist_page.is_some()
             || input.artist_page.is_some();
@@ -3490,27 +3515,7 @@ impl M3eShellState {
                         .max_rect(center_rect),
                     |ui| {
                         ui.set_clip_rect(center_rect.intersect(ui.clip_rect()));
-                        let transport_h = 44.0_f32;
-                        let seek_gap = if bar_style == M3ePlayerBarStyle::SculptedWave {
-                            6.0_f32
-                        } else {
-                            4.0_f32
-                        };
-                        let seek_h = if bar_style == M3ePlayerBarStyle::SculptedWave {
-                            24.0_f32
-                        } else {
-                            22.0_f32
-                        };
-                        let stack_h = transport_h + seek_gap + seek_h;
-                        let top_row_top = if bar_style == M3ePlayerBarStyle::SculptedWave {
-                            (bar_rect.center().y - stack_h * 0.5).max(bar_rect.top() + 6.0)
-                        } else {
-                            bar_rect.top() + 7.0
-                        };
-                        let top_row_rect = Rect::from_min_size(
-                            pos2(center_rect.left(), top_row_top),
-                            vec2(center_rect.width(), transport_h),
-                        );
+                        let (top_row_rect, seek_row_rect) = playbar_center_rows(bar_rect, center_rect, bar_style);
                         ui.scope_builder(
                             UiBuilder::new()
                                 .id_salt("m3e_shared_bar_transport_row")
@@ -3659,10 +3664,6 @@ impl M3eShellState {
                             },
                         );
 
-                        let seek_row_rect = Rect::from_min_size(
-                            pos2(center_rect.left(), top_row_rect.bottom() + seek_gap),
-                            vec2(center_rect.width(), seek_h),
-                        );
                         ui.scope_builder(
                             UiBuilder::new()
                                 .id_salt("m3e_shared_bar_seek_row")
@@ -4046,6 +4047,11 @@ impl M3eShellState {
         (actions, hover_repaint, coarse_repaint)
     }
 
+    fn step_account_popover(&mut self, open: bool, dt: f32) -> bool {
+        self.account_popover_spring.set_target(f32::from(open));
+        self.account_popover_spring.step(dt)
+    }
+
     fn render_m3e_account_popover(
         &self,
         ctx: &egui::Context,
@@ -4055,32 +4061,47 @@ impl M3eShellState {
         actions: &mut ViewsActions,
     ) {
         let screen = ctx.screen_rect();
-        let pop_w = 316.0_f32.min((screen.width() - 24.0).max(240.0));
+        let open = input.account.popover_open;
+        let t = self.account_popover_spring.value;
+        let alpha = t.clamp(0.0, 1.0);
+        let y_offset = (1.0 - t) * -8.0;
+        let scale = egui::lerp(0.96..=1.0, t);
+        let pop_w = 316.0_f32.min((screen.width() - 24.0).max(1.0));
         let anchor_rect = self.last_account_btn_rect.unwrap_or_else(|| {
             Rect::from_min_size(
-                pos2(screen.right() - pop_w - 24.0, (TOP_BAR_H - 30.0) * 0.5),
+                pos2(self.last_right_island_rect.right() - 38.0, self.last_right_island_rect.center().y - 15.0),
                 vec2(30.0, 30.0),
             )
         });
-        let pop_x = (anchor_rect.right() - pop_w * 0.5)
+        let pop_x = (anchor_rect.center().x - pop_w * 0.5)
             .clamp(screen.left() + 12.0, (screen.right() - pop_w - 12.0).max(screen.left() + 12.0));
-        let pop_y = (anchor_rect.bottom() + 10.0).max(TOP_BAR_H - 4.0);
+        let pop_y = self.last_right_island_rect.bottom() + 8.0;
         let outer_r = 22.0_f32;
         let inner_pad = 16_i8;
-        let inner_r = concentric_corner_radius(outer_r, f32::from(inner_pad));
+        let button_r = CornerRadius::same(17);
 
         let pop_bounds = Rect::from_min_size(
             pos2(pop_x, pop_y),
             vec2(pop_w, (screen.bottom() - pop_y - 12.0).max(220.0)),
         );
-        let resp = M3eLayer::PopoverAndMenu
+        let area = M3eLayer::PopoverAndMenu
             .area_with(Id::new("bong_m3e_account_popover"))
             .movable(false)
+            .interactable(open)
             .fade_in(false)
-            .fixed_pos(pos2(pop_x, pop_y))
+            .fixed_pos(pop_bounds.min)
             .default_width(pop_w)
-            .constrain_to(pop_bounds)
+            .constrain_to(pop_bounds);
+        let pivot = vec2(anchor_rect.center().x.clamp(pop_x, pop_x + pop_w), pop_y);
+        let transform = egui::emath::TSTransform::new(
+            pivot * (1.0 - scale) + vec2(0.0, y_offset),
+            scale,
+        );
+        ctx.set_transform_layer(area.layer(), transform);
+
+        let resp = area
             .show(ctx, |ui| {
+                ui.multiply_opacity(alpha);
                 ui.set_min_width(pop_w);
                 ui.set_max_width(pop_w);
                 Frame::new()
@@ -4144,11 +4165,12 @@ impl M3eShellState {
                                 ui,
                                 i18n::tr(lang, "Hồ sơ của tôi", "My profile"),
                                 btn_w,
-                                inner_r,
+                                button_r,
                                 palette.secondary_container,
                                 palette.on_secondary_container,
                             )
                             .clicked()
+                                && open
                             {
                                 actions.open_my_profile = true;
                                 input.account.popover_open = false;
@@ -4163,11 +4185,12 @@ impl M3eShellState {
                                 ui,
                                 sync_lbl,
                                 btn_w,
-                                inner_r,
+                                button_r,
                                 palette.surface_container_highest,
                                 palette.on_surface,
                             )
                             .clicked()
+                                && open
                                 && !input.account.is_syncing
                             {
                                 actions.sync_account = true;
@@ -4177,11 +4200,12 @@ impl M3eShellState {
                                 ui,
                                 i18n::tr(lang, "Đăng xuất", "Sign out"),
                                 btn_w,
-                                inner_r,
+                                button_r,
                                 palette.error_container,
                                 palette.on_error_container,
                             )
                             .clicked()
+                                && open
                             {
                                 actions.sign_out = true;
                                 input.account.popover_open = false;
@@ -4224,11 +4248,12 @@ impl M3eShellState {
                                 ui,
                                 cta_lbl,
                                 btn_w,
-                                inner_r,
+                                button_r,
                                 palette.primary,
                                 palette.on_primary,
                             )
                             .clicked()
+                                && open
                                 && !busy
                             {
                                 actions.start_signin_webview = true;
@@ -4258,6 +4283,7 @@ impl M3eShellState {
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
+                                && open
                             {
                                 input.account.manual_token_open = !input.account.manual_token_open;
                             }
@@ -4265,7 +4291,7 @@ impl M3eShellState {
                             if input.account.manual_token_open {
                                 Frame::new()
                                     .fill(palette.surface_container)
-                                    .corner_radius(inner_r)
+                                    .corner_radius(CornerRadius::same(12))
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
                                         let ed = ui.add(
@@ -4273,6 +4299,7 @@ impl M3eShellState {
                                                 &mut input.account.manual_token_input,
                                             )
                                             .password(true)
+                                            .interactive(open)
                                             .hint_text(i18n::tr(
                                                 lang,
                                                 "Dán cookie oauth_token...",
@@ -4282,7 +4309,7 @@ impl M3eShellState {
                                             .frame(false)
                                             .desired_width(btn_w - 20.0),
                                         );
-                                        let enter = ed.lost_focus()
+                                        let enter = open && ed.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                         if enter && !input.account.manual_token_input.trim().is_empty()
                                         {
@@ -4296,11 +4323,12 @@ impl M3eShellState {
                                     ui,
                                     i18n::tr(lang, "Xác nhận", "Confirm"),
                                     btn_w,
-                                    inner_r,
+                                    button_r,
                                     palette.secondary_container,
                                     palette.on_secondary_container,
                                 )
                                 .clicked()
+                                    && open
                                     && !input.account.manual_token_input.trim().is_empty()
                                 {
                                     actions.submit_manual_token =
@@ -4320,8 +4348,8 @@ impl M3eShellState {
                     });
             });
 
-        let pop_rect = resp.response.rect;
-        let outside_click = ctx.input(|i| {
+        let pop_rect = transform * resp.response.rect;
+        let outside_click = open && ctx.input(|i| {
             let pressed = i.pointer.primary_pressed() || i.pointer.secondary_pressed();
             pressed
                 && i.pointer.interact_pos().is_some_and(|p| {
@@ -6560,17 +6588,15 @@ fn dismiss_search_suggestions(search: &mut SearchBarState) {
 
 fn render_search_pill(
     ui: &mut egui::Ui,
-    width: f32,
+    search_rect: Rect,
     palette: &M3ePalette,
     lang: AppLanguage,
     [island_fill, search_bg]: [Color32; 2],
     search: &mut SearchBarState,
     edit_id: Id,
 ) -> (Rect, Option<String>) {
-    const OUTER_MARGIN: i8 = 5;
-    const INNER_MARGIN: i8 = 14;
-    const EDIT_MARGIN: i8 = 2;
-    const ICON_WIDTH: f32 = 14.0;
+    const CONTENT_INSET: f32 = 12.0;
+    const ICON_WIDTH: f32 = 16.0;
     const CLEAR_WIDTH: f32 = 16.0;
     const GAP: f32 = 6.0;
 
@@ -6604,92 +6630,72 @@ fn render_search_pill(
     }
     let enter = !ime_event && ctx.memory(|m| m.has_focus(edit_id)) && key(egui::Key::Enter);
 
-    // Leave clearance for rounding at the cap and reserve the clear slot even on the first keystroke.
-    let inner_w = width.floor() - 1.0 - 2.0 * f32::from(OUTER_MARGIN + INNER_MARGIN);
-    let edit_w = inner_w - ICON_WIDTH - CLEAR_WIDTH - 2.0 * GAP - 2.0 * f32::from(EDIT_MARGIN);
-    let island = Frame::new()
-        .fill(island_fill)
-        .corner_radius(CornerRadius::same(21))
-        .inner_margin(Margin::same(OUTER_MARGIN))
-        .show(ui, |ui| {
-            Frame::new()
-                .fill(search_bg)
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::symmetric(INNER_MARGIN, 0))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(inner_w, 32.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = GAP;
-                            let (icon, _) =
-                                ui.allocate_exact_size(vec2(ICON_WIDTH, 22.0), Sense::hover());
-                            vector::paint_icon(
-                                ui.painter(),
-                                IconKey::Search,
-                                icon.center(),
-                                13.0,
-                                palette.on_surface_variant,
-                            );
-                            let response = ui.add(
-                                TextEdit::singleline(&mut search.query_input)
-                                    .id(edit_id)
-                                    .hint_text(i18n::m3e_text(lang, M3eTextKey::GlobalSearchHint))
-                                    .font(font_body(&ctx, 12.5))
-                                    .frame(false)
-                                    .margin(Margin::symmetric(EDIT_MARGIN, 0))
-                                    .desired_width(edit_w)
-                                    .return_key(None),
-                            );
-                            if response.has_focus() {
-                                ctx.memory_mut(|m| {
-                                    m.set_focus_lock_filter(
-                                        edit_id,
-                                        egui::EventFilter {
-                                            horizontal_arrows: true,
-                                            vertical_arrows: true,
-                                            escape: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                });
-                            }
-                            if response.changed() {
-                                dismiss_search_suggestions(search);
-                                let query = search.query_input.trim();
-                                if query.len() >= 2 && !looks_like_soundcloud_url(query) {
-                                    search.pending_suggest_query = Some(query.to_owned());
-                                    search.last_typed_at = Some(Instant::now());
-                                }
-                            }
-                            let enabled = !search.query_input.is_empty();
-                            let (clear, button) = ui.allocate_exact_size(
-                                vec2(CLEAR_WIDTH, 22.0),
-                                if enabled {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
-                            if enabled {
-                                let button = button.on_hover_cursor(CursorIcon::PointingHand);
-                                vector::paint_icon(
-                                    ui.painter(),
-                                    IconKey::Close,
-                                    clear.center(),
-                                    10.0,
-                                    palette.on_surface_variant,
-                                );
-                                if button.clicked() {
-                                    search.query_input.clear();
-                                    dismiss_search_suggestions(search);
-                                    response.request_focus();
-                                }
-                            }
-                        },
-                    );
-                });
+    ui.set_min_size(search_rect.size());
+    let inner_rect = search_rect.shrink(TOP_PILL_INSET);
+    ui.painter().rect_filled(search_rect, CornerRadius::same(21), island_fill);
+    ui.painter().rect_filled(inner_rect, CornerRadius::same(17), search_bg);
+
+    let icon = Rect::from_center_size(
+        pos2(inner_rect.left() + CONTENT_INSET + ICON_WIDTH * 0.5, inner_rect.center().y),
+        vec2(ICON_WIDTH, 22.0),
+    );
+    let clear = Rect::from_center_size(
+        pos2(inner_rect.right() - CONTENT_INSET - CLEAR_WIDTH * 0.5, inner_rect.center().y),
+        vec2(CLEAR_WIDTH, 22.0),
+    );
+    vector::paint_icon(ui.painter(), IconKey::Search, icon.center(), 14.0, palette.on_surface_variant);
+
+    let font = font_body(&ctx, 12.5);
+    let galley_h = ctx.fonts(|fonts| fonts.row_height(&font));
+    let edit_rect = Rect::from_min_size(
+        pos2(
+            icon.right() + GAP,
+            inner_rect.top() + ((inner_rect.height() - galley_h) * 0.5).round(),
+        ),
+        vec2((clear.left() - GAP - icon.right() - GAP).max(0.0), galley_h),
+    );
+    let response = ui.put(
+        edit_rect,
+        TextEdit::singleline(&mut search.query_input)
+            .id(edit_id)
+            .hint_text(i18n::m3e_text(lang, M3eTextKey::GlobalSearchHint))
+            .font(font)
+            .frame(false)
+            .margin(Margin::ZERO)
+            .desired_width(edit_rect.width())
+            .return_key(None),
+    );
+    if response.has_focus() {
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                edit_id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                    ..Default::default()
+                },
+            )
         });
+    }
+    if response.changed() {
+        dismiss_search_suggestions(search);
+        let query = search.query_input.trim();
+        if query.len() >= 2 && !looks_like_soundcloud_url(query) {
+            search.pending_suggest_query = Some(query.to_owned());
+            search.last_typed_at = Some(Instant::now());
+        }
+    }
+    if !search.query_input.is_empty() {
+        let button = ui.interact(clear, edit_id.with("clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        vector::paint_icon(ui.painter(), IconKey::Close, clear.center(), 10.0, palette.on_surface_variant);
+        if button.clicked() {
+            search.query_input.clear();
+            dismiss_search_suggestions(search);
+            response.request_focus();
+        }
+    }
     let query = search.query_input.trim();
     let submitted = (enter && !query.is_empty()).then(|| {
         search
@@ -6698,7 +6704,7 @@ fn render_search_pill(
             .and_then(|i| search.suggestions.get(i).cloned())
             .unwrap_or_else(|| query.to_owned())
     });
-    (island.response.rect, submitted)
+    (search_rect, submitted)
 }
 
 fn render_search_suggestions(
@@ -10708,22 +10714,19 @@ mod tests {
                     ui.set_clip_rect(bounds);
                     (pill, _) = render_search_pill(
                         &mut ui,
-                        bounds.width(),
+                        bounds,
                         &palette,
                         AppLanguage::En,
                         [palette.surface_container, palette.surface_container_high],
                         &mut search,
                         edit_id,
                     );
-                    assert!(
-                        bounds.contains_rect(pill) && pill.right() < bounds.right(),
-                        "{pill:?}"
-                    );
+                    assert_eq!(pill, bounds);
                 },
             );
         };
         step(Vec::new());
-        let clear = pos2(bounds.right() - 24.0, bounds.center().y);
+        let clear = pos2(bounds.right() - TOP_PILL_INSET - 20.0, bounds.center().y);
         for pressed in [true, false] {
             step(vec![
                 egui::Event::PointerMoved(clear),
@@ -10739,25 +10742,67 @@ mod tests {
     }
 
     #[test]
-    fn top_nav_pill_and_search_pill_have_separate_non_overlapping_rects() {
+    fn account_popover_stops_requesting_repaint_after_open_and_close() {
+        let mut shell = M3eShellState::default();
+        let dt = 1.0 / 144.0;
+        assert!(!shell.step_account_popover(false, dt));
+
+        for open in [true, false] {
+            assert!(shell.step_account_popover(open, dt));
+            assert!((0.0..1.0).contains(&shell.account_popover_spring.value));
+            for _ in 0..144 {
+                if !shell.step_account_popover(open, dt) {
+                    break;
+                }
+            }
+            assert!(shell.account_popover_spring.is_settled());
+            assert_eq!(shell.account_popover_spring.value, f32::from(open));
+            assert!(!shell.step_account_popover(open, dt));
+        }
+    }
+
+    #[test]
+    fn floating_pill_transport_and_seek_stack_has_equal_vertical_margins() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let style = M3ePlayerBarStyle::FloatingPill;
+        let bar = compute_floating_playbar_rect(screen, style);
+        let (transport, seek) = playbar_center_rows(bar, bar, style);
+        assert_eq!(bar.height(), 80.0);
+        assert_eq!(transport.top() - bar.top(), 5.0);
+        assert_eq!(bar.bottom() - seek.bottom(), 5.0);
+        assert_eq!(seek.top() - transport.bottom(), 4.0);
+    }
+
+    #[test]
+    fn top_nav_and_search_pills_are_opaque_and_concentric_with_equal_gaps() {
         let mut h = TestShellHarness::new(M3eDestination::Home);
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
-        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let (frame, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
         let nav = h.shell.last_nav_pill_rect();
         let search = h.shell.last_search_pill_rect();
-        assert!(nav.is_positive() && search.is_positive());
-        assert!(
-            nav.right() < search.left(),
-            "Top Nav Pill ({nav:?}) and Search Pill ({search:?}) must be separate and non-overlapping"
-        );
-        assert!(
-            search.left() - nav.right() >= 9.0,
-            "expected ~10 px gap between Nav Pill and Search Pill, got {}",
-            search.left() - nav.right()
-        );
+        let right = h.shell.last_right_island_rect();
+        assert_eq!(search.left() - nav.right(), 10.0);
+        assert_eq!(right.left() - search.right(), 10.0);
+
+        let indicator = h.shell.last_nav_indicator_rect().unwrap();
+        assert!(nav.shrink(4.0).contains_rect(indicator));
+        assert_eq!(indicator.height(), 34.0);
+        assert_eq!(indicator.center().y, nav.center().y);
+
+        for (rect, radius, height) in [
+            (nav, 21, 42.0),
+            (search, 21, 42.0),
+            (search.shrink(4.0), 17, 34.0),
+        ] {
+            assert_eq!(rect.height(), height);
+            assert!(frame.shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Rect(rs) if rs.rect == rect
+                    && rs.corner_radius == CornerRadius::same(radius) && rs.fill.is_opaque()
+            )), "missing opaque pill at {rect:?}");
+        }
     }
 
     #[test]
@@ -11323,10 +11368,7 @@ mod tests {
         assert_eq!(drag_rect.right(), screen.width());
         let search = h.shell.last_search_pill_rect();
         let right = h.shell.last_right_island_rect();
-        assert!(
-            right.left() - search.right() > 20.0,
-            "expected empty gap between search ({search:?}) and right island ({right:?})"
-        );
+        assert_eq!(right.left() - search.right(), 10.0);
         let gap_pos = pos2((search.right() + right.left()) * 0.5, TOP_BAR_H * 0.5);
 
         let (_, press_out) = h.step(

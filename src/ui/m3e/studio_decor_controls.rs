@@ -75,28 +75,39 @@ fn studio_connected_group<T: Copy + PartialEq>(
     picked
 }
 
+pub(super) fn studio_decor_title(lang: AppLanguage) -> &'static str {
+    tr(lang, "Nền & Họa tiết khối", "Surfaces & Block Decor")
+}
+
 pub fn render_studio_decor_controls(
     ui: &mut Ui,
     config: &mut M3eConfig,
     palette: &M3ePalette,
     lang: AppLanguage,
+    framed: bool,
 ) -> StudioDecorOutput {
     let mut out = StudioDecorOutput::default();
 
-    Frame::new()
-        .fill(palette.surface_container)
-        .corner_radius(CornerRadius::same(18))
-        .stroke(Stroke::NONE)
-        .inner_margin(Margin::same(12))
+    let frame = if framed {
+        Frame::new()
+            .fill(palette.surface_container)
+            .corner_radius(CornerRadius::same(18))
+            .stroke(Stroke::NONE)
+            .inner_margin(Margin::same(12))
+    } else {
+        Frame::NONE
+    };
+    frame
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-
-            ui.label(
-                RichText::new(tr(lang, "Nền & Họa tiết khối", "Surfaces & Block Decor"))
-                    .font(font_semibold(ui.ctx(), 13.0))
-                    .color(palette.on_surface),
-            );
+            if framed {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new(studio_decor_title(lang))
+                        .font(font_semibold(ui.ctx(), 13.0))
+                        .color(palette.on_surface),
+                );
+            }
 
             // 1) Focus View Background
             section_label(
@@ -390,7 +401,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let out = render_studio_decor_controls(ui, &mut config, &palette, lang);
+                        let out = render_studio_decor_controls(ui, &mut config, &palette, lang, true);
                         assert!(!out.needs_repaint);
                     });
                 },

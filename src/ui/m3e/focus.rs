@@ -8,7 +8,7 @@
 use bong::config::{AppLanguage, M3eConfig, M3eMotionPreset, PlayerSurfaceBgMode};
 use bong::models::Track;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect,
     Response, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
@@ -22,7 +22,7 @@ use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     ExpressiveSwitchState, NavIndicatorSpring, concentric_corner_radius, concentric_radius,
-    m3e_expressive_switch, m3e_state_layer_alpha,
+    m3e_expressive_switch_alpha, m3e_skeleton_rect_alpha, m3e_state_layer_alpha,
 };
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
@@ -42,6 +42,8 @@ use super::shell::{
 };
 
 pub const FOCUS_BOTTOM_BAR_H: f32 = 84.0;
+const FOCUS_SUBHEADER_H: f32 = 32.0;
+const FOCUS_SUBHEADER_GAP: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusPanelTab {
@@ -64,9 +66,20 @@ pub struct FocusViewState {
 }
 
 fn focus_tab_body(tab: FocusPanelTab, tab_t: f32, bounds: Rect) -> (Rect, f32) {
-    let settle = if tab == FocusPanelTab::Related { tab_t } else { 1.0 - tab_t };
-    let opacity = settle * settle * (3.0 - 2.0 * settle);
-    (bounds.translate(vec2(0.0, (1.0 - settle) * 6.0)), opacity)
+    let opacity = match tab {
+        FocusPanelTab::UpNext => 1.0 - 2.0 * tab_t,
+        FocusPanelTab::Related => 2.0 * tab_t - 1.0,
+    };
+    (bounds, opacity.clamp(0.0, 1.0))
+}
+
+fn focus_subheader(ui: &mut Ui) -> Rect {
+    let item_spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), FOCUS_SUBHEADER_H), Sense::empty());
+    ui.spacing_mut().item_spacing.y = item_spacing;
+    ui.add_space(FOCUS_SUBHEADER_GAP);
+    rect
 }
 
 fn focus_backdrop_zoom(open_progress: f32) -> f32 {
@@ -226,30 +239,29 @@ pub(super) fn render_m3e_queue_panel_body(
     let inner_r = concentric_corner_radius(outer_radius, outer_pad);
     let window_active = input.window_visible && !input.window_minimized;
 
-    // 1) Slim inline Autoplay similar songs row (zero outer card fill).
     let auto_on = input.state.auto_radio_enabled;
-    let autoplay_w = ui.available_width().max(60.0);
-    ui.allocate_ui_with_layout(
-        vec2(autoplay_w, 28.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(
-                RichText::new(i18n::m3e_text(lang, M3eTextKey::AutoplaySimilar))
-                    .font(font_medium(ui.ctx(), 12.5))
-                    .color(pal.on_surface_variant),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (sw_resp, sw_rep) =
-                    m3e_expressive_switch(ui, auto_on, &pal, motion, auto_vibe_switch);
-                needs_repaint |= sw_rep;
-                if interactive && sw_resp.clicked() {
-                    actions.set_auto_radio_enabled = Some(!auto_on);
-                }
-            });
-        },
+    let subheader = focus_subheader(ui);
+    let mut header = ui.new_child(
+        UiBuilder::new()
+            .id_salt("focus_autoplay")
+            .max_rect(subheader)
+            .layout(Layout::right_to_left(Align::Center)),
     );
-
-    ui.add_space(6.0);
+    let (sw_resp, sw_rep) =
+        m3e_expressive_switch_alpha(&mut header, auto_on, palette, panel_alpha, motion, auto_vibe_switch);
+    needs_repaint |= sw_rep;
+    if interactive && sw_resp.clicked() {
+        actions.set_auto_radio_enabled = Some(!auto_on);
+    }
+    let label_rect = Rect::from_min_max(subheader.min, pos2(sw_resp.rect.left() - 8.0, subheader.bottom()));
+    let label = ui.painter().with_clip_rect(label_rect.intersect(ui.clip_rect()));
+    label.text(
+        label_rect.left_center(),
+        Align2::LEFT_CENTER,
+        i18n::m3e_text(lang, M3eTextKey::AutoplaySimilar),
+        font_medium(ui.ctx(), 12.5),
+        pal.on_surface_variant,
+    );
 
     // 2) Bounded scrollable Up Next list strictly clipped inside remaining vertical space.
     if input.state.queue.is_empty() {
@@ -466,37 +478,55 @@ fn render_m3e_related_panel_body(
     let artist_tracks = input.np_artist_tracks;
     let active_id = active_track.map(|t| t.id);
 
+    let subheader = focus_subheader(ui);
+    let count = related_tracks.len() + artist_tracks.len();
+    let label = match lang {
+        AppLanguage::Vi => format!("{count} bài tương tự"),
+        AppLanguage::En if count == 1 => "1 similar track".to_owned(),
+        AppLanguage::En => format!("{count} similar tracks"),
+    };
+    ui.painter().text(
+        subheader.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        font_medium(ui.ctx(), 12.5),
+        pal.on_surface_variant,
+    );
+
     if input.np_related_loading && related_tracks.is_empty() && artist_tracks.is_empty() {
         let w = ui.available_width().max(100.0);
         ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
         for _ in 0..5 {
             let (row_rect, _) = ui.allocate_exact_size(vec2(w, QUEUE_ROW_H), Sense::empty());
             let thumb_r = Rect::from_center_size(
-                pos2(row_rect.left() + 26.0, row_rect.center().y),
+                pos2(row_rect.left() + 27.0, row_rect.center().y),
                 vec2(40.0, 40.0),
             );
-            super::controls::m3e_skeleton_rect(
+            m3e_skeleton_rect_alpha(
                 ui,
                 thumb_r,
                 concentric_corner_radius(inner_radius_px, 6.0),
                 true,
-                &pal,
+                palette,
+                panel_alpha,
             );
             let tl = thumb_r.right() + 12.0;
             let tw = (row_rect.width() - 96.0).max(48.0);
-            super::controls::m3e_skeleton_rect(
+            m3e_skeleton_rect_alpha(
                 ui,
                 Rect::from_min_size(pos2(tl, row_rect.center().y - 12.0), vec2(tw * 0.62, 12.0)),
                 CornerRadius::same(6),
                 true,
-                &pal,
+                palette,
+                panel_alpha,
             );
-            super::controls::m3e_skeleton_rect(
+            m3e_skeleton_rect_alpha(
                 ui,
                 Rect::from_min_size(pos2(tl, row_rect.center().y + 4.0), vec2(tw * 0.38, 10.0)),
                 CornerRadius::same(5),
                 true,
-                &pal,
+                palette,
+                panel_alpha,
             );
         }
         return;
@@ -827,6 +857,7 @@ fn render_focus_top_bar_strip(
                     &mut draft_cfg,
                     palette,
                     lang,
+                    true,
                 );
                 if pop_out.config_changed {
                     focus_out.updated_m3e_config = Some(draft_cfg);
@@ -1273,186 +1304,182 @@ fn render_focus_stage(
                                     "{} ({rel_count})",
                                     i18n::tr(lang, "Liên quan", "Related")
                                 );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let tab_font = font_semibold(ui.ctx(), 12.5);
-                                    let up_g = ui.painter().layout_no_wrap(
-                                        up_tab_label,
-                                        tab_font.clone(),
-                                        Color32::PLACEHOLDER,
-                                    );
-                                    let rel_g = ui.painter().layout_no_wrap(
-                                        rel_tab_label,
-                                        tab_font,
-                                        Color32::PLACEHOLDER,
-                                    );
-                                    let chip_h = 28.0_f32;
-                                    let up_w = (up_g.size().x.ceil() + 20.0).max(76.0);
-                                    let rel_w = (rel_g.size().x.ceil() + 20.0).max(76.0);
-                                    let sw_pad = 3.0_f32;
-                                    let sw_gap = 2.0_f32;
-                                    let (sw_rect, _) = ui.allocate_exact_size(
-                                        vec2(up_w + rel_w + sw_pad * 2.0 + sw_gap, chip_h + sw_pad * 2.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        sw_rect,
-                                        CornerRadius::same(17),
-                                        unorm_tint(palette.surface_container_high, panel_alpha),
-                                    );
-                                    let up_r = Rect::from_min_size(
-                                        pos2(sw_rect.left() + sw_pad, sw_rect.top() + sw_pad),
-                                        vec2(up_w, chip_h),
-                                    );
-                                    let rel_r = Rect::from_min_size(
-                                        pos2(up_r.right() + sw_gap, sw_rect.top() + sw_pad),
-                                        vec2(rel_w, chip_h),
-                                    );
-                                    let target_r = if focus_state.panel_tab == FocusPanelTab::UpNext {
-                                        up_r
-                                    } else {
-                                        rel_r
-                                    };
-                                    let sw_origin_x = sw_rect.left();
-                                    let tab_ind_rep = focus_state.panel_tab_indicator.step(
-                                        Some((
-                                            (target_r.left() - sw_origin_x).max(0.0),
-                                            (target_r.right() - sw_origin_x).max(0.0),
-                                        )),
-                                        motion,
-                                        dt,
-                                    );
-                                    focus_state.panel_tab_t.set_target(
-                                        if focus_state.panel_tab == FocusPanelTab::Related {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        },
-                                    );
-                                    let tab_t_rep = focus_state.panel_tab_t.step(dt);
-                                    focus_out.needs_repaint |= tab_ind_rep || tab_t_rep;
-
-                                    let tab_t = focus_state.panel_tab_t.value.clamp(0.0, 1.0);
-                                    let ind_left = (sw_origin_x + focus_state.panel_tab_indicator.left.value)
-                                        .clamp(up_r.left(), rel_r.right());
-                                    let ind_right = (sw_origin_x + focus_state.panel_tab_indicator.right.value)
-                                        .clamp(ind_left, rel_r.right());
-                                    let ind_rect = Rect::from_min_max(
-                                        pos2(ind_left, up_r.top()),
-                                        pos2(ind_right, up_r.bottom()),
-                                    );
-                                    if ind_rect.is_positive() {
-                                        ui.painter().rect_filled(
-                                            ind_rect,
-                                            CornerRadius::same(14),
-                                            unorm_tint(palette.primary_container, panel_alpha),
-                                        );
-                                    }
-                                    for (tab, chip_rect, galley, salt, sel_t) in [
-                                        (FocusPanelTab::UpNext, up_r, up_g, "up_next", 1.0 - tab_t),
-                                        (FocusPanelTab::Related, rel_r, rel_g, "related", tab_t),
-                                    ] {
-                                        let resp = ui
-                                            .interact(
-                                                chip_rect,
-                                                ui.id().with(("m3e_focus_card_tab", salt)),
-                                                if panel_interactive {
-                                                    Sense::click()
-                                                } else {
-                                                    Sense::hover()
-                                                },
-                                            )
-                                            .on_hover_cursor(CursorIcon::PointingHand);
-                                        if panel_interactive && resp.hovered() && focus_state.panel_tab != tab {
-                                            ui.painter().rect_filled(
-                                                chip_rect,
-                                                CornerRadius::same(14),
-                                                unorm_tint(palette.on_surface, 0.08 * panel_alpha),
-                                            );
-                                        }
-                                        let base_fg = if panel_interactive && resp.hovered() {
-                                            palette.on_surface
-                                        } else {
-                                            palette.on_surface_variant
-                                        };
-                                        let fg = unorm_tint(
-                                            mix_rgb(base_fg, palette.on_primary_container, sel_t),
-                                            panel_alpha,
-                                        );
-                                        ui.painter().galley(
-                                            chip_rect.center() - galley.size() * 0.5,
-                                            galley,
-                                            fg,
-                                        );
-                                        if panel_interactive && resp.clicked() {
-                                            focus_state.panel_tab = tab;
-                                            focus_out.needs_repaint = true;
-                                        }
-                                    }
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (close_r, close_resp) = ui.allocate_exact_size(
-                                            vec2(28.0, 28.0),
-                                            if panel_interactive {
-                                                Sense::click()
-                                            } else {
-                                                Sense::hover()
-                                            },
-                                        );
-                                        let close_resp = close_resp
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(i18n::tr(lang, "Đóng", "Close"));
-                                        if panel_interactive && close_resp.hovered() {
-                                            ui.painter().circle_filled(
-                                                close_r.center(),
-                                                14.0,
-                                                unorm_tint(palette.on_surface, 0.08 * panel_alpha),
-                                            );
-                                        }
-                                        vector::paint_icon(
-                                            ui.painter(),
-                                            IconKey::Close,
-                                            close_r.center(),
-                                            13.0,
-                                            unorm_tint(palette.on_surface_variant, panel_alpha),
-                                        );
-                                        if panel_interactive && close_resp.clicked() {
-                                            focus_state.up_next_open = false;
-                                            focus_out.needs_repaint = true;
-                                        }
-                                        let clear_alpha = panel_alpha * (1.0 - tab_t);
-                                        if !input.state.queue.is_empty() && clear_alpha > 0.0 {
-                                            let enabled = panel_interactive && tab_t <= 0.5;
-                                            let label = i18n::m3e_text(lang, M3eTextKey::ClearQueue);
-                                            let fg = unorm_tint(palette.on_surface_variant, clear_alpha);
-                                            let text = ui.painter().layout_no_wrap(
-                                                label.to_string(),
-                                                font_medium(ui.ctx(), 12.5),
-                                                fg,
-                                            );
-                                            let sense = if enabled { Sense::click() } else { Sense::hover() };
-                                            let (rect, response) = ui.allocate_exact_size(
-                                                vec2(text.size().x + 26.0, 26.0),
-                                                sense,
-                                            );
-                                            let response = if enabled {
-                                                response.on_hover_cursor(CursorIcon::PointingHand)
-                                            } else {
-                                                response
-                                            };
-                                            let hover = if enabled { m3e_state_layer_alpha(&response) } else { 0.0 };
-                                            let fill = mix_rgb(palette.surface_container_high, palette.on_surface_variant, hover);
-                                            ui.painter().rect_filled(rect, 13.0, unorm_tint(fill, clear_alpha));
-                                            ui.painter().galley(rect.center() - text.size() * 0.5, text, fg);
-                                            if response.clicked() {
-                                                out.view_actions.clear_queue = true;
-                                            }
-                                        }
-                                    });
+                                let (header_rect, _) =
+                                    ui.allocate_exact_size(vec2(card_inner_w, 42.0), Sense::empty());
+                                let tab_font = font_semibold(ui.ctx(), if right_rect.width() < 360.0 {
+                                    13.0
+                                } else {
+                                    13.5
                                 });
-                                ui.add_space(6.0);
+                                let up_g = ui.painter().layout_no_wrap(
+                                    up_tab_label, tab_font.clone(), Color32::PLACEHOLDER,
+                                );
+                                let rel_g = ui.painter().layout_no_wrap(
+                                    rel_tab_label, tab_font, Color32::PLACEHOLDER,
+                                );
+                                let min_w = 92.0;
+                                let up_w = (up_g.size().x.ceil() + 28.0).max(min_w);
+                                let rel_w = (rel_g.size().x.ceil() + 28.0).max(min_w);
+                                let sw_pad = 4.0;
+                                let sw_gap = 2.0;
+                                let close_w = 32.0;
+                                let close_r = Rect::from_center_size(
+                                    pos2(header_rect.right() - close_w * 0.5, header_rect.center().y),
+                                    Vec2::splat(close_w),
+                                );
+                                let tabs_avail = (close_r.left() - header_rect.left()
+                                    - 8.0 - 2.0 * sw_pad - sw_gap).max(0.0);
+                                let clear_icon_space = 32.0 + 6.0;
+                                let tabs_avail = if !input.state.queue.is_empty()
+                                    && tabs_avail >= 2.0 * min_w + clear_icon_space
+                                {
+                                    tabs_avail - clear_icon_space
+                                } else {
+                                    tabs_avail
+                                };
+                                let width_floor = min_w.min(tabs_avail * 0.5);
+                                let extra_w = (up_w + rel_w - 2.0 * width_floor).max(1.0);
+                                let text_scale = ((tabs_avail - 2.0 * width_floor) / extra_w).clamp(0.0, 1.0);
+                                let up_w = width_floor + (up_w - width_floor) * text_scale;
+                                let rel_w = width_floor + (rel_w - width_floor) * text_scale;
+                                let sw_rect = Rect::from_min_size(
+                                    header_rect.min,
+                                    vec2(up_w + rel_w + 2.0 * sw_pad + sw_gap, header_rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    sw_rect,
+                                    CornerRadius::same(21),
+                                    unorm_tint(palette.surface_container_high, panel_alpha),
+                                );
+                                let sw_inner = sw_rect.shrink(sw_pad);
+                                let up_r = Rect::from_min_size(sw_inner.min, vec2(up_w, 34.0));
+                                let rel_r = Rect::from_min_size(
+                                    pos2(up_r.right() + sw_gap, sw_inner.top()),
+                                    vec2(rel_w, 34.0),
+                                );
+                                let target_r = match focus_state.panel_tab {
+                                    FocusPanelTab::UpNext => up_r,
+                                    FocusPanelTab::Related => rel_r,
+                                };
+                                let sw_origin_x = sw_rect.left();
+                                focus_out.needs_repaint |= focus_state.panel_tab_indicator.step(
+                                    Some((target_r.left() - sw_origin_x, target_r.right() - sw_origin_x)),
+                                    motion,
+                                    dt,
+                                );
+                                focus_state.panel_tab_t.set_target(f32::from(
+                                    focus_state.panel_tab == FocusPanelTab::Related,
+                                ));
+                                focus_out.needs_repaint |= focus_state.panel_tab_t.step(dt);
+
+                                let ind_left = (sw_origin_x + focus_state.panel_tab_indicator.left.value)
+                                    .clamp(sw_inner.left(), sw_inner.right());
+                                let ind_right = (sw_origin_x + focus_state.panel_tab_indicator.right.value)
+                                    .clamp(ind_left, sw_inner.right());
+                                let ind_rect = Rect::from_min_max(
+                                    pos2(ind_left, sw_inner.top()),
+                                    pos2(ind_right, sw_inner.bottom()),
+                                );
+                                if ind_rect.is_positive() {
+                                    ui.painter().rect_filled(
+                                        ind_rect,
+                                        CornerRadius::same(17),
+                                        unorm_tint(palette.primary, panel_alpha),
+                                    );
+                                }
+                                let sense = if panel_interactive { Sense::click() } else { Sense::empty() };
+                                for (tab, chip_rect, galley, salt) in [
+                                    (FocusPanelTab::UpNext, up_r, up_g, "up_next"),
+                                    (FocusPanelTab::Related, rel_r, rel_g, "related"),
+                                ] {
+                                    let resp = ui.interact(
+                                        chip_rect,
+                                        ui.id().with(("m3e_focus_card_tab", salt)),
+                                        sense,
+                                    ).on_hover_cursor(CursorIcon::PointingHand);
+                                    let painter = ui.painter().with_clip_rect(chip_rect.intersect(ui.clip_rect()));
+                                    let active = ind_rect.contains(chip_rect.center());
+                                    if panel_interactive && resp.hovered() && !active {
+                                        painter.rect_filled(
+                                            chip_rect,
+                                            CornerRadius::same(17),
+                                            unorm_tint(palette.on_surface, 0.08 * panel_alpha),
+                                        );
+                                    }
+                                    let fg = if active { palette.on_primary } else { palette.on_surface };
+                                    painter.galley(
+                                        chip_rect.center() - galley.size() * 0.5,
+                                        galley,
+                                        unorm_tint(fg, panel_alpha),
+                                    );
+                                    if panel_interactive && resp.clicked() {
+                                        focus_state.panel_tab = tab;
+                                        focus_out.needs_repaint = true;
+                                    }
+                                }
+
+                                let close_resp = ui.interact(close_r, ui.id().with("focus_close_queue"), sense)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(i18n::tr(lang, "Đóng", "Close"));
+                                if panel_interactive && close_resp.hovered() {
+                                    ui.painter().circle_filled(
+                                        close_r.center(), 16.0, unorm_tint(palette.on_surface, 0.08 * panel_alpha),
+                                    );
+                                }
+                                vector::paint_icon(
+                                    ui.painter(), IconKey::Close, close_r.center(), 16.0,
+                                    unorm_tint(palette.on_surface_variant, panel_alpha),
+                                );
+                                if panel_interactive && close_resp.clicked() {
+                                    focus_state.up_next_open = false;
+                                    focus_out.needs_repaint = true;
+                                }
                                 let tab_t = focus_state.panel_tab_t.value.clamp(0.0, 1.0);
+                                let clear_alpha = panel_alpha * (1.0 - tab_t * 2.0).clamp(0.0, 1.0);
+                                let right_avail = (header_rect.right() - sw_rect.right() - 8.0).max(0.0);
+                                let clear_avail = right_avail - close_w - 6.0;
+                                if !input.state.queue.is_empty() && clear_alpha > 0.0 && clear_avail >= 32.0 {
+                                    let enabled = panel_interactive && focus_state.panel_tab == FocusPanelTab::UpNext;
+                                    let label = i18n::m3e_text(lang, M3eTextKey::ClearQueue);
+                                    let fg = unorm_tint(palette.on_surface_variant, clear_alpha);
+                                    let text = ui.painter().layout_no_wrap(
+                                        label.to_string(), font_medium(ui.ctx(), 12.5), fg,
+                                    );
+                                    let text_w = text.size().x + 26.0;
+                                    let icon_only = text_w > clear_avail;
+                                    let width = if icon_only { 32.0 } else { text_w };
+                                    let rect = Rect::from_center_size(
+                                        pos2(close_r.left() - 6.0 - width * 0.5, header_rect.center().y),
+                                        vec2(width, 32.0),
+                                    );
+                                    let response = ui.interact(
+                                        rect,
+                                        ui.id().with("focus_clear_queue"),
+                                        if enabled { Sense::click() } else { Sense::empty() },
+                                    );
+                                    let response = if enabled {
+                                        response.on_hover_cursor(CursorIcon::PointingHand)
+                                    } else {
+                                        response
+                                    };
+                                    let response = if icon_only && enabled {
+                                        response.on_hover_text(label)
+                                    } else {
+                                        response
+                                    };
+                                    let hover = if enabled { m3e_state_layer_alpha(&response) } else { 0.0 };
+                                    let fill = mix_rgb(palette.surface_container_high, palette.on_surface, hover);
+                                    ui.painter().rect_filled(rect, CornerRadius::same(16), unorm_tint(fill, clear_alpha));
+                                    if icon_only {
+                                        vector::paint_icon(ui.painter(), IconKey::Trash, rect.center(), 16.0, fg);
+                                    } else {
+                                        ui.painter().galley(rect.center() - text.size() * 0.5, text, fg);
+                                    }
+                                    if enabled && response.clicked() {
+                                        out.view_actions.clear_queue = true;
+                                    }
+                                }
+                                ui.add_space(6.0);
                                 let body_rect = ui.available_rect_before_wrap();
                                 let active_tab = focus_state.panel_tab;
                                 let inactive_tab = if active_tab == FocusPanelTab::UpNext {
@@ -1528,31 +1555,54 @@ fn render_focus_stage(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn focus_tabs_crossfade_on_a_fixed_horizontal_axis() {
+    fn focus_tabs_fade_sequentially_at_a_fixed_position() {
         use super::*;
 
         let body = Rect::from_min_size(pos2(30.0, 80.0), vec2(310.0, 380.0));
+        for (t, up_next, related) in [
+            (0.0, 1.0, 0.0),
+            (0.25, 0.5, 0.0),
+            (0.5, 0.0, 0.0),
+            (0.75, 0.0, 0.5),
+            (1.0, 0.0, 1.0),
+        ] {
+            assert_eq!(focus_tab_body(FocusPanelTab::UpNext, t, body), (body, up_next));
+            assert_eq!(focus_tab_body(FocusPanelTab::Related, t, body), (body, related));
+        }
+
         let mut spring = FocusViewState::default().panel_tab_t;
         assert_eq!(spring.spec, PANEL_SLIDE);
-        spring.set_target(1.0);
-        let mut prior_opacity = 0.0;
-        for _ in 0..144 {
-            spring.step(1.0 / 144.0);
-            let t = spring.value.clamp(0.0, 1.0);
-            let (up_next, outgoing) = focus_tab_body(FocusPanelTab::UpNext, t, body);
-            let (related, incoming) = focus_tab_body(FocusPanelTab::Related, t, body);
-            assert!((incoming + outgoing - 1.0).abs() < 0.0001);
-            assert!(incoming + 0.0001 >= prior_opacity);
-            prior_opacity = incoming;
-            for rect in [up_next, related] {
-                assert_eq!(rect.x_range(), body.x_range());
-                assert_eq!(rect.size(), body.size());
-                assert!((body.top()..=body.top() + 6.0).contains(&rect.top()));
+        for target in [1.0, 0.0] {
+            spring.set_target(target);
+            for _ in 0..144 {
+                spring.step(1.0 / 144.0);
+                let (_, up_next) = focus_tab_body(FocusPanelTab::UpNext, spring.value, body);
+                let (_, related) = focus_tab_body(FocusPanelTab::Related, spring.value, body);
+                assert_eq!(up_next * related, 0.0);
             }
+            assert!(!spring.step(1.0 / 144.0));
         }
-        assert_eq!(focus_tab_body(FocusPanelTab::UpNext, 0.0, body), (body, 1.0));
-        assert_eq!(focus_tab_body(FocusPanelTab::Related, 1.0, body), (body, 1.0));
-        assert!(!spring.step(1.0 / 144.0));
+    }
+
+    #[test]
+    fn focus_queue_tabs_reserve_the_same_subheader_offset() {
+        use super::*;
+
+        let ctx = egui::Context::default();
+        let body = Rect::from_min_size(pos2(30.0, 80.0), vec2(310.0, 380.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for tab in [FocusPanelTab::UpNext, FocusPanelTab::Related] {
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::new(("test_focus_subheader", tab == FocusPanelTab::Related)),
+                    UiBuilder::new().max_rect(body),
+                );
+                let header = focus_subheader(&mut ui);
+                assert_eq!(header.top(), body.top());
+                assert_eq!(header.height(), 32.0);
+                assert_eq!(ui.available_rect_before_wrap().top(), body.top() + 38.0);
+            }
+        });
     }
 
     #[test]

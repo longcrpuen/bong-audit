@@ -100,6 +100,8 @@ const QUICK_PICKS_LIMIT: usize = 20;
 const RECENT_MORPH_PAD: f32 = 10.0;
 const RECENT_ROW_GAP: f32 = 14.0;
 const RECENT_PAGE_DURATION: f32 = 0.28;
+const BENTO_HEADER_H: f32 = 26.0;
+const QUEUE_TRACE_FADE: SpringSpec = SpringSpec::new(60.0, SLOW_EFFECTS.damping_ratio);
 
 #[inline]
 fn seeded_recent_hover_shape(index: usize, seed: u64) -> M3eShapeKind {
@@ -1709,7 +1711,7 @@ impl Default for BentoState {
             up_next_wave_phase: 0.0,
             up_next_burst_progress: 0.0,
             up_next_burst_charge: 0.0,
-            up_next_trace_alpha: Spring1D::new(0.0, SLOW_EFFECTS),
+            up_next_trace_alpha: Spring1D::new(0.0, QUEUE_TRACE_FADE),
             up_next_keyboard_held: false,
             up_next_pointer_held: false,
             up_next_trace_active: false,
@@ -1785,7 +1787,8 @@ impl BentoState {
         }
         const CHASE_SECS: f32 = 0.56;
         const ORBIT_SPEED: f32 = 0.62;
-        const TAP_FOLLOW_SECS: f32 = 0.44;
+        const TAP_FOLLOW_SECS: f32 = 0.58;
+        const FADE_START: f32 = 0.45;
         const BURST_MIN_CHARGE: f32 = 0.08;
 
         let mut step_dt = dt.clamp(0.0, 0.05);
@@ -1840,9 +1843,9 @@ impl BentoState {
         let orbit_delta = follow_dt * ORBIT_SPEED * (1.0 - mean_progress);
         self.up_next_orbit_phase = (self.up_next_orbit_phase + orbit_delta).rem_euclid(1.0);
 
-        if time >= 0.40 {
+        if time >= FADE_START {
             self.up_next_trace_alpha.set_target(0.0);
-            let fade_dt = step_dt - (0.40 - old_time).max(0.0) * TAP_FOLLOW_SECS;
+            let fade_dt = step_dt - (FADE_START - old_time).max(0.0) * TAP_FOLLOW_SECS;
             let fading = self.up_next_trace_alpha.step(fade_dt.max(0.0));
             if time >= 1.0 && !fading {
                 self.reset_up_next_trace();
@@ -3772,7 +3775,7 @@ fn render_recent_recommended_card(
 
     let radius = f32::from(card_r.nw);
     let inner = card_rect.shrink2(vec2(
-        optical_safe_pad_x(radius) + 2.0,
+        optical_safe_pad_x(radius),
         optical_safe_pad_y(radius).max(16.0),
     ));
     let picks = collect_recent_and_recommended(input.history, input.home_feed, input.liked_tracks);
@@ -3785,7 +3788,7 @@ fn render_recent_recommended_card(
         |ui| {
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
 
-            let hdr_h = 26.0;
+            let hdr_h = BENTO_HEADER_H;
             let (hdr_rect, _) = ui.allocate_exact_size(vec2(inner.width(), hdr_h), Sense::empty());
             let show_arrows = !picks.is_empty() && inner.width() >= 220.0;
             let arrows_w = if show_arrows { 62.0 } else { 0.0 };
@@ -3801,7 +3804,7 @@ fn render_recent_recommended_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(m3e_text(input.lang, M3eTextKey::RecentAndRecommended))
-                                .font(font_semibold(ui.ctx(), 15.5))
+                                .font(font_semibold(ui.ctx(), 14.5))
                                 .color(card_fg),
                         )
                         .truncate()
@@ -4095,10 +4098,10 @@ fn render_queue_card(
     let radius = f32::from(card_r.nw);
     let pad_x = optical_safe_pad_x(radius);
     let pad_y = optical_safe_pad_y(radius);
-    const LIST_FRAME_PAD: f32 = 10.0;
+    const LIST_HEADER_GAP: f32 = 10.0;
     let inner = Rect::from_min_max(
         pos2(card_rect.left() + pad_x, card_rect.top() + pad_y.max(14.0)),
-        pos2(card_rect.right() - pad_x, card_rect.bottom() - LIST_FRAME_PAD),
+        pos2(card_rect.right() - pad_x, card_rect.bottom() - pad_y.max(12.0)),
     );
     ui.scope_builder(
         UiBuilder::new().id_salt("m3e_v8_queue_inner").max_rect(inner),
@@ -4158,7 +4161,7 @@ fn render_queue_card(
                 bento.queue_tab = tab;
             }
 
-            ui.add_space(LIST_FRAME_PAD);
+            ui.add_space(LIST_HEADER_GAP);
 
             match bento.queue_tab {
                 QueueTab::UpNext => render_up_next_list(ui, input, card_fill, out),
@@ -4592,7 +4595,9 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
-const HEATMAP_MIN_CELL_PX: f32 = 13.0;
+const HEATMAP_FIT_MIN_CELL_PX: f32 = 6.0;
+const HEATMAP_HSCROLL_MIN_CELL_PX: f32 = 13.0;
+const HEATMAP_MAX_CELL_PX: f32 = 56.0;
 const HEATMAP_RANGES: [(HeatmapRange, &str); 3] = [
     (HeatmapRange::W4, "4W"),
     (HeatmapRange::W8, "8W"),
@@ -4606,10 +4611,20 @@ fn heatmap_grid_metrics(avail_w: f32, avail_h: f32, range: HeatmapRange) -> (Vec
         HeatmapRange::W8 => 8,
         HeatmapRange::W16 => 16,
     };
-    let gap = (avail_h * 0.025).clamp(2.0, 4.0);
-    let cell_h = ((avail_h - 6.0 * gap) / 7.0).clamp(HEATMAP_MIN_CELL_PX, 56.0);
-    let cell_w = ((avail_w - (weeks - 1) as f32 * gap) / weeks as f32).clamp(HEATMAP_MIN_CELL_PX, 56.0);
-    (vec2(cell_w, cell_h), gap, weeks)
+    let gap = (avail_h * 0.03).clamp(2.0, 4.0);
+    let vertical_fit = ((avail_h - 6.0 * gap) / 7.0).max(0.0);
+    // Below 54 px, reduce the floor to preserve all seven rows.
+    let max_side_h = vertical_fit.clamp(
+        HEATMAP_FIT_MIN_CELL_PX.min(vertical_fit),
+        HEATMAP_MAX_CELL_PX,
+    );
+    let max_side_w = ((avail_w - (weeks - 1) as f32 * gap) / weeks as f32)
+        .clamp(HEATMAP_HSCROLL_MIN_CELL_PX, HEATMAP_MAX_CELL_PX);
+    let mut side = max_side_h.min(max_side_w);
+    if 7.0 * side + 6.0 * gap > avail_h && side > 0.0 {
+        side = side.next_down();
+    }
+    (Vec2::splat(side), gap, weeks)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4637,14 +4652,14 @@ fn paint_heatmap_header(
     let pill_h = badge_g.size().y + 4.0;
     let badge_w = badge_g.size().x + 12.0;
     let range_gap = 3.0;
-    let range_w = (available - 6.0 * range_gap).clamp(0.0, 102.0);
-    let separate_row = available < 180.0 || (available < badge_w + range_w + 80.0
-        && ui.available_height() >= 164.0);
+    let range_w = (available - 2.0 * range_gap).clamp(0.0, 102.0);
+    let separate_row = (available < 180.0 && ui.available_height() >= 112.0)
+        || (available < badge_w + range_w + 80.0 && ui.available_height() >= 164.0);
     let badge_fits = available >= badge_w + 56.0 + if separate_row { 0.0 } else { range_w };
     let pill_w = if badge_fits { badge_w } else { 0.0 };
     let badge_inset = if separate_row { 0.0 } else { range_w + 8.0 };
     let avail_title_w = (available - pill_w - badge_inset - 8.0).max(0.0);
-    let (header, _) = ui.allocate_exact_size(vec2(width, pill_h.max(20.0)), Sense::hover());
+    let (header, _) = ui.allocate_exact_size(vec2(width, BENTO_HEADER_H), Sense::hover());
     let title_rect =
         Rect::from_min_size(header.min, vec2(avail_title_w.min(width), header.height()));
     let title = if avail_title_w < 120.0 {
@@ -4665,7 +4680,7 @@ fn paint_heatmap_header(
     title_ui.add(
         egui::Label::new(
             RichText::new(title)
-                .font(font_semibold(ui.ctx(), 14.0))
+                .font(font_semibold(ui.ctx(), 14.5))
                 .color(card_fg),
         )
         .truncate()
@@ -4720,6 +4735,57 @@ fn paint_heatmap_header(
         if response.clicked() {
             *range = value;
         }
+    }
+}
+
+fn paint_heatmap_insights<'a>(
+    ui: &Ui,
+    rect: Rect,
+    radius: f32,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    window: impl Iterator<Item = &'a DailyListeningStat>,
+) {
+    let mut total_seconds = 0_u64;
+    let mut active_days = 0;
+    let mut peak: Option<&DailyListeningStat> = None;
+    for day in window.filter(|day| day.play_seconds > 0) {
+        total_seconds = total_seconds.saturating_add(day.play_seconds);
+        active_days += 1;
+        if peak.is_none_or(|previous| {
+            (day.play_seconds, &day.date_ymd) > (previous.play_seconds, &previous.date_ymd)
+        }) {
+            peak = Some(day);
+        }
+    }
+    let elapsed = format_stat_duration_parts(total_seconds, lang)
+        .into_iter()
+        .map(|(number, unit)| format!("{number}{unit}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let peak_day = peak
+        .and_then(|day| day.date_ymd.get(5..))
+        .unwrap_or("—")
+        .to_owned();
+    let metrics = [
+        (crate::ui::i18n::tr(lang, "Đã nghe", "Listened"), elapsed),
+        (crate::ui::i18n::tr(lang, "Ngày nghe", "Active days"), active_days.to_string()),
+        (crate::ui::i18n::tr(lang, "Cao nhất", "Peak day"), peak_day),
+    ];
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let rounding = super::controls::concentric_corner_radius(radius, optical_safe_pad_x(radius));
+    painter.rect_filled(rect, rounding, palette.surface_container_high);
+    let content = rect.shrink2(vec2(8.0, 3.0));
+    let row_h = (content.height() / 3.0).min(24.0);
+    for (index, (label, value)) in metrics.into_iter().enumerate() {
+        let y = content.center().y + (index as f32 - 1.0) * row_h;
+        let value = painter.layout_no_wrap(value, font_semibold(ui.ctx(), 11.0), palette.on_surface);
+        let label = painter.layout_job(single_line_job(
+            label, font_medium(ui.ctx(), 10.5), palette.on_surface_variant,
+            (content.width() - value.size().x - 4.0).max(1.0),
+        ));
+        painter.galley(pos2(content.left(), y - label.size().y * 0.5), label, palette.on_surface_variant);
+        painter.galley(pos2(content.right() - value.size().x, y - value.size().y * 0.5), value, palette.on_surface);
     }
 }
 
@@ -4823,13 +4889,57 @@ fn render_heatmap_widget(
             let content_w = weeks as f32 * cell_size.x + (weeks - 1) as f32 * cell_gap;
             let content_h = 7.0 * cell_size.y + 6.0 * cell_gap;
 
+            let grid_top = avail_rect.top() + (avail_rect.height() - content_h).max(0.0) * 0.5;
+            let mut grid_left = avail_rect.left();
+            let spare_w = avail_rect.width() - content_w;
+            if cell_size.y >= 10.0 && spare_w >= 24.0 {
+                let labels = match input.lang {
+                    AppLanguage::Vi => ["CN", "T2", "T3", "T4", "T5", "T6", "T7"],
+                    AppLanguage::En => ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"],
+                };
+                for (row, label) in labels.into_iter().enumerate() {
+                    let y = grid_top + row as f32 * (cell_size.y + cell_gap) + cell_size.y * 0.5;
+                    ui.painter().text(
+                        pos2(grid_left + 8.0, y), egui::Align2::CENTER_CENTER,
+                        label, font_medium(ui.ctx(), 10.0), card_fg,
+                    );
+                }
+                grid_left += 20.0;
+            }
+
+            let grid_right = (grid_left + content_w).min(avail_rect.right());
+            let insight_left = grid_right + 8.0;
+            let insight_w = avail_rect.right() - insight_left;
+            if insight_w >= 124.0 {
+                let first_date = offset_ymd(&today_str, -(today_idx as i64)).unwrap_or_else(|| today_str.clone());
+                let window = input.listening_stats.days.iter().filter(|day| {
+                    first_date <= day.date_ymd && day.date_ymd <= today_str
+                });
+                paint_heatmap_insights(
+                    ui,
+                    Rect::from_min_size(pos2(insight_left, grid_top), vec2(insight_w.min(208.0), content_h)),
+                    radius,
+                    palette,
+                    input.lang,
+                    window,
+                );
+            }
+
+            let viewport = Rect::from_min_max(
+                pos2(grid_left, grid_top), pos2(grid_right, grid_top + content_h),
+            );
+            let mut grid_ui = ui.new_child(
+                UiBuilder::new().id_salt("heatmap_grid").max_rect(viewport),
+            );
+            grid_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
+            grid_ui.spacing_mut().scroll.floating = true;
             egui::ScrollArea::horizontal()
                 .id_salt("bento_heatmap_hscroll")
                 .stick_to_right(true)
                 .auto_shrink([false, false])
-                .max_width(avail_rect.width())
-                .max_height(avail_rect.height())
-                .show(ui, |ui| {
+                .max_width(viewport.width())
+                .max_height(viewport.height())
+                .show(&mut grid_ui, |ui| {
                     let (grid_rect, _) =
                         ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
                     for w in 0..weeks {
@@ -5003,7 +5113,7 @@ fn stats_grid_dims(layout_rect: Rect, card_r: CornerRadius) -> (usize, usize) {
     let radius = f32::from(card_r.nw);
     let inner = layout_rect.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
     let avail_w = inner.width().max(1.0);
-    let avail_h = (inner.height() - 26.0).max(1.0);
+    let avail_h = (inner.height() - BENTO_HEADER_H - 6.0).max(1.0);
     if (avail_w >= 420.0 && avail_h < 150.0) || avail_w / avail_h >= 2.8 {
         (4_usize, 1_usize)
     } else if avail_h / avail_w >= 1.5 || (avail_w < 126.0 && avail_h >= 136.0) {
@@ -5046,7 +5156,7 @@ fn render_stats_widget(
             ui.set_clip_rect(inner.intersect(ui.clip_rect()));
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.allocate_ui_with_layout(
-                vec2((inner.width() - edit_inset).max(60.0), 20.0),
+                vec2((inner.width() - edit_inset).max(60.0), BENTO_HEADER_H),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.add(
@@ -5327,6 +5437,38 @@ fn paint_clock_emblem(
     painter.add(Shape::mesh(glyph.mesh(|p| center + p.to_vec2() * radius, &[], ink)));
 }
 
+fn clock_line_pad(fill: Option<Color32>) -> Vec2 {
+    if fill.is_some() { vec2(8.0, 3.0) } else { Vec2::ZERO }
+}
+
+fn paint_clock_chrome_line(
+    painter: &egui::Painter,
+    anchor: egui::Pos2,
+    align: egui::Align2,
+    galley: std::sync::Arc<egui::Galley>,
+    fg: Color32,
+    fill: Option<Color32>,
+) -> Rect {
+    let pad = clock_line_pad(fill);
+    let mesh = galley.mesh_bounds;
+    let (left_bearing, ink_width) = if mesh.is_positive() {
+        (mesh.left(), mesh.width())
+    } else {
+        (0.0, galley.size().x)
+    };
+    let line_h = if fill.is_some() {
+        galley.size().y
+    } else {
+        galley.size().y.max(mesh.bottom())
+    };
+    let rect = align.anchor_size(anchor, vec2(ink_width, line_h) + 2.0 * pad);
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, rect.height() * 0.5, fill);
+    }
+    painter.galley(rect.min + pad - vec2(left_bearing, 0.0), galley, fg);
+    rect
+}
+
 fn paint_clock_date(
     painter: &egui::Painter,
     header: Rect,
@@ -5337,28 +5479,12 @@ fn paint_clock_date(
     if header.width() < 32.0 {
         return;
     }
-    let text_pad = if inks.date_pill_bg.is_some() { 8.0 } else { 0.0 };
     let font = font_medium(painter.ctx(), font_size);
-    let text_width = header.width() - text_pad * 2.0;
-    let galley = painter.layout_no_wrap(date.to_owned(), font.clone(), inks.date_fg);
-    let galley = if galley.size().x <= text_width + 0.01 {
-        galley
-    } else {
-        painter.layout_job(single_line_job(date, font, inks.date_fg, text_width))
-    };
-    if let Some(pill_bg) = inks.date_pill_bg {
-        let pill_h = (galley.size().y + 8.0).min(header.height());
-        let pill_w = (galley.size().x + text_pad * 2.0).min(header.width());
-        let pill = Rect::from_min_size(
-            pos2(header.left(), header.center().y - pill_h * 0.5),
-            vec2(pill_w, pill_h),
-        );
-        painter.rect_filled(pill, pill_h * 0.5, pill_bg);
-    }
-    painter.galley(
-        pos2(header.left() + text_pad, header.center().y - galley.size().y * 0.5),
-        galley,
-        inks.date_fg,
+    let text_width = header.width() - 2.0 * clock_line_pad(inks.date_pill_bg).x;
+    let galley = painter.layout_job(single_line_job(date, font, inks.date_fg, text_width));
+    paint_clock_chrome_line(
+        painter, header.left_center(), egui::Align2::LEFT_CENTER,
+        galley, inks.date_fg, inks.date_pill_bg,
     );
 }
 
@@ -5433,11 +5559,11 @@ fn render_clock_widget(
                     m3e_text(input.lang, greeting_key),
                     font_semibold(ui.ctx(), greet_sz),
                     inks.greeting_fg,
-                    right_w.max(20.0),
+                    right_w,
                 ));
 
-                let date_h = date_g.size().y;
-                let greet_h = greeting_g.size().y;
+                let date_h = date_g.size().y.max(date_g.mesh_bounds.bottom());
+                let greet_h = greeting_g.size().y.max(greeting_g.mesh_bounds.bottom());
                 let row_gap = (inner.height() * 0.055).clamp(4.0, 7.0);
                 let stack_h = emblem_r * 2.0 + date_h + greet_h + row_gap * 2.0;
                 let stack_top = (inner.center().y - stack_h * 0.5).max(inner.top());
@@ -5452,15 +5578,15 @@ fn render_clock_widget(
                 );
 
                 let date_y = stack_top + emblem_r * 2.0 + row_gap;
-                painter.galley(
-                    pos2(right_x - date_g.mesh_bounds.left(), date_y), date_g, inks.date_fg,
+                paint_clock_chrome_line(
+                    &painter, pos2(right_x, date_y), egui::Align2::LEFT_TOP,
+                    date_g, inks.date_fg, None,
                 );
 
                 let greet_y = date_y + date_h + row_gap;
-                painter.galley(
-                    pos2(right_x - greeting_g.mesh_bounds.left(), greet_y),
-                    greeting_g,
-                    inks.greeting_fg,
+                paint_clock_chrome_line(
+                    &painter, pos2(right_x, greet_y), egui::Align2::LEFT_TOP,
+                    greeting_g, inks.greeting_fg, None,
                 );
 
                 Rect::from_min_max(inner.min, pos2(inner.left() + left_w, inner.bottom()))
@@ -5495,30 +5621,12 @@ fn render_clock_widget(
                     m3e_text(input.lang, greeting_key),
                     font_semibold(ui.ctx(), greet_sz),
                     inks.greeting_fg,
-                    inner.width().max(20.0),
+                    (inner.width() - 2.0 * clock_line_pad(inks.greeting_pill_bg).x).max(1.0),
                 ));
-                let greeting_h = greeting_g.size().y.max(greeting_g.mesh_bounds.bottom())
-                    + if inks.greeting_pill_bg.is_some() { 4.0 } else { 0.0 };
-                let greeting_top = inner.bottom() - greeting_h;
-                if let Some(pill_bg) = inks.greeting_pill_bg {
-                    let pill_w = (greeting_g.size().x + 14.0).min(inner.width());
-                    let pill_rect = Rect::from_min_size(
-                        pos2(inner.right() - pill_w, greeting_top),
-                        vec2(pill_w, greeting_h),
-                    );
-                    painter.rect_filled(pill_rect, greeting_h * 0.5, pill_bg);
-                    painter.galley(
-                        pos2(pill_rect.left() + 7.0, pill_rect.center().y - greeting_g.size().y * 0.5),
-                        greeting_g,
-                        inks.greeting_fg,
-                    );
-                } else {
-                    painter.galley(
-                        pos2(inner.right() - greeting_g.size().x, greeting_top),
-                        greeting_g,
-                        inks.greeting_fg,
-                    );
-                }
+                let greeting_top = paint_clock_chrome_line(
+                    &painter, inner.right_bottom(), egui::Align2::RIGHT_BOTTOM,
+                    greeting_g, inks.greeting_fg, inks.greeting_pill_bg,
+                ).top();
                 let gap_y = if is_hero { 10.0 } else { 6.0 };
                 let face_top = inner.top() + header_h + gap_y;
                 let center_area = Rect::from_min_max(
@@ -5570,11 +5678,7 @@ fn render_clock_widget(
             TimeOfDay::Night => M3eTextKey::GoodNight,
         };
         let greeting_str = m3e_text(input.lang, greeting_key);
-        let greeting_pad = if inks.greeting_pill_bg.is_some() {
-            14.0
-        } else {
-            0.0
-        };
+        let greeting_pad = 2.0 * clock_line_pad(inks.greeting_pill_bg).x;
         let greeting_max_w = inner.width();
         let greeting_g = painter.layout_job(single_line_job(
             greeting_str,
@@ -5582,31 +5686,16 @@ fn render_clock_widget(
             inks.greeting_fg,
             (greeting_max_w - greeting_pad).max(20.0),
         ));
-        let greeting_h = greeting_g.size().y.max(greeting_g.mesh_bounds.bottom())
-            + if inks.greeting_pill_bg.is_some() { 4.0 } else { 0.0 };
-        let greeting_top = inner.bottom() - greeting_h;
-        if let Some(pill_bg) = inks.greeting_pill_bg {
-            let pill_w = (greeting_g.size().x + 14.0).min(inner.width());
-            let pill_rect = Rect::from_min_size(
-                pos2(inner.left(), greeting_top),
-                vec2(pill_w, greeting_h),
-            );
-            painter.rect_filled(pill_rect, greeting_h * 0.5, pill_bg);
-            painter.galley(
-                pos2(pill_rect.left() + 7.0, pill_rect.center().y - greeting_g.size().y * 0.5),
-                greeting_g,
-                inks.greeting_fg,
-            );
+        let (anchor, align) = if condensed && inks.greeting_pill_bg.is_none() {
+            (inner.right_bottom(), egui::Align2::RIGHT_BOTTOM)
+        } else if frameless && !landscape && inks.greeting_pill_bg.is_none() {
+            (inner.center_bottom(), egui::Align2::CENTER_BOTTOM)
         } else {
-            let gx = if condensed {
-                inner.right() - greeting_g.size().x
-            } else if frameless && !landscape {
-                inner.center().x - greeting_g.size().x * 0.5
-            } else {
-                inner.left()
-            };
-            painter.galley(pos2(gx, greeting_top), greeting_g, inks.greeting_fg);
-        }
+            (inner.left_bottom(), egui::Align2::LEFT_BOTTOM)
+        };
+        let greeting_top = paint_clock_chrome_line(
+            &painter, anchor, align, greeting_g, inks.greeting_fg, inks.greeting_pill_bg,
+        ).top();
 
         let gap_y = if landscape { 4.0 } else { 6.0 };
         let face_top = inner.top() + header_h + gap_y;
@@ -5816,7 +5905,7 @@ fn render_note_widget(
     ui.painter().rect_filled(card_rect, card_r, card_fill);
     let radius = f32::from(card_r.nw);
     let inner = card_rect.shrink2(vec2(
-        optical_safe_pad_x(radius) + 4.0,
+        optical_safe_pad_x(radius),
         optical_safe_pad_y(radius).max(14.0),
     ));
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
@@ -5896,7 +5985,7 @@ fn render_note_widget(
                 card_fg,
                 (header_width - title_reserve).max(0.0),
             ));
-            let header = Rect::from_min_size(inner.min, vec2(header_width, 24.0));
+            let header = Rect::from_min_size(inner.min, vec2(header_width, BENTO_HEADER_H));
             ui.painter().galley(
                 pos2(header.left(), header.center().y - title.size().y * 0.5),
                 title,
@@ -8045,7 +8134,9 @@ mod tests {
         let [recent_header] = recent_headers.as_slice() else {
             panic!("expected one recent carousel heading, got {recent_headers:?}");
         };
-        assert!(recent_rect.shrink2(vec2(28.0 * 0.68, 28.0 * 0.45)).contains_rect(*recent_header));
+        let recent_inner = recent_rect.shrink2(vec2(optical_safe_pad_x(28.0), optical_safe_pad_y(28.0)));
+        assert!(recent_inner.expand(0.5).contains_rect(*recent_header));
+        assert!((recent_header.left() - recent_inner.left()).abs() <= 0.5);
         let rec_hints = find_text_rects(&out.shapes, "Hover to Morph");
         assert!(rec_hints.is_empty(), "Hover to Morph pill must be removed");
 
@@ -9248,13 +9339,17 @@ mod tests {
             assert_eq!(bento.up_next_trace_alpha.value, 1.0);
         }
         assert!(bento.up_next_orbit_phase > at_join + 0.07);
+        for _ in 0..2 {
+            assert!(bento.step_up_next_trace(0.05));
+            assert_eq!(bento.up_next_trace_alpha.value, 1.0);
+        }
         assert!(bento.step_up_next_trace(0.03));
         assert!(bento.up_next_trace_alpha.value < 1.0);
         for _ in 0..5 {
             assert!(bento.step_up_next_trace(0.05));
         }
-        assert!((0.18..0.30).contains(&(bento.up_next_orbit_phase - 0.56 * 0.62)));
-        for _ in 0..12 {
+        assert!((0.21..0.25).contains(&(bento.up_next_orbit_phase - 0.56 * 0.62)));
+        for _ in 0..30 {
             if !bento.step_up_next_trace(0.05) {
                 break;
             }
@@ -9868,15 +9963,12 @@ mod tests {
                     }).unwrap();
                     let pill = out.shapes.iter().find_map(|entry| match &entry.shape {
                         Shape::Rect(rect)
-                            if (date_text.pos.x - rect.rect.left() - 8.0).abs() < 0.01
+                            if (date.left() - rect.rect.left() - 8.0).abs() < 0.01
                                 && rect.rect.contains(date.center()) => Some(rect.rect),
                         _ => None,
                     }).unwrap_or_else(|| panic!("{style:?} missing tight pill around date {date:?}"));
-                    assert!(
-                        pill.height() <= date_text.galley.size().y + 10.0,
-                        "{style:?}: pill {pill:?}, date galley {:?}", date_text.galley.size()
-                    );
-                    assert!((date_text.pos.x - pill.left() - 8.0).abs() < 0.01);
+                    assert!((pill.height() - date_text.galley.size().y - 6.0).abs() < 0.01);
+                    assert!((pill.right() - date.right() - 8.0).abs() < 0.01);
                     if style == ClockStyle::DualChamber && size == vec2(205.0, 175.0) {
                         assert!(!date_text.galley.elided);
                         assert!(date_text.galley.job.sections[0].format.font_id.size >= 13.5);
@@ -10462,22 +10554,40 @@ mod tests {
         let bounds = widget_bounds(WIDGET_HEATMAP);
         assert_eq!((bounds.min_w, bounds.min_h), (2, 2));
         for (range, expected_weeks) in [(HeatmapRange::W4, 4), (HeatmapRange::W8, 8), (HeatmapRange::W16, 16)] {
-            for (w, h) in [(90.0, 60.0), (140.0, 90.0), (420.0, 140.0), (2200.0, 180.0)] {
-                let (cell, _, weeks) = heatmap_grid_metrics(w, h, range);
-                assert!(cell.x >= 13.0 && cell.y >= 13.0);
-                assert_eq!(weeks, expected_weeks);
-            }
-            let (cell, gap, weeks) = heatmap_grid_metrics(30.0, 60.0, range);
-            assert!(weeks as f32 * (cell.x + gap) - gap > 30.0);
+            let (cell, gap, weeks) = heatmap_grid_metrics(30.0, 54.0, range);
+            assert_eq!(cell, Vec2::splat(HEATMAP_FIT_MIN_CELL_PX));
+            assert_eq!(weeks, expected_weeks);
+            assert_eq!(7.0 * cell.y + 6.0 * gap, 54.0);
 
             let config = M3eConfig { heatmap_range: range, ..Default::default() };
             let saved = serde_json::to_string(&config).unwrap();
             assert_eq!(serde_json::from_str::<M3eConfig>(&saved).unwrap().heatmap_range, range);
         }
         assert_eq!(serde_json::from_str::<M3eConfig>("{}").unwrap().heatmap_range, HeatmapRange::W16);
-        for height in [220.0, 320.0, 410.0] {
-            let (cell, gap, _) = heatmap_grid_metrics(420.0, height, HeatmapRange::W16);
-            assert!((7.0 * cell.y + 6.0 * gap - height).abs() < 0.01);
+
+        let (cell, gap, weeks) = heatmap_grid_metrics(140.0, 180.0, HeatmapRange::W16);
+        assert_eq!(cell, Vec2::splat(HEATMAP_HSCROLL_MIN_CELL_PX));
+        assert!(weeks as f32 * cell.x + (weeks - 1) as f32 * gap > 140.0);
+    }
+
+    #[test]
+    fn heatmap_cells_are_square_with_all_seven_rows_at_desktop_sizes() {
+        let heatmap = placement(WIDGET_HEATMAP, 0, 0, 6, 2);
+        let radius = 28.0;
+        for (w, h) in [(1280.0, 720.0), (1280.0, 800.0), (1440.0, 900.0)] {
+            let canvas = Rect::from_min_max(
+                pos2(BENTO_OUTER_MARGIN_X, super::super::shell::TOP_BAR_H + BENTO_OUTER_MARGIN_Y),
+                pos2(w - BENTO_OUTER_MARGIN_X, h - super::super::shell::SHARED_PLAYER_BAR_H - BENTO_OUTER_MARGIN_Y),
+            );
+            let inner_size = grid_cell_rect(canvas, &heatmap).size()
+                - 2.0 * vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius));
+            let avail_h = inner_size.y - BENTO_HEADER_H - 6.0 - 3.0;
+            assert!(avail_h >= 54.0);
+            for (range, _) in HEATMAP_RANGES {
+                let (cell, gap, _) = heatmap_grid_metrics(inner_size.x, avail_h, range);
+                assert_eq!(cell.x, cell.y, "{range:?} at {w}x{h}");
+                assert!(7.0 * cell.y + 6.0 * gap <= avail_h, "{range:?} at {w}x{h}");
+            }
         }
     }
 
