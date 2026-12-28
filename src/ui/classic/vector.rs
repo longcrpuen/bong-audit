@@ -14,6 +14,8 @@ use crate::ui::classic::preset::{PresetId, VectorIcon};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKey {
     Gear,
+    Equalizer,
+    Keyboard,
     SpeakerMuted,
     SpeakerLow,
     SpeakerHigh,
@@ -73,12 +75,14 @@ pub enum IconKey {
 
 #[cfg(test)]
 impl IconKey {
-    pub const ALL_CORE: [IconKey; 37] = [
+    pub const ALL_CORE: [IconKey; 39] = [
         Self::Home,
         Self::Explore,
         Self::Feed,
         Self::Library,
         Self::Gear,
+        Self::Equalizer,
+        Self::Keyboard,
         Self::Search,
         Self::Hamburger,
         Self::Reload,
@@ -405,9 +409,19 @@ const ICON_MAXIMIZE_WINDOW: [VectorIcon; 1] = [
     stroke24("M 6 4.5 H 18 Q 19.5 4.5 19.5 6 V 18 Q 19.5 19.5 18 19.5 H 6 Q 4.5 19.5 4.5 18 V 6 Q 4.5 4.5 6 4.5 Z", 1.8),
 ];
 
+const ICON_EQUALIZER: [VectorIcon; 1] = [
+    stroke24("M 5 20 V 10 M 12 20 V 4 M 19 20 V 13", 2.6),
+];
+const ICON_KEYBOARD: [VectorIcon; 2] = [
+    stroke24("M 4 5 H 20 Q 22 5 22 7 V 17 Q 22 19 20 19 H 4 Q 2 19 2 17 V 7 Q 2 5 4 5 Z", 1.8),
+    stroke24("M 6 9 H 6.1 M 10 9 H 10.1 M 14 9 H 14.1 M 18 9 H 18.1 M 6 13 H 6.1 M 10 13 H 14 M 18 13 H 18.1", 1.9),
+];
+
 fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
         IconKey::Gear => &ICON_GEAR,
+        IconKey::Equalizer => &ICON_EQUALIZER,
+        IconKey::Keyboard => &ICON_KEYBOARD,
         IconKey::SpeakerMuted => &ICON_SPEAKER_MUTED,
         IconKey::SpeakerLow => &ICON_SPEAKER_LOW,
         IconKey::SpeakerHigh => &ICON_SPEAKER_HIGH,

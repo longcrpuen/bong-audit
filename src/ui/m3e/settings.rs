@@ -93,10 +93,10 @@ enum StudioModule {
 impl StudioModule {
     fn options(lang: AppLanguage) -> [(Self, &'static str); 4] {
         [
-            (Self::ColorTheme, tr(lang, "Màu sắc & Chủ đề", "Color & Theme")),
-            (Self::BackdropDecor, tr(lang, "Nền & Trang trí", "Backdrop & Decor")),
-            (Self::TypeClockMotion, tr(lang, "Chữ, Đồng hồ & Chuyển động", "Type, Clock & Motion")),
-            (Self::CanvasPersonal, tr(lang, "Bố cục & Cá nhân hóa", "Canvas & Personal")),
+            (Self::ColorTheme, tr(lang, "Màu sắc", "Color")),
+            (Self::BackdropDecor, tr(lang, "Nền", "Backdrop")),
+            (Self::TypeClockMotion, tr(lang, "Đồng hồ", "Clock")),
+            (Self::CanvasPersonal, tr(lang, "Bố cục", "Canvas")),
         ]
     }
 
@@ -152,6 +152,7 @@ pub struct M3eSettingsDrawerState {
     edit_mode_switch: ExpressiveSwitchState,
     wallpaper_switch: ExpressiveSwitchState,
     studio_module: StudioModule,
+    studio_sub_spring: Spring1D,
     pub arrive_epoch: u64,
     pub reset_scroll_next_frame: bool,
     pub recording_hotkey: Option<bong::config::HotkeyAction>,
@@ -209,6 +210,7 @@ impl Default for M3eSettingsDrawerState {
             edit_mode_switch: ExpressiveSwitchState::default(),
             wallpaper_switch: ExpressiveSwitchState::default(),
             studio_module: StudioModule::default(),
+            studio_sub_spring: Spring1D::new(1.0, PANEL_SLIDE),
             arrive_epoch: 0,
             reset_scroll_next_frame: false,
             recording_hotkey: None,
@@ -754,6 +756,13 @@ pub fn render_m3e_full_settings_view(
     }
 
     let desktop = ui.available_width() >= 880.0;
+    let studio_target = f32::from(drawer_state.active_tab == M3eSettingsTab::Studio);
+    if desktop {
+        drawer_state.studio_sub_spring.set_target(studio_target);
+        out.needs_repaint |= drawer_state.studio_sub_spring.step(ui.input(|i| i.stable_dt));
+    } else {
+        drawer_state.studio_sub_spring.snap(studio_target);
+    }
     let mut render_content =
         |ui: &mut Ui, state: &mut M3eSettingsDrawerState, out: &mut M3eSettingsOutput| {
             render_full_settings_content(
@@ -877,22 +886,31 @@ fn render_settings_rail(
     lang: AppLanguage,
 ) {
     const WIDTH: f32 = 196.0;
-    const PAD: i8 = 8;
+    const PAD: Margin = Margin {
+        left: 14,
+        right: 14,
+        top: 20,
+        bottom: 16,
+    };
     let height = ui.available_height();
     ui.allocate_ui_with_layout(vec2(WIDTH, height), Layout::top_down(Align::LEFT), |ui| {
         ui.set_width(WIDTH);
         Frame::new()
             .fill(palette.surface_container_low)
             .corner_radius(18.0)
-            .inner_margin(Margin::same(PAD))
+            .inner_margin(PAD)
             .show(ui, |ui| {
-                ui.set_width(WIDTH - 2.0 * f32::from(PAD));
-                ui.set_min_height((height - 2.0 * f32::from(PAD)).max(0.0));
-                ui.label(
-                    RichText::new(tr(lang, "Cài đặt", "Settings"))
-                        .font(fonts::font_display_round(ui.ctx(), 16.0))
-                        .color(palette.on_surface),
-                );
+                ui.set_width(WIDTH - f32::from(PAD.left) - f32::from(PAD.right));
+                ui.set_min_height((height - f32::from(PAD.top) - f32::from(PAD.bottom)).max(0.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(tr(lang, "Cài đặt", "Settings"))
+                            .font(fonts::font_display_round(ui.ctx(), 16.0))
+                            .color(palette.on_surface),
+                    );
+                });
                 ui.add_space(6.0);
                 let scroll = egui::ScrollArea::vertical()
                     .id_salt("m3e_settings_rail")
@@ -908,7 +926,8 @@ fn render_settings_rail(
                     palette.surface_container_low,
                     5.0,
                     scroll.state.offset.y > 1.0,
-                    scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
+                    scroll.state.offset.y + scroll.inner_rect.height()
+                        < scroll.content_size.y - 1.0,
                 );
             });
     });
@@ -922,46 +941,44 @@ fn render_settings_navigation(
     rail: bool,
 ) {
     let tabs = [
-        (M3eSettingsTab::Studio, "M3E Studio"),
-        (M3eSettingsTab::Audio, tr(lang, "Âm thanh", "Audio")),
-        (M3eSettingsTab::Equalizer, "Equalizer"),
-        (M3eSettingsTab::System, tr(lang, "Hệ thống", "System")),
-        (M3eSettingsTab::Shortcuts, tr(lang, "Phím tắt", "Shortcuts")),
+        (M3eSettingsTab::Studio, "M3E Studio", IconKey::Tune),
+        (
+            M3eSettingsTab::Audio,
+            tr(lang, "Âm thanh", "Audio"),
+            IconKey::MusicNote,
+        ),
+        (M3eSettingsTab::Equalizer, "Equalizer", IconKey::Equalizer),
+        (
+            M3eSettingsTab::System,
+            tr(lang, "Hệ thống", "System"),
+            IconKey::Gear,
+        ),
+        (
+            M3eSettingsTab::Shortcuts,
+            tr(lang, "Phím tắt", "Shortcuts"),
+            IconKey::Keyboard,
+        ),
     ];
     let modules = StudioModule::options(lang);
     let previous = (state.active_tab, state.studio_module);
     if rail {
-        for (tab, label) in tabs {
+        for (tab, label, icon) in tabs {
             if settings_nav_pill(
                 ui,
                 palette,
                 label,
                 state.active_tab == tab,
                 vec2(ui.available_width(), 34.0),
-                true,
+                SettingsNavItem::Primary(icon),
             ) {
                 state.active_tab = tab;
             }
-            if tab == M3eSettingsTab::Studio && state.active_tab == tab {
-                for (module, label) in modules {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(14.0);
-                        if settings_nav_pill(
-                            ui,
-                            palette,
-                            label,
-                            state.studio_module == module,
-                            vec2(ui.available_width(), 30.0),
-                            true,
-                        ) {
-                            state.studio_module = module;
-                        }
-                    });
-                }
+            if tab == M3eSettingsTab::Studio {
+                render_studio_submodules(ui, state, palette, modules);
             }
         }
     } else {
+        let tabs = tabs.map(|(tab, label, _)| (tab, label));
         if let Some(tab) = settings_nav_row(ui, palette, tabs, state.active_tab, 32.0) {
             state.active_tab = tab;
         }
@@ -973,10 +990,73 @@ fn render_settings_navigation(
         }
     }
     if previous != (state.active_tab, state.studio_module) {
+        state
+            .studio_sub_spring
+            .set_target(f32::from(state.active_tab == M3eSettingsTab::Studio));
         state.arrive_epoch = state.arrive_epoch.wrapping_add(1);
         state.reset_scroll_next_frame = true;
         ui.ctx().request_repaint();
     }
+}
+
+fn render_studio_submodules(
+    ui: &mut Ui,
+    state: &mut M3eSettingsDrawerState,
+    palette: &M3ePalette,
+    modules: [(StudioModule, &str); 4],
+) {
+    const HEIGHT: f32 = 30.0;
+    const INDENT: f32 = 14.0;
+    let t = state.studio_sub_spring.value.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return;
+    }
+    let full_height = 4.0 * HEIGHT + 3.0 * ui.spacing().item_spacing.y;
+    let width = ui.available_width();
+    let (visible, _) = ui.allocate_exact_size(vec2(width, t * full_height), Sense::empty());
+    let clip = ui.clip_rect().intersect(visible);
+    if !clip.is_positive() {
+        return;
+    }
+    ui.painter().with_clip_rect(clip).rect_filled(
+        Rect::from_min_size(visible.min + vec2(5.0, 0.0), vec2(2.0, visible.height())),
+        1.0,
+        unorm_tint(palette.outline_variant, t),
+    );
+    let rows = Rect::from_min_size(
+        visible.min + vec2(INDENT, 0.0),
+        vec2(width - INDENT, full_height),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("m3e_settings_studio_submodules")
+            .max_rect(rows)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    child.set_clip_rect(clip);
+    if state.active_tab != M3eSettingsTab::Studio {
+        child.disable();
+    }
+    child.set_opacity(t);
+    for (module, label) in modules {
+        if settings_nav_pill(
+            &mut child,
+            palette,
+            label,
+            state.studio_module == module,
+            vec2(rows.width(), HEIGHT),
+            SettingsNavItem::Submodule,
+        ) {
+            state.studio_module = module;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SettingsNavItem {
+    Strip,
+    Primary(IconKey),
+    Submodule,
 }
 
 fn settings_nav_row<T: Copy + Eq, const N: usize>(
@@ -1008,7 +1088,7 @@ fn settings_nav_row<T: Copy + Eq, const N: usize>(
                 label,
                 value == active,
                 vec2(width, height),
-                false,
+                SettingsNavItem::Strip,
             ) {
                 picked = Some(value);
             }
@@ -1024,7 +1104,7 @@ fn settings_nav_pill(
     label: &str,
     active: bool,
     size: Vec2,
-    left_aligned: bool,
+    item: SettingsNavItem,
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
     let response = ui
@@ -1033,29 +1113,53 @@ fn settings_nav_pill(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
     });
+    let state_alpha = m3e_state_layer_alpha(&response);
     let (fill, ink) = if active {
-        (palette.primary_container, palette.on_primary_container)
+        let (fill, ink) = if matches!(item, SettingsNavItem::Submodule) {
+            (palette.primary, palette.on_primary)
+        } else {
+            (palette.primary_container, palette.on_primary_container)
+        };
+        (mix_rgb(fill, ink, state_alpha), ink)
+    } else if matches!(item, SettingsNavItem::Strip) {
+        (
+            mix_rgb(palette.surface_container, palette.on_surface, state_alpha),
+            palette.on_surface,
+        )
     } else {
-        (palette.surface_container, palette.on_surface)
+        (
+            unorm_tint(palette.on_surface, state_alpha),
+            palette.on_surface,
+        )
     };
     let painter = ui.painter();
     if ui.is_rect_visible(rect) {
-        painter.rect_filled(
-            rect,
-            rect.height() * 0.5,
-            mix_rgb(fill, ink, m3e_state_layer_alpha(&response)),
-        );
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, rect.height() * 0.5, fill);
+        }
+        let text_inset = if let SettingsNavItem::Primary(icon) = item {
+            vector::paint_icon(
+                painter,
+                icon,
+                pos2(rect.left() + 19.0, rect.center().y),
+                18.0,
+                ink,
+            );
+            36.0
+        } else {
+            8.0
+        };
         let mut font = font_medium(ui.ctx(), 12.5);
         let mut text = painter.layout_no_wrap(label.to_owned(), font.clone(), ink);
-        let text_width = (rect.width() - 16.0).max(1.0);
+        let text_width = (rect.width() - text_inset - 8.0).max(1.0);
         if text.size().x > text_width {
             font.size *= text_width / text.size().x;
             text = painter.layout_no_wrap(label.to_owned(), font, ink);
         }
-        let x = if left_aligned {
-            rect.left() + 8.0
-        } else {
+        let x = if matches!(item, SettingsNavItem::Strip) {
             rect.center().x - text.size().x * 0.5
+        } else {
+            rect.left() + text_inset
         };
         painter.with_clip_rect(rect).galley(
             pos2(x, rect.center().y - text.size().y * 0.5),
@@ -4536,7 +4640,7 @@ mod tests {
                 "obsolete backdrop control {obsolete:?} must be removed"
             );
         }
-        assert!(rendered.contains("Color & Theme"));
+        assert!(rendered.contains("Color"));
         assert!(rendered.contains("Contrast"));
         assert!(rendered.contains("Sample wallpaper error"));
     }
@@ -5157,7 +5261,18 @@ mod tests {
                             .chain(&modules)
                             .all(|rect| rail.contains_rect(*rect))
                     );
-                    assert!(modules[0].left() >= primary[0].left() + 14.0);
+
+                    let active_pill = |fill, height| {
+                        frame.shapes.iter().find_map(|entry| match &entry.shape {
+                            Shape::Rect(rect) if rail.contains_rect(rect.rect)
+                                && rect.fill == fill && rect.rect.height() == height => Some(rect.rect),
+                            _ => None,
+                        }).expect("active rail pill")
+                    };
+                    let studio_pill = active_pill(palette.primary_container, 34.0);
+                    let module_pill = active_pill(palette.primary, 30.0);
+                    assert_eq!(module_pill.left() - studio_pill.left(), 14.0);
+                    assert_eq!(primary[0].left() - studio_pill.left(), 36.0);
                     assert!(
                         modules[0].top() > primary[0].bottom()
                             && primary[1].top() > modules[3].bottom()
@@ -5394,14 +5509,14 @@ mod tests {
 
         let mut studio_shapes = color_shapes;
         for (module, label, group_labels) in [
-            (StudioModule::BackdropDecor, "Backdrop & Decor", &[
+            (StudioModule::BackdropDecor, "Backdrop", &[
                 "Block Decor Shapes", "Focus View Background", "Mini Player Background",
                 "Listening Stats Decor", "Sync Random", "Randomize Backdrop", "Randomize Decor", "Reset",
             ][..]),
-            (StudioModule::TypeClockMotion, "Type, Clock & Motion", &[
+            (StudioModule::TypeClockMotion, "Clock", &[
                 "Font Pairing", "Clock Style", "Clock Font Preference", "Card Corner Radius", "Motion",
             ][..]),
-            (StudioModule::CanvasPersonal, "Canvas & Personal", &[
+            (StudioModule::CanvasPersonal, "Canvas", &[
                 "Canvas Widgets (Pin / Hide)", "Enable Edit & Pin Mode", "Personalization", "Player Bar & Typography",
             ][..]),
         ] {
@@ -5430,7 +5545,9 @@ mod tests {
             assert_eq!(text.matches("Sync Random").count(), usize::from(module == StudioModule::BackdropDecor));
             assert_eq!(text.matches("Clock Font Preference").count(), usize::from(module == StudioModule::TypeClockMotion));
         }
-        // Switch -> Audio
+        // Switch to Audio and catch the accordion mid-collapse.
+        let shortcuts_open = find_text(&studio_shapes, "Shortcuts").unwrap().center().y;
+        assert_eq!(h.drawer_state.studio_sub_spring.spec, PANEL_SLIDE);
         let _ = h.click_at(
             &ctx,
             screen,
@@ -5438,7 +5555,16 @@ mod tests {
             find_text(&studio_shapes, "Audio").expect("Audio tab").center(),
         );
         assert_eq!(h.drawer_state.active_tab, M3eSettingsTab::Audio);
+        let (midway_shapes, midway_out, _) = h.step_frame(&ctx, screen, &palette, Vec::new());
+        assert!(midway_out.needs_repaint);
+        let reveal = h.drawer_state.studio_sub_spring.value;
+        assert!(reveal > 0.0 && reveal < 1.0);
+        let shortcuts_midway = find_text(&midway_shapes, "Shortcuts").unwrap().center().y;
         let audio_shapes = h.settle(&ctx, screen, &palette, "Playback & Crossfade");
+        let shortcuts_closed = find_text(&audio_shapes, "Shortcuts").unwrap().center().y;
+        assert!(shortcuts_closed < shortcuts_midway && shortcuts_midway < shortcuts_open);
+        assert_eq!(h.drawer_state.studio_sub_spring.value, 0.0);
+        assert!(!h.drawer_state.studio_sub_spring.step(0.016));
 
         // Switch -> Equalizer
         let _ = h.click_at(

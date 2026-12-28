@@ -1,6 +1,6 @@
 //! Material 3 Expressive (M3E) Focus View & shared Up Next queue body (Wave UI-2a / UI-2b).
 //!
-//! - Top Bar (`v` collapse, draggable titlebar, subtle Studio gear, Window Controls)
+//! - Focus controls (`v` collapse, background selection, draggable titlebar)
 //! - Main Split Stage (Left: centered artwork + title/artist, Right: Autoplay similar + Up Next)
 //! - Uses the shared persistent bottom player bar rendered by `shell.rs`
 //! - Strictly D3D11 UNORM-safe (`unorm_*`), zero blur, zero-idle settle (`needs_repaint == false`).
@@ -35,12 +35,11 @@ use crate::ui::row_drag::{self, Rows};
 use crate::ui::state::ViewsActions;
 use crate::ui::window_frame::handle_drag_response;
 
-use super::action_island::{self, Chrome as ActionIsland, TrailingAction};
+use super::action_island;
 use super::shell::{
     TOP_BAR_H, card_corner_radius, font_body, font_display, font_medium,
     font_semibold, render_m3e_track_context_menu,
 };
-use super::studio_decor_controls::trigger_m3e_randomize;
 
 pub const FOCUS_BOTTOM_BAR_H: f32 = 84.0;
 
@@ -155,7 +154,6 @@ impl FocusViewState {
 #[derive(Default)]
 pub struct FocusViewOutput {
     pub close_requested: bool,
-    pub toggle_settings: bool,
     pub needs_repaint: bool,
     pub drag_remove_queue: Option<(usize, u64)>,
     pub updated_m3e_config: Option<M3eConfig>,
@@ -637,9 +635,7 @@ fn render_focus_top_bar_strip(
     m3e_cfg: &M3eConfig,
     lang: AppLanguage,
     focus_t: f32,
-    settings_open: bool,
     focus_state: &mut FocusViewState,
-    input: &mut ClassicFrameInput<'_>,
     out: &mut ClassicFrameOutput,
     focus_out: &mut FocusViewOutput,
 ) {
@@ -701,15 +697,6 @@ fn render_focus_top_bar_strip(
         },
     );
 
-    let island = ActionIsland {
-        lang,
-        config: m3e_cfg,
-        studio_open: settings_open,
-        trailing: TrailingAction::MiniPlayer { enabled: ctrl_alpha > 0.05 },
-        window_maximized: input.window_maximized,
-        window_fullscreen: input.window_fullscreen,
-    };
-    let right_rect = action_island::bounds(top_bar_rect, 0.0, true);
     // Compact inline 3-mode background quick-toggle pill (left-click cycles, right-click opens popover).
     let bg_mode = m3e_cfg.focus_bg_mode;
     let bg_label = format!(
@@ -722,7 +709,7 @@ fn render_focus_top_bar_strip(
         .layout_no_wrap(bg_label, font_medium(ui.ctx(), 12.0), Color32::PLACEHOLDER);
     let bg_pill_w = (bg_galley.size().x.ceil() + 24.0).max(86.0);
     let bg_pill_left = collapse_rect.right() + 10.0;
-    let bg_pill_rect = if bg_pill_left + bg_pill_w + 10.0 < right_rect.left() {
+    let bg_pill_rect = if bg_pill_left + bg_pill_w + 10.0 < top_bar_rect.center().x {
         let rect = Rect::from_min_size(
             pos2(bg_pill_left, top_bar_rect.center().y - 17.0),
             vec2(bg_pill_w, 34.0),
@@ -844,20 +831,9 @@ fn render_focus_top_bar_strip(
             focus_out.needs_repaint = true;
         }
     }
-    let actions = island.render(ui, right_rect, palette, &mut out.win_actions, |_| {});
-    focus_out.toggle_settings |= actions.studio.clicked();
-    if actions.randomize.clicked() {
-        let config = focus_out.updated_m3e_config.get_or_insert_with(|| m3e_cfg.clone());
-        trigger_m3e_randomize(config);
-        // Reveal the layout being rerolled when Focus was showing a different surface.
-        config.focus_bg_mode = PlayerSurfaceBgMode::AppBackdrop;
-        focus_out.needs_repaint = true;
-    }
-    out.win_actions.toggle_mini_player |= actions.trailing.is_some_and(|response| response.clicked());
-
     let pointer_in_island = bg_drag_resp
         .interact_pointer_pos()
-        .is_some_and(|p| collapse_rect.contains(p) || right_rect.contains(p) || bg_pill_rect.contains(p));
+        .is_some_and(|p| collapse_rect.contains(p) || bg_pill_rect.contains(p));
     if !pointer_in_island {
         handle_drag_response(&bg_drag_resp, &mut out.win_actions);
     }
@@ -882,7 +858,6 @@ pub(super) fn render_focus_sheet_overlay(
     dt: f32,
     focus_t: f32,
     bottom_inset: f32,
-    settings_open: bool,
     focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
     out: &mut ClassicFrameOutput,
@@ -965,30 +940,17 @@ pub(super) fn render_focus_sheet_overlay(
                 Rect::from_min_size(full_sheet_rect.min, vec2(full_sheet_rect.width(), TOP_BAR_H));
             let chrome_clip = top_bar_rect.intersect(visible_sheet);
             if chrome_clip.is_positive() {
-                M3eLayer::WindowChrome
-                    .fixed_area(ctx, chrome_clip)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(chrome_clip.size());
-                        let mut chrome_ui = ui.new_child(
-                            UiBuilder::new()
-                                .id_salt("m3e_focus_top_bar")
-                                .max_rect(top_bar_rect),
-                        );
-                        chrome_ui.set_clip_rect(chrome_clip);
+                crate::ui::classic::queue::child_no_advance(
+                    ui,
+                    UiBuilder::new().id_salt("m3e_focus_top_bar").max_rect(top_bar_rect),
+                    |ui| {
+                        ui.set_clip_rect(chrome_clip);
                         render_focus_top_bar_strip(
-                            &mut chrome_ui,
-                            top_bar_rect,
-                            effective_palette,
-                            &classic.appearance.m3e,
-                            lang,
-                            t,
-                            settings_open,
-                            focus_state,
-                            input,
-                            out,
-                            &mut focus_out,
+                            ui, top_bar_rect, effective_palette, &classic.appearance.m3e,
+                            lang, t, focus_state, out, &mut focus_out,
                         );
-                    });
+                    },
+                );
             }
 
             let stage_rect = Rect::from_min_max(
@@ -1783,7 +1745,6 @@ mod tests {
                         0.016,
                         1.0,
                         84.0,
-                        false,
                         &mut focus_state,
                         &mut input,
                         &mut out,
@@ -1828,8 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_top_bar_excludes_queue_tabs_and_mini_player_button_triggers() {
-        let mut h = FocusViewState::default();
+    fn focus_top_left_controls_collapse_the_sheet() {
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let palette = crate::ui::m3e::color::generate_palette(
@@ -1838,172 +1798,52 @@ mod tests {
             bong::config::M3eContrast::Standard,
             true,
         );
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
-        let audio = bong::audio::AudioState {
-            is_playing: false,
-            is_buffering: false,
-            is_crossfading: false,
-            next_ready: false,
-            position_ms: 0,
-            duration_ms: 180_000,
-            active_track: Some(Track {
-                id: 42,
-                title: "Focus Tab Test".into(),
-                artist: "Tester".into(),
-                duration_ms: 180_000,
-                artwork_url: None,
-                waveform_url: None,
-                permalink_url: "https://soundcloud.com/bong/42".into(),
-                transcodings: Vec::new(),
-            }),
-            loading_track: None,
-            queue: Vec::new().into(),
-            queue_index: None,
-            crossfade_ms: 0,
-            crossfade_style: bong::audio::CrossfadeStyle::AutoDj,
-            repeat_mode: bong::models::RepeatMode::Off,
-            shuffle_enabled: false,
-            volume: 0.8,
-            auto_radio_enabled: false,
-            instant_pause: false,
-            generation_id: 1,
-            confirmed_generation_id: 1,
-            active_voices: 1,
-            active_stream_preset: None,
-            last_error: None,
-        };
-        let m3e_cfg = M3eConfig::default();
+        let mut state = FocusViewState::default();
+        let config = M3eConfig::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-        let top_bar = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, TOP_BAR_H));
-
-        let mut render_top = |state: &mut FocusViewState, events: Vec<egui::Event>, time: f64| {
-            let mut win_out = crate::ui::state::WindowActions::default();
-            let raw = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
-            let full = ctx.run(raw, |ctx| {
-                let mut f_out = FocusViewOutput::default();
-                let mut frame_out = ClassicFrameOutput::default();
-                let liked = std::collections::HashSet::new();
-                let hist = Vec::new();
-                let home = crate::ui::state::HomeFeedState::default();
-                let feed_state = crate::ui::state::FeedState::default();
-                let exp = crate::ui::state::ExploreState::default();
-                let srch = crate::ui::state::SearchState::default();
-                let mut dl = crate::ui::state::DownloadsUiState::default();
-                let mut acc = crate::ui::state::AccountUiState::default();
-                let mut sw = crate::ui::seek_wheel::SeekWheel::default();
-                let mut vw = crate::ui::volume_wheel::VolumeWheel::default();
-                let mut rd = None;
-                let mut cache_storage = crate::cache::Storage::default();
-                let mut wallpaper_backdrop = crate::ui::wallpaper::WallpaperBackdrop::default();
-                let mut input = ClassicFrameInput {
-                    state: &audio,
-                    account: &mut acc,
-                    liked_ids: &liked,
-                    liked_tracks: &[],
-                    history: &hist,
-                    home_feed: &home,
-                    feed_state: &feed_state,
-                    audio_level: 0.0,
-                    np_related_tracks: &[],
-                    np_artist_tracks: &[],
-                    np_related_loading: false,
-                    explore_state: &exp,
-                    search_state: &srch,
-                    artist_page: None,
-                    playlist_page: None,
-                    is_searching: false,
-                    status_msg: "",
-                    error_msg: None,
-                    has_dismissable_error: false,
-                    ram: Default::default(),
-                    gpu_adapter_name: "",
-                    window_maximized: false,
-                    window_fullscreen: false,
-                    window_visible: true,
-                    window_minimized: false,
-                    theme_preset: crate::ui::classic::theme::ThemePreset::M3eTonal,
-                    wallpaper_path: None,
-                    wallpaper_backdrop: &mut wallpaper_backdrop,
-                    artwork: &mut artwork,
-                    row_drag: &mut rd,
-                    volume_wheel: &mut vw,
-                    seek_wheel: &mut sw,
-                    cache_storage: &mut cache_storage,
-                    data_dir: std::path::Path::new("."),
-                    downloads: &mut dl,
-                };
-                egui::CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    render_focus_top_bar_strip(
-                        ui,
-                        top_bar,
-                        &palette,
-                        &m3e_cfg,
-                        AppLanguage::En,
-                        1.0,
-                        false,
-                        state,
-                        &mut input,
-                        &mut frame_out,
-                        &mut f_out,
-                    );
-                });
-                win_out = frame_out.win_actions;
-            });
-            (full, win_out)
+        let top_bar = Rect::from_min_size(screen.min, vec2(screen.width(), TOP_BAR_H));
+        let mut result = FocusViewOutput::default();
+        let mut render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    result = FocusViewOutput::default();
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            render_focus_top_bar_strip(
+                                ui,
+                                top_bar,
+                                &palette,
+                                &config,
+                                AppLanguage::En,
+                                1.0,
+                                &mut state,
+                                &mut ClassicFrameOutput::default(),
+                                &mut result,
+                            );
+                        });
+                },
+            )
         };
-
-        let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Pos2> {
-            fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
-                match s {
-                    egui::Shape::Text(t) if t.galley.job.text == needle => {
-                        Some(t.pos + t.galley.size() * 0.5)
-                    }
-                    egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
-                    _ => None,
-                }
-            }
-            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
-        };
-
-        let (frame, _) = render_top(&mut h, Vec::new(), 0.016);
-        assert!(
-            find_text(&frame.shapes, "Up Next").is_none()
-                && find_text(&frame.shapes, "Related").is_none(),
-            "Option A: top-right island must not contain Up Next | Related tabs"
-        );
-
-        // Mini Player sits just before the divider and window controls.
-        for (i, pressed) in [true, false].into_iter().enumerate() {
-            let pt = pos2(screen.right() - 202.0, TOP_BAR_H * 0.5);
-            let (_, win_out) = render_top(
-                &mut h,
-                vec![
-                    egui::Event::PointerMoved(pt),
-                    egui::Event::PointerButton {
-                        pos: pt,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                0.128 + i as f64 * 0.016,
-            );
-            if !pressed {
-                assert!(
-                    win_out.toggle_mini_player,
-                    "clicking Focus Mini Player button at {pt:?} must emit toggle_mini_player"
-                );
-            }
+        let _ = render(Vec::new());
+        let pos = pos2(action_island::SIDE_PAD + 19.0, TOP_BAR_H * 0.5);
+        for pressed in [true, false] {
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
         }
+        assert!(result.close_requested);
     }
 
     #[test]
@@ -2290,7 +2130,6 @@ mod tests {
                         0.016,
                         1.0,
                         84.0,
-                        false,
                         focus_state,
                         &mut input,
                         &mut out,
@@ -2349,7 +2188,7 @@ mod tests {
                 && mesh.vertices.iter().any(|v| v.color == palette.on_surface)
                 && mesh.texture_id == egui::TextureId::default()
         }).count();
-        assert_eq!(studio_contours, 6, "Focus must render the shared Material Tune contours");
+        assert_eq!(studio_contours, 0, "Focus Sheet has no Action Island contours");
 
         // Close button inside right card header closes panel.
         let close_pt = pos2(screen.right() - 28.0 - 14.0 - 14.0, rel_pt.y);
