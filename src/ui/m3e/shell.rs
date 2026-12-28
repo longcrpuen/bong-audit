@@ -20,7 +20,7 @@ use bong::models::{
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout,
-    Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2,
+    Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, pos2,
     vec2,
 };
 
@@ -36,6 +36,8 @@ use crate::ui::fonts::{
     m3e_medium, m3e_semibold, medium, regular,
 };
 use crate::ui::i18n::{self, M3eTextKey};
+use super::action_island::{self, Chrome as ActionIsland, TrailingAction};
+use super::studio_decor_controls::trigger_m3e_randomize;
 use crate::ui::m3e::backdrop_cache::M3eBackdropCache;
 use crate::ui::m3e::bento::{self, BentoRenderInput, BentoState, render_bento_canvas};
 use crate::ui::m3e::color::{
@@ -73,7 +75,7 @@ use crate::ui::m3e::wallpaper::{
 use crate::ui::row_drag::{self, Rows};
 use crate::ui::state::{
     ArtistSubTab, LibrarySubTab, NavDestination, PlayerBarActions, SEARCH_DEBOUNCE_MS,
-    SearchBarState, SearchTab, TrackDownloadStatus, ViewsActions, WindowActions, format_duration_ms,
+    SearchBarState, SearchTab, TrackDownloadStatus, ViewsActions, format_duration_ms,
     looks_like_soundcloud_url,
 };
 use crate::ui::window_frame::{handle_drag_response, handle_edge_resize_hit_targets};
@@ -392,6 +394,7 @@ pub struct M3eShellState {
     wp_tx: mpsc::Sender<WallpaperAsyncEvent>,
     wp_rx: mpsc::Receiver<WallpaperAsyncEvent>,
     last_needs_repaint: bool,
+    vibe_edit_spring: Option<Spring1D>,
     shared_player_bar: SharedPlayerBarState,
     focus_view_open: bool,
     focus_spring: Spring1D,
@@ -416,6 +419,8 @@ pub struct M3eShellState {
     last_edit_btn_rect: Option<Rect>,
     #[cfg(test)]
     last_studio_btn_rect: Option<Rect>,
+    #[cfg(test)]
+    last_randomize_btn_rect: Option<Rect>,
     #[cfg(test)]
     last_settings_btn_rect: Option<Rect>,
     #[cfg(test)]
@@ -471,6 +476,7 @@ impl Default for M3eShellState {
             wp_tx,
             wp_rx,
             last_needs_repaint: false,
+            vibe_edit_spring: None,
             shared_player_bar: SharedPlayerBarState::default(),
             focus_view_open: false,
             focus_spring: Spring1D::new(0.0, SpringSpec::focus_sheet(bong::config::M3eMotionPreset::Expressive)),
@@ -495,6 +501,8 @@ impl Default for M3eShellState {
             last_edit_btn_rect: None,
             #[cfg(test)]
             last_studio_btn_rect: None,
+            #[cfg(test)]
+            last_randomize_btn_rect: None,
             #[cfg(test)]
             last_settings_btn_rect: None,
             #[cfg(test)]
@@ -1048,7 +1056,10 @@ impl M3eShellState {
         // 4) Floating Top Pill Island Bar (skipped when 100% covered by Focus Sheet).
         // When Focus is closed (`!focus_visible`), render on `M3eLayer::WindowChrome` (`Order::Foreground`)
         // so `[Min][Max][Close]` + drag region sit strictly above `DrawerScrim` and `SideDrawer`.
-        let mut top_nav_repaint = false;
+        let edit_target = f32::from(self.vibe_edit_available(&input));
+        let edit_spring = self.vibe_edit_spring.get_or_insert_with(|| Spring1D::new(edit_target, FAST_SPATIAL));
+        edit_spring.set_target(edit_target);
+        let mut top_nav_repaint = edit_spring.step(dt);
         if !focus_opaque {
             let top_resp = egui::TopBottomPanel::top("m3e_floating_top_bar")
                 .exact_height(TOP_BAR_H)
@@ -1067,7 +1078,7 @@ impl M3eShellState {
                 UiBuilder::new().layer_id(top_layer).max_rect(top_rect),
             );
             top_ui.set_clip_rect(top_rect);
-            top_nav_repaint = self.render_floating_top_bar(
+            top_nav_repaint |= self.render_floating_top_bar(
                 &mut top_ui,
                 &palette,
                 lang,
@@ -1079,6 +1090,11 @@ impl M3eShellState {
                 &mut out,
             );
         } else {
+            #[cfg(test)]
+            {
+                self.last_edit_btn_rect = None;
+                self.last_randomize_btn_rect = None;
+            }
             self.search_pill_had_focus_last_frame = false;
             if classic.search_bar.suggestions_open || classic.search_bar.last_typed_at.is_some() {
                 dismiss_search_suggestions(&mut classic.search_bar);
@@ -2023,6 +2039,15 @@ impl M3eShellState {
         }
     }
 
+    fn vibe_edit_available(&self, input: &ClassicFrameInput<'_>) -> bool {
+        self.destination == M3eDestination::Bento
+            && !self.focus_view_open
+            && !input.window_fullscreen
+            && input.playlist_page.is_none()
+            && input.artist_page.is_none()
+            && !self.bento_state.edit_mode
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_floating_top_bar(
         &mut self,
@@ -2054,13 +2079,14 @@ impl M3eShellState {
         );
 
         let island_fill = unorm_tint(palette.surface_container_low, 0.88);
-        const ISLAND_H: f32 = 42.0;
+        const ISLAND_H: f32 = action_island::HEIGHT;
         let island_top = bar_rect.center().y - ISLAND_H * 0.5;
         let pill_r = CornerRadius::same(21);
-        let side_pad = 14.0_f32;
+        let side_pad = action_island::SIDE_PAD;
         let gap = 10.0_f32;
         let motion = classic.appearance.m3e.motion_preset;
-        let avatar_alpha = 1.0_f32;
+        let edit_reveal = self.vibe_edit_spring.map_or(0.0, |spring| spring.value.clamp(0.0, 1.0));
+        let edit_width = action_island::edit_width(edit_reveal);
 
         // Option B — Top Bar Morph for `Edit & Pin`: replace Top Bar in-place with zero vertical shift.
         if self.bento_state.edit_mode
@@ -2068,22 +2094,14 @@ impl M3eShellState {
             && input.playlist_page.is_none()
             && input.artist_page.is_none()
         {
-            let win_ctrls_w = 28.0 * 4.0 + 6.0 * 3.0;
             let done_label = i18n::m3e_text(lang, M3eTextKey::Done);
             let done_g = ui.painter().layout_no_wrap(
                 done_label.to_string(),
                 font_medium(ui.ctx(), 12.5),
                 palette.on_primary,
             );
-            let done_w = (done_g.size().x + 26.0).ceil();
-            let right_w = (20.0 + done_w + 12.0 + win_ctrls_w).ceil();
-            let right_rect = Rect::from_min_size(
-                pos2(
-                    (bar_rect.right() - side_pad - right_w).max(bar_rect.left() + side_pad + 120.0),
-                    island_top,
-                ),
-                vec2(right_w, ISLAND_H),
-            );
+            let done_w = done_g.size().x + 26.0;
+            let right_rect = action_island::bounds(bar_rect, done_w + action_island::GAP + edit_width, false);
             let max_left_w = (right_rect.left() - gap - (bar_rect.left() + side_pad)).max(120.0);
             let hidden = bento::hidden_optional_widgets(&classic.appearance.m3e);
             let mut left_content_w = 24.0_f32;
@@ -2122,7 +2140,6 @@ impl M3eShellState {
             #[cfg(test)]
             {
                 self.last_edit_btn_rect = None;
-                self.last_studio_btn_rect = None;
                 self.last_settings_btn_rect = None;
                 self.last_done_btn_rect = None;
             }
@@ -2202,82 +2219,47 @@ impl M3eShellState {
                 },
             );
 
-            crate::ui::classic::queue::child_no_advance(
-                ui,
-                UiBuilder::new()
-                    .id_salt("m3e_top_edit_right_island")
-                    .max_rect(right_rect)
-                    .layout(Layout::top_down(Align::LEFT)),
-                |ui| {
-                    ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                    let resp = Frame::new()
-                        .fill(island_fill)
-                        .corner_radius(pill_r)
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2((right_rect.width() - 20.0).max(20.0), 32.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let done_resp = m3e_pill_action_button(
-                                        ui,
-                                        done_label,
-                                        true,
-                                        palette.primary,
-                                        palette.on_primary,
-                                        palette.surface_container_high,
-                                        palette.on_surface,
-                                        30.0,
-                                    );
-                                    #[cfg(test)]
-                                    {
-                                        self.last_done_btn_rect = Some(done_resp.rect);
-                                    }
-                                    if done_resp.clicked() {
-                                        self.bento_state.exit_edit_mode();
-                                        needs_repaint = true;
-                                        ui.ctx().request_repaint();
-                                    }
-                                    ui.add_space(6.0);
-                                    render_window_ctrl_button(
-                                        ui,
-                                        palette,
-                                        WindowCtrlKind::Fullscreen,
-                                        input.window_maximized,
-                                        input.window_fullscreen,
-                                        &mut out.win_actions,
-                                    );
-                                    render_window_ctrl_button(
-                                        ui,
-                                        palette,
-                                        WindowCtrlKind::Minimize,
-                                        input.window_maximized,
-                                        input.window_fullscreen,
-                                        &mut out.win_actions,
-                                    );
-                                    render_window_ctrl_button(
-                                        ui,
-                                        palette,
-                                        WindowCtrlKind::Maximize,
-                                        input.window_maximized,
-                                        input.window_fullscreen,
-                                        &mut out.win_actions,
-                                    );
-                                    render_window_ctrl_button(
-                                        ui,
-                                        palette,
-                                        WindowCtrlKind::Close,
-                                        input.window_maximized,
-                                        input.window_fullscreen,
-                                        &mut out.win_actions,
-                                    );
-                                },
-                            );
-                        });
-                    self.last_right_island_rect = resp.response.rect;
-                },
-            );
+            let island = ActionIsland {
+                lang,
+                config: &classic.appearance.m3e,
+                studio_open: self.settings_open,
+                trailing: TrailingAction::None,
+                window_maximized: input.window_maximized,
+                window_fullscreen: input.window_fullscreen,
+            };
+            let mut done = false;
+            let actions = island.render(ui, right_rect, palette, &mut out.win_actions, |ui| {
+                let response = m3e_pill_action_button(
+                    ui, done_label, true, palette.primary, palette.on_primary,
+                    palette.surface_container_high, palette.on_surface, 30.0,
+                );
+                #[cfg(test)]
+                {
+                    self.last_done_btn_rect = Some(response.rect);
+                }
+                done = response.clicked();
+                action_island::render_edit_button(ui, palette, lang, edit_reveal, false);
+            });
+            self.last_right_island_rect = right_rect;
+            #[cfg(test)]
+            {
+                self.last_studio_btn_rect = Some(actions.studio.rect);
+                self.last_randomize_btn_rect = Some(actions.randomize.rect);
+            }
+            if done {
+                self.bento_state.exit_edit_mode();
+                needs_repaint = true;
+                ui.ctx().request_repaint();
+            }
+            if actions.studio.clicked() {
+                self.toggle_settings();
+                needs_repaint = true;
+            }
+            if actions.randomize.clicked() {
+                trigger_m3e_randomize(&mut classic.appearance.m3e);
+                *config_changed = true;
+                needs_repaint = true;
+            }
 
             let pointer_in_edit_island = bg_drag_resp.interact_pointer_pos().is_some_and(|p| {
                 left_island_rect.contains(p) || self.last_right_island_rect.contains(p)
@@ -2308,21 +2290,14 @@ impl M3eShellState {
         }
         let nav_w = (10.0 + tabs_inner_w + 4.0 * 3.0).ceil();
 
-        let studio_label = i18n::m3e_text(lang, M3eTextKey::M3eSettings);
-        let settings_label = M3eDestination::Settings.label(lang);
-        let loader_part = if bg_loading { 24.0 + 6.0 } else { 0.0 };
-        let acct_part = 32.0 + 6.0;
-        let icon_actions_part = (32.0 + 6.0) * 3.0;
-        let div_part = 6.0;
-        let win_ctrls_part = 28.0 * 4.0 + 6.0 * 3.0;
-        let right_island_w =
-            (20.0_f32 + loader_part + acct_part + icon_actions_part + div_part + win_ctrls_part)
-                .ceil();
-
+        let loader_width = if bg_loading { 24.0 + action_island::GAP } else { 0.0 };
+        let leading_width = loader_width + action_island::BUTTON_SIZE + action_island::GAP + edit_width;
+        let right_rect = action_island::bounds(bar_rect, leading_width, true);
+        // Keep the search layout stable while Edit & Pin expands or collapses.
         let remaining = (bar_rect.width() - side_pad * 2.0)
             - brand_w
             - nav_w
-            - right_island_w
+            - (right_rect.width() - edit_width + action_island::edit_width(1.0))
             - gap * 3.0;
         let search_outer_w = if remaining >= SEARCH_PILL_MIN_WIDTH {
             remaining.min(190.0)
@@ -2335,13 +2310,6 @@ impl M3eShellState {
         let brand_rect = Rect::from_min_size(
             pos2(bar_rect.left() + side_pad, island_top),
             vec2(brand_w, ISLAND_H),
-        );
-        let right_rect = Rect::from_min_size(
-            pos2(
-                (bar_rect.right() - side_pad - right_island_w).max(brand_rect.right() + gap),
-                island_top,
-            ),
-            vec2(right_island_w, ISLAND_H),
         );
         let center_min_x = brand_rect.right() + gap;
         let center_max_x = (right_rect.left() - gap).max(center_min_x);
@@ -2621,249 +2589,130 @@ impl M3eShellState {
         }
         self.search_pill_had_focus_last_frame = ctx.memory(|m| m.has_focus(edit_id));
 
-        // 3) Right Action Island flush-right: `[Loader?] [Account] [Edit & Pin] [M3E Studio] [Settings] | [Fullscreen] [Min] [Max] [Close]`.
-        crate::ui::classic::queue::child_no_advance(
-            ui,
-            UiBuilder::new()
-                .id_salt("m3e_top_right_island")
-                .max_rect(right_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-                ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                let island_resp = Frame::new()
-                    .fill(island_fill)
-                    .corner_radius(pill_r)
-                    .inner_margin(Margin {
-                        left: 10,
-                        right: 10,
-                        top: 5,
-                        bottom: 5,
-                    })
-                    .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2((right_rect.width() - 20.0).max(20.0), 32.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-
-                            if bg_loading {
-                                let (lr, _) =
-                                    ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                                controls::m3e_buffer_loader(
-                                    ui.painter(),
-                                    lr.center(),
-                                    24.0,
-                                    true,
-                                    ui.input(|i| i.time),
-                                    palette,
-                                );
-                            }
-
-                            let avatar_interactive = avatar_alpha > 0.05;
-                            let (acct_r, acct_resp) = ui.allocate_exact_size(
-                                vec2(32.0, 32.0),
-                                if avatar_interactive {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
-                            self.last_account_btn_rect = Some(acct_r);
-                            let acct_resp = if avatar_interactive {
-                                let resp = acct_resp.on_hover_cursor(CursorIcon::PointingHand);
-                                if !input.account.popover_open && !resp.clicked() {
-                                    let acct_tip = if let Some(ref prof) = input.account.profile {
-                                        if prof.permalink.trim().is_empty() {
-                                            prof.display_name().to_string()
-                                        } else {
-                                            format!("{} (@{})", prof.display_name(), prof.permalink)
-                                        }
-                                    } else if input.account.is_signing_in
-                                        || input.account.is_loading_profile
-                                    {
-                                        i18n::tr(
-                                            lang,
-                                            "Đang đăng nhập SoundCloud...",
-                                            "Signing in to SoundCloud...",
-                                        )
-                                        .to_string()
-                                    } else {
-                                        i18n::tr(
-                                            lang,
-                                            "Đăng nhập SoundCloud",
-                                            "Sign in to SoundCloud",
-                                        )
-                                        .to_string()
-                                    };
-                                    resp.on_hover_text(acct_tip)
-                                } else {
-                                    resp
-                                }
-                            } else {
-                                acct_resp
-                            };
-                            let avatar_url = input
-                                .account
-                                .profile
-                                .as_ref()
-                                .and_then(|p| p.avatar_url.as_deref())
-                                .filter(|u| !u.is_empty() && !u.contains("default_avatar"));
-                            let avatar_tex =
-                                avatar_url.and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
-                            paint_m3e_account_avatar(
-                                ui.painter(),
-                                acct_r,
-                                input
-                                    .account
-                                    .profile
-                                    .as_ref()
-                                    .map(|p| p.display_name()),
-                                avatar_tex,
-                                input.account.popover_open
-                                    || (avatar_interactive && acct_resp.hovered()),
-                                avatar_alpha,
-                                palette,
-                            );
-                            if avatar_interactive && acct_resp.clicked() {
-                                input.account.popover_open = !input.account.popover_open;
-                                if input.account.popover_open {
-                                    self.settings_open = false;
-                                } else {
-                                    input.account.manual_token_open = false;
-                                    input.account.manual_token_input.clear();
-                                }
-                                ui.ctx().request_repaint();
-                            }
-
-                            let (er, er_resp) =
-                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-                            #[cfg(test)]
-                            {
-                                self.last_edit_btn_rect = Some(er);
-                            }
-                            let er_resp = er_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(i18n::m3e_text(lang, M3eTextKey::EditAndPin));
-                            let (bg, fg) = if self.bento_state.edit_mode {
-                                (palette.primary, palette.on_primary)
-                            } else {
-                                (palette.surface_container_high, palette.on_surface)
-                            };
-                            ui.painter().circle_filled(
-                                er.center(),
-                                16.0,
-                                mix_rgb(bg, fg, m3e_state_layer_alpha(&er_resp)),
-                            );
-                            // Crisp 2×2 Bento grid icon.
-                            let c = er.center();
-                            for (dx, dy) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
-                                ui.painter().rect_filled(
-                                    Rect::from_center_size(pos2(c.x + dx, c.y + dy), vec2(6.0, 6.0)),
-                                    1.5,
-                                    fg,
-                                );
-                            }
-                            if er_resp.clicked() {
-                                self.bento_state.edit_mode = !self.bento_state.edit_mode;
-                                if self.bento_state.edit_mode {
-                                    self.navigate_to(M3eDestination::Bento, classic, input, out);
-                                }
-                                ui.ctx().request_repaint();
-                            }
-
-                            let studio = top_settings_action(
-                                ui,
-                                palette,
-                                false,
-                                studio_label,
-                                self.settings_open,
-                                true,
-                            );
-                            #[cfg(test)]
-                            {
-                                self.last_studio_btn_rect = Some(studio.rect);
-                            }
-                            let studio_tip = format!(
-                                "M3E Studio ({})",
-                                crate::ui::hotkeys::format_action_hotkey(
-                                    &classic.appearance.m3e.hotkeys,
-                                    bong::config::HotkeyAction::ToggleM3eStudio,
-                                )
-                            );
-                            if studio.on_hover_text(studio_tip).clicked() {
-                                self.toggle_settings();
-                                ui.ctx().request_repaint();
-                            }
-
-                            let settings_active = self.destination == M3eDestination::Settings
-                                && input.playlist_page.is_none()
-                                && input.artist_page.is_none();
-                            let settings = top_settings_action(
-                                ui,
-                                palette,
-                                false,
-                                settings_label,
-                                settings_active,
-                                false,
-                            );
-                            #[cfg(test)]
-                            {
-                                self.last_settings_btn_rect = Some(settings.rect);
-                            }
-                            let settings_tip = format!(
-                                "{} ({})",
-                                i18n::tr(lang, "Cài đặt", "Settings"),
-                                crate::ui::hotkeys::format_action_hotkey(
-                                    &classic.appearance.m3e.hotkeys,
-                                    bong::config::HotkeyAction::OpenFullSettings,
-                                )
-                            );
-                            if settings.on_hover_text(settings_tip).clicked() {
-                                self.open_full_settings();
-                                self.navigate_to(M3eDestination::Settings, classic, input, out);
-                                out.win_actions.toggle_fullscreen |= input.window_fullscreen;
-                                ui.ctx().request_repaint();
-                            }
-                            ui.add_space(6.0);
-
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Fullscreen,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Minimize,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Maximize,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Close,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            },
-                        );
-                    });
-                self.last_right_island_rect = island_resp.response.rect;
+        let island = ActionIsland {
+            lang,
+            config: &classic.appearance.m3e,
+            studio_open: self.settings_open,
+            trailing: TrailingAction::Settings {
+                active: self.destination == M3eDestination::Settings && input.playlist_page.is_none() && input.artist_page.is_none(),
             },
-        );
+            window_maximized: input.window_maximized,
+            window_fullscreen: input.window_fullscreen,
+        };
+        let edit_enabled = self.vibe_edit_available(input);
+        let mut edit = None;
+        let actions = island.render(ui, right_rect, palette, &mut out.win_actions, |ui| {
+            if bg_loading {
+                let (lr, _) =
+                    ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                controls::m3e_buffer_loader(
+                    ui.painter(),
+                    lr.center(),
+                    24.0,
+                    true,
+                    ui.input(|i| i.time),
+                    palette,
+                );
+            }
+
+            let (acct_r, acct_resp) = ui.allocate_exact_size(
+                Vec2::splat(action_island::BUTTON_SIZE), Sense::click(),
+            );
+            self.last_account_btn_rect = Some(acct_r);
+            let acct_resp = {
+                let resp = acct_resp.on_hover_cursor(CursorIcon::PointingHand);
+                if !input.account.popover_open && !resp.clicked() {
+                    let acct_tip = if let Some(ref prof) = input.account.profile {
+                        if prof.permalink.trim().is_empty() {
+                            prof.display_name().to_string()
+                        } else {
+                            format!("{} (@{})", prof.display_name(), prof.permalink)
+                        }
+                    } else if input.account.is_signing_in
+                        || input.account.is_loading_profile
+                    {
+                        i18n::tr(
+                            lang,
+                            "Đang đăng nhập SoundCloud...",
+                            "Signing in to SoundCloud...",
+                        )
+                        .to_string()
+                    } else {
+                        i18n::tr(
+                            lang,
+                            "Đăng nhập SoundCloud",
+                            "Sign in to SoundCloud",
+                        )
+                        .to_string()
+                    };
+                    resp.on_hover_text(acct_tip)
+                } else {
+                    resp
+                }
+            };
+            let avatar_url = input
+                .account
+                .profile
+                .as_ref()
+                .and_then(|p| p.avatar_url.as_deref())
+                .filter(|u| !u.is_empty() && !u.contains("default_avatar"));
+            let avatar_tex =
+                avatar_url.and_then(|u| input.artwork.get_or_request(ui.ctx(), u));
+            paint_m3e_account_avatar(
+                ui.painter(),
+                acct_r,
+                input
+                    .account
+                    .profile
+                    .as_ref()
+                    .map(|p| p.display_name()),
+                avatar_tex,
+                input.account.popover_open
+                    || acct_resp.hovered(),
+                1.0,
+                palette,
+            );
+            if acct_resp.clicked() {
+                input.account.popover_open = !input.account.popover_open;
+                if input.account.popover_open {
+                    self.settings_open = false;
+                } else {
+                    input.account.manual_token_open = false;
+                    input.account.manual_token_input.clear();
+                }
+                ui.ctx().request_repaint();
+            }
+
+            edit = action_island::render_edit_button(ui, palette, lang, edit_reveal, edit_enabled);
+        });
+        self.last_right_island_rect = right_rect;
+        #[cfg(test)]
+        {
+            self.last_edit_btn_rect = edit.as_ref().map(|response| response.rect);
+            self.last_studio_btn_rect = Some(actions.studio.rect);
+            self.last_randomize_btn_rect = Some(actions.randomize.rect);
+            self.last_settings_btn_rect = actions.trailing.as_ref().map(|response| response.rect);
+            self.last_done_btn_rect = None;
+        }
+        if edit.is_some_and(|response| response.clicked()) {
+            self.bento_state.edit_mode = true;
+            needs_repaint = true;
+        }
+        if actions.studio.clicked() {
+            self.toggle_settings();
+            needs_repaint = true;
+        }
+        if actions.randomize.clicked() {
+            trigger_m3e_randomize(&mut classic.appearance.m3e);
+            *config_changed = true;
+            needs_repaint = true;
+        }
+        if actions.trailing.is_some_and(|response| response.clicked()) {
+            self.open_full_settings();
+            self.navigate_to(M3eDestination::Settings, classic, input, out);
+            out.win_actions.toggle_fullscreen |= input.window_fullscreen;
+            needs_repaint = true;
+        }
 
         let pointer_in_interactive_island = bg_drag_resp.interact_pointer_pos().is_some_and(|p| {
             self.last_nav_pill_rect.contains(p)
@@ -8177,129 +8026,6 @@ pub fn render_m3e_loading_skeleton(
     }
 }
 
-const TOP_SETTINGS_ICON_WIDTH: f32 = 20.0;
-
-/// Shared M3E Studio sliders icon used identically by both the Top Bar and Focus View.
-pub(super) fn paint_m3e_studio_icon(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    fg: Color32,
-) {
-    shapes::paint_material_symbol(painter, shapes::MaterialSymbol::Tune, center, size, fg);
-}
-
-fn top_settings_action(
-    ui: &mut Ui,
-    palette: &M3ePalette,
-    show_label: bool,
-    label: &str,
-    active: bool,
-    studio: bool,
-) -> egui::Response {
-    let (bg, fg) = if active {
-        (palette.primary_container, palette.on_primary_container)
-    } else {
-        (palette.surface_container_high, palette.on_surface)
-    };
-    let galley = show_label.then(|| {
-        ui.painter().layout_no_wrap(label.to_owned(), font_medium(ui.ctx(), 12.5), fg)
-    });
-    let size = galley.as_ref().map_or(vec2(32.0, 32.0), |text| {
-        vec2(text.size().x + TOP_SETTINGS_ICON_WIDTH + 26.0, 32.0)
-    });
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let painter = ui.painter();
-    painter.rect_filled(rect, size.y * 0.5, mix_rgb(bg, fg, m3e_state_layer_alpha(&response)));
-    let mut icon_center = rect.center();
-    if let Some(text) = galley {
-        icon_center.x = rect.left() + 20.0;
-        painter.galley(pos2(rect.left() + 13.0 + TOP_SETTINGS_ICON_WIDTH, rect.center().y - text.size().y * 0.5), text, fg);
-    }
-    if studio {
-        paint_m3e_studio_icon(painter, icon_center, 18.5, fg);
-    } else {
-        vector::paint_icon(painter, IconKey::Gear, icon_center, 18.5, fg);
-    }
-    response
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum WindowCtrlKind {
-    Fullscreen,
-    Minimize,
-    Maximize,
-    Close,
-}
-
-pub(super) fn render_window_ctrl_button(
-    ui: &mut egui::Ui,
-    palette: &M3ePalette,
-    kind: WindowCtrlKind,
-    window_maximized: bool,
-    window_fullscreen: bool,
-    win_actions: &mut WindowActions,
-) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let state_alpha = m3e_state_layer_alpha(&resp);
-    if state_alpha > 0.0 {
-        ui.painter().circle_filled(
-            rect.center(),
-            14.0,
-            unorm_tint(palette.on_surface, state_alpha),
-        );
-    }
-
-    let fg = palette.on_surface_variant;
-    let c = rect.center();
-    let stroke = Stroke::new(1.2_f32, fg);
-    match kind {
-        WindowCtrlKind::Fullscreen => {
-            let icon = if window_fullscreen {
-                IconKey::FullscreenExit
-            } else {
-                IconKey::FullscreenEnter
-            };
-            vector::paint_icon(ui.painter(), icon, c, 13.0, fg);
-        }
-        WindowCtrlKind::Minimize => {
-            ui.painter()
-                .line_segment([pos2(c.x - 4.5, c.y), pos2(c.x + 4.5, c.y)], stroke);
-        }
-        WindowCtrlKind::Maximize => {
-            if window_maximized {
-                let front =
-                    Rect::from_min_max(pos2(c.x - 4.5, c.y - 2.5), pos2(c.x + 2.5, c.y + 4.5));
-                ui.painter()
-                    .rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Middle);
-                ui.painter()
-                    .line_segment([pos2(c.x - 2.5, c.y - 4.5), pos2(c.x + 4.5, c.y - 4.5)], stroke);
-                ui.painter()
-                    .line_segment([pos2(c.x + 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 2.5)], stroke);
-            } else {
-                let sq =
-                    Rect::from_min_max(pos2(c.x - 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 4.5));
-                ui.painter()
-                    .rect_stroke(sq, CornerRadius::same(2), stroke, StrokeKind::Middle);
-            }
-        }
-        WindowCtrlKind::Close => {
-            vector::paint_icon(ui.painter(), IconKey::Close, c, 15.0, fg);
-        }
-    }
-
-    if resp.clicked() {
-        match kind {
-            WindowCtrlKind::Fullscreen => win_actions.toggle_fullscreen = true,
-            WindowCtrlKind::Minimize => win_actions.minimize = true,
-            WindowCtrlKind::Maximize => win_actions.toggle_maximize = true,
-            WindowCtrlKind::Close => win_actions.close = true,
-        }
-    }
-}
-
 fn map_wallpaper_error(err: &WallpaperError) -> M3eTextKey {
     match err {
         WallpaperError::EmptyPath | WallpaperError::UnsafePath | WallpaperError::NotRegularFile => {
@@ -8596,6 +8322,7 @@ fn merge_views_actions(a: ViewsActions, b: ViewsActions) -> ViewsActions {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::state::WindowActions;
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -8877,10 +8604,10 @@ mod tests {
 
         // Verify the window glyphs and exact left-to-right click order.
         let right_island = shell.last_right_island_rect();
-        let close_x = right_island.right() - 24.0;
-        let max_btn_x = close_x - 34.0;
-        let min_btn_x = max_btn_x - 34.0;
-        let fs_btn_x = min_btn_x - 34.0;
+        let close_x = right_island.right() - 26.0;
+        let max_btn_x = close_x - 38.0;
+        let min_btn_x = max_btn_x - 38.0;
+        let fs_btn_x = min_btn_x - 38.0;
         assert!(studio_x + 40.0 < fs_btn_x);
         for x in [fs_btn_x, min_btn_x, max_btn_x, close_x] {
             let center = pos2(x, right_island.center().y);
@@ -9431,6 +9158,106 @@ mod tests {
     }
 
     #[test]
+    fn edit_trigger_collapses_outside_vibe_and_settles() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Bento);
+        let mut time = 0.016;
+        h.step(&ctx, screen, time, Vec::new(), false);
+        assert!(h.shell.last_edit_btn_rect.is_some_and(|rect| rect.width() >= 30.0));
+
+        for dest in [
+            M3eDestination::Home, M3eDestination::Explore, M3eDestination::Library,
+            M3eDestination::Search, M3eDestination::Settings,
+        ] {
+            h.shell.destination = dest;
+            time += 0.016;
+            h.step(&ctx, screen, time, Vec::new(), false);
+            assert!(h.shell.last_edit_btn_rect.is_none(), "{dest:?} must have no edit hit target");
+            if dest == M3eDestination::Home {
+                let reveal = h.shell.vibe_edit_spring.unwrap().value;
+                assert!((0.0..1.0).contains(&reveal));
+            }
+            for _ in 0..45 {
+                time += 0.016;
+                h.step(&ctx, screen, time, Vec::new(), false);
+            }
+            let spring = h.shell.vibe_edit_spring.unwrap();
+            assert!(spring.is_settled());
+            assert_eq!(action_island::edit_width(spring.value), 0.0);
+        }
+
+        h.shell.destination = M3eDestination::Bento;
+        for _ in 0..45 {
+            time += 0.016;
+            h.step(&ctx, screen, time, Vec::new(), false);
+        }
+        assert!(h.shell.last_edit_btn_rect.is_some_and(|rect| rect.width() >= 30.0));
+
+        h.shell.toggle_focus();
+        for _ in 0..70 {
+            time += 0.016;
+            h.step(&ctx, screen, time, Vec::new(), false);
+        }
+        assert!(h.shell.last_edit_btn_rect.is_none());
+        assert_eq!(action_island::edit_width(h.shell.vibe_edit_spring.unwrap().value), 0.0);
+        assert!(!h.shell.needs_repaint());
+    }
+
+    #[test]
+    fn quick_randomize_in_main_edit_and_focus_uses_current_sync_mode() {
+        use bong::config::{BlockDecorMode, PlayerSurfaceBgMode};
+
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Bento);
+        h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let main = h.shell.last_randomize_btn_rect.expect("Main quick randomize");
+        let studio = h.shell.last_studio_btn_rect.expect("Main Studio button");
+        assert_eq!(main.left() - studio.right(), action_island::GAP);
+
+        h.click(&ctx, screen, main.center(), 0.04);
+        let cfg = &h.classic.appearance.m3e;
+        assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (1, 0));
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
+
+        h.shell.bento_state.edit_mode = true;
+        h.classic.appearance.m3e.sync_decor_random = true;
+        h.step(&ctx, screen, 0.08, Vec::new(), false);
+        let edit = h.shell.last_randomize_btn_rect.expect("Edit quick randomize");
+        h.click(&ctx, screen, edit.center(), 0.10);
+        let cfg = &h.classic.appearance.m3e;
+        assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (2, 1));
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+        h.shell.bento_state.exit_edit_mode();
+
+        h.shell.toggle_focus();
+        h.shell.toggle_settings();
+        let mut time = 0.12;
+        for _ in 0..70 {
+            time += 0.016;
+            h.step(&ctx, screen, time, Vec::new(), false);
+        }
+        // The Focus island has a single Mini Player icon between Randomize and the divider.
+        let focus_randomize = pos2(screen.right() - 240.0, TOP_BAR_H * 0.5);
+        assert_eq!(ctx.layer_id_at(focus_randomize), Some(M3eLayer::WindowChrome.layer_id()));
+        time += 0.016;
+        h.click(&ctx, screen, focus_randomize, time);
+        let cfg = &h.classic.appearance.m3e;
+        assert_eq!((cfg.backdrop_seed, cfg.block_decor_seed), (3, 2));
+        assert_eq!(cfg.focus_bg_mode, PlayerSurfaceBgMode::AppBackdrop);
+        assert_eq!(cfg.block_decor_mode, BlockDecorMode::Random);
+
+        h.classic.appearance.m3e.sync_decor_random = false;
+        time += 0.048;
+        h.click(&ctx, screen, focus_randomize, time);
+        assert_eq!(h.classic.appearance.m3e.backdrop_seed, 4);
+        assert_eq!(h.classic.appearance.m3e.block_decor_seed, 2);
+    }
+
+    #[test]
     fn top_bar_studio_and_settings_open_separate_destinations() {
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
@@ -9495,7 +9322,7 @@ mod tests {
 
         // Close & Minimize buttons in Top Bar remain 100% clickable while M3E Studio is open.
         let right_island = h.shell.last_right_island_rect();
-        let close_pos = pos2(right_island.right() - 24.0, right_island.center().y);
+        let close_pos = pos2(right_island.right() - 26.0, right_island.center().y);
         let win_close = h.click(&ctx, screen, close_pos, t + 0.05);
         assert!(win_close.close, "Close must remain clickable over M3E Studio scrim");
 
@@ -9520,7 +9347,7 @@ mod tests {
             );
         }
 
-        let min_pos = pos2(right_island.right() - 24.0 - 68.0, right_island.center().y);
+        let min_pos = pos2(right_island.right() - 26.0 - 76.0, right_island.center().y);
         let win_min = h.click(&ctx, screen, min_pos, t + 0.05);
         assert!(win_min.minimize, "Minimize must remain clickable while Queue Drawer is open");
     }
@@ -12571,10 +12398,8 @@ mod tests {
         }
         assert!(h.shell.focus_spring.value >= 0.999);
 
-        // In Focus top bar right island: right edge = screen.right() - 14.0, Frame margin = 10.0.
-        // Controls from right: Close (28), gap (6), Max (28), gap (6), Min (28), gap (6), Fullscreen (28).
-        // Fullscreen center x = 1280 - 14 - 10 - (3 * 34 + 14) = 1140.0, y = TOP_BAR_H * 0.5 = 29.0.
-        let fs_btn_pt = pos2(screen.right() - 140.0, TOP_BAR_H * 0.5);
+        // Fullscreen is the leftmost of four 32px window buttons with 6px gaps.
+        let fs_btn_pt = pos2(screen.right() - 154.0, TOP_BAR_H * 0.5);
         let mut toggled_fs = false;
         let mut other_win_act = false;
         for pressed in [true, false] {
@@ -13183,9 +13008,10 @@ mod tests {
         }
         let full_text = collect_rendered_text(&settings_frame.shapes);
         assert!(full_text.contains("M3E Studio Settings"));
-        assert!(full_text.contains("Backdrop Composition"));
-        assert!(full_text.contains("Player Bar & Typography"));
-        assert!(full_text.contains("Canvas Widgets"));
+        assert!(full_text.contains("Color & Theme"));
+        assert!(full_text.contains("Backdrop & Decor"));
+        assert!(full_text.contains("Type, Clock & Motion"));
+        assert!(full_text.contains("Canvas & Personal"));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::ui::i18n::{self, M3eTextKey};
 use crate::ui::m3e::color::M3ePalette;
 use crate::ui::m3e::controls::{
     ExpressiveSwitchState, NavIndicatorSpring, concentric_corner_radius, concentric_radius,
-    m3e_expressive_switch, m3e_pill_action_button, m3e_state_layer_alpha,
+    m3e_expressive_switch, m3e_pill_action_button,
 };
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
@@ -35,10 +35,12 @@ use crate::ui::row_drag::{self, Rows};
 use crate::ui::state::ViewsActions;
 use crate::ui::window_frame::handle_drag_response;
 
+use super::action_island::{self, Chrome as ActionIsland, TrailingAction};
 use super::shell::{
-    TOP_BAR_H, WindowCtrlKind, card_corner_radius, font_body, font_display, font_medium,
-    font_semibold, render_m3e_track_context_menu, render_window_ctrl_button,
+    TOP_BAR_H, card_corner_radius, font_body, font_display, font_medium,
+    font_semibold, render_m3e_track_context_menu,
 };
+use super::studio_decor_controls::trigger_m3e_randomize;
 
 pub const FOCUS_BOTTOM_BAR_H: f32 = 84.0;
 
@@ -647,11 +649,7 @@ fn render_focus_top_bar_strip(
         Sense::click_and_drag(),
     );
     let ctrl_alpha = crate::ui::classic::now_playing::np_ctrl_alpha(focus_t);
-    let island_fill = unorm_tint(palette.surface_container_low, 0.88);
-    let pill_r = CornerRadius::same(23);
-    let side_pad = 14.0_f32;
-    let island_h = 46.0_f32;
-    let island_top = top_bar_rect.center().y - island_h * 0.5;
+    let side_pad = action_island::SIDE_PAD;
 
     // Top-left collapse pill button (`v` chevron, 2-phase fade).
     let collapse_rect = Rect::from_min_size(
@@ -703,15 +701,15 @@ fn render_focus_top_bar_strip(
         },
     );
 
-    // Top-right action island (Option A): `[Studio] [Mini Player] [Fullscreen] | [Min] [Max] [Close]`.
-    let right_island_w = 247.0_f32;
-    let right_rect = Rect::from_min_size(
-        pos2(
-            (top_bar_rect.right() - side_pad - right_island_w).max(collapse_rect.right() + 10.0),
-            island_top,
-        ),
-        vec2(right_island_w, island_h),
-    );
+    let island = ActionIsland {
+        lang,
+        config: m3e_cfg,
+        studio_open: settings_open,
+        trailing: TrailingAction::MiniPlayer { enabled: ctrl_alpha > 0.05 },
+        window_maximized: input.window_maximized,
+        window_fullscreen: input.window_fullscreen,
+    };
+    let right_rect = action_island::bounds(top_bar_rect, 0.0, true);
     // Compact inline 3-mode background quick-toggle pill (left-click cycles, right-click opens popover).
     let bg_mode = m3e_cfg.focus_bg_mode;
     let bg_label = format!(
@@ -819,7 +817,7 @@ fn render_focus_top_bar_strip(
             .constrain_to(screen)
             .show(ui.ctx(), |ui| {
                 ui.set_width(pop_w);
-                let pop_out = super::studio_decor_controls::render_wave_ui2c3_controls(
+                let pop_out = super::studio_decor_controls::render_studio_decor_controls(
                     ui,
                     &mut draft_cfg,
                     palette,
@@ -846,146 +844,16 @@ fn render_focus_top_bar_strip(
             focus_out.needs_repaint = true;
         }
     }
-    crate::ui::classic::queue::child_no_advance(
-        ui,
-        UiBuilder::new()
-            .id_salt("m3e_focus_right_island")
-            .max_rect(right_rect)
-            .layout(Layout::top_down(Align::LEFT)),
-        |ui| {
-            Frame::new()
-                .fill(island_fill)
-                .corner_radius(pill_r)
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2((right_rect.width() - 20.0).max(20.0), 36.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-
-                            let studio_tip = format!(
-                                "{} ({})",
-                                i18n::m3e_text(lang, M3eTextKey::M3eSettings),
-                                crate::ui::hotkeys::format_action_hotkey(
-                                    &m3e_cfg.hotkeys,
-                                    bong::config::HotkeyAction::ToggleM3eStudio,
-                                )
-                            );
-                            let (st_r, st_resp) =
-                                ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                            let mut st_resp = st_resp.on_hover_cursor(CursorIcon::PointingHand);
-                            if !settings_open && !st_resp.clicked() {
-                                st_resp = st_resp.on_hover_text(studio_tip);
-                            }
-                            let st_state = m3e_state_layer_alpha(&st_resp);
-                            if settings_open {
-                                ui.painter().circle_filled(
-                                    st_r.center(),
-                                    18.0,
-                                    palette.primary_container,
-                                );
-                            }
-                            if st_state > 0.0 {
-                                let ink = if settings_open {
-                                    palette.on_primary_container
-                                } else {
-                                    palette.on_surface
-                                };
-                                ui.painter().circle_filled(
-                                    st_r.center(),
-                                    18.0,
-                                    unorm_tint(ink, st_state),
-                                );
-                            }
-                            super::shell::paint_m3e_studio_icon(
-                                ui.painter(),
-                                st_r.center(),
-                                16.0,
-                                if settings_open {
-                                    palette.on_primary_container
-                                } else {
-                                    palette.on_surface_variant
-                                },
-                            );
-                            if st_resp.clicked() {
-                                focus_out.toggle_settings = true;
-                            }
-
-                            let (mini_r, mini_resp) =
-                                ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-                            let mini_resp = mini_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(i18n::tr(
-                                    lang,
-                                    "Trình phát thu nhỏ",
-                                    "Mini Player",
-                                ));
-                            let mini_state = m3e_state_layer_alpha(&mini_resp);
-                            if mini_state > 0.0 && ctrl_alpha > 0.05 {
-                                ui.painter().circle_filled(
-                                    mini_r.center(),
-                                    18.0,
-                                    unorm_tint(palette.on_surface, mini_state * ctrl_alpha),
-                                );
-                            }
-                            vector::paint_icon(
-                                ui.painter(),
-                                IconKey::MiniPlayer,
-                                mini_r.center(),
-                                16.0,
-                                unorm_tint(palette.on_surface_variant, ctrl_alpha),
-                            );
-                            if ctrl_alpha > 0.05 && mini_resp.clicked() {
-                                out.win_actions.toggle_mini_player = true;
-                            }
-
-                            ui.add_space(2.0);
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Fullscreen,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            let (div_r, _) = ui.allocate_exact_size(vec2(5.0, 20.0), Sense::empty());
-                            ui.painter().line_segment(
-                                [
-                                    pos2(div_r.center().x, div_r.top() + 2.0),
-                                    pos2(div_r.center().x, div_r.bottom() - 2.0),
-                                ],
-                                Stroke::new(1.0_f32, unorm_tint(palette.outline_variant, 0.55 * ctrl_alpha)),
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Minimize,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Maximize,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                            render_window_ctrl_button(
-                                ui,
-                                palette,
-                                WindowCtrlKind::Close,
-                                input.window_maximized,
-                                input.window_fullscreen,
-                                &mut out.win_actions,
-                            );
-                        },
-                    );
-                });
-        },
-    );
+    let actions = island.render(ui, right_rect, palette, &mut out.win_actions, |_| {});
+    focus_out.toggle_settings |= actions.studio.clicked();
+    if actions.randomize.clicked() {
+        let config = focus_out.updated_m3e_config.get_or_insert_with(|| m3e_cfg.clone());
+        trigger_m3e_randomize(config);
+        // Reveal the layout being rerolled when Focus was showing a different surface.
+        config.focus_bg_mode = PlayerSurfaceBgMode::AppBackdrop;
+        focus_out.needs_repaint = true;
+    }
+    out.win_actions.toggle_mini_player |= actions.trailing.is_some_and(|response| response.clicked());
 
     let pointer_in_island = bg_drag_resp
         .interact_pointer_pos()
@@ -1095,28 +963,33 @@ pub(super) fn render_focus_sheet_overlay(
 
             let top_bar_rect =
                 Rect::from_min_size(full_sheet_rect.min, vec2(full_sheet_rect.width(), TOP_BAR_H));
-            crate::ui::classic::queue::child_no_advance(
-                ui,
-                UiBuilder::new()
-                    .id_salt("m3e_focus_top_bar")
-                    .max_rect(top_bar_rect),
-                |ui| {
-                    ui.set_clip_rect(visible_sheet.intersect(ui.clip_rect()));
-                    render_focus_top_bar_strip(
-                        ui,
-                        top_bar_rect,
-                        effective_palette,
-                        &classic.appearance.m3e,
-                        lang,
-                        t,
-                        settings_open,
-                        focus_state,
-                        input,
-                        out,
-                        &mut focus_out,
-                    );
-                },
-            );
+            let chrome_clip = top_bar_rect.intersect(visible_sheet);
+            if chrome_clip.is_positive() {
+                M3eLayer::WindowChrome
+                    .fixed_area(ctx, chrome_clip)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(chrome_clip.size());
+                        let mut chrome_ui = ui.new_child(
+                            UiBuilder::new()
+                                .id_salt("m3e_focus_top_bar")
+                                .max_rect(top_bar_rect),
+                        );
+                        chrome_ui.set_clip_rect(chrome_clip);
+                        render_focus_top_bar_strip(
+                            &mut chrome_ui,
+                            top_bar_rect,
+                            effective_palette,
+                            &classic.appearance.m3e,
+                            lang,
+                            t,
+                            settings_open,
+                            focus_state,
+                            input,
+                            out,
+                            &mut focus_out,
+                        );
+                    });
+            }
 
             let stage_rect = Rect::from_min_max(
                 pos2(full_sheet_rect.left(), top_bar_rect.bottom()),
@@ -1955,7 +1828,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_top_bar_active_tab_second_click_closes_and_mini_player_button_triggers() {
+    fn focus_top_bar_excludes_queue_tabs_and_mini_player_button_triggers() {
         let mut h = FocusViewState::default();
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
@@ -2108,9 +1981,9 @@ mod tests {
             "Option A: top-right island must not contain Up Next | Related tabs"
         );
 
-        // Mini Player icon button sits in the symmetric Option A top-right island.
+        // Mini Player sits just before the divider and window controls.
         for (i, pressed) in [true, false].into_iter().enumerate() {
-            let pt = pos2(1280.0 - 14.0 - 247.0 + 10.0 + 36.0 + 6.0 + 18.0, TOP_BAR_H * 0.5);
+            let pt = pos2(screen.right() - 202.0, TOP_BAR_H * 0.5);
             let (_, win_out) = render_top(
                 &mut h,
                 vec![
@@ -2473,7 +2346,7 @@ mod tests {
                 && bounds.top() >= 0.0
                 && bounds.bottom() < TOP_BAR_H
                 && bounds.width() < 18.0
-                && mesh.vertices.iter().any(|v| v.color == palette.on_surface_variant)
+                && mesh.vertices.iter().any(|v| v.color == palette.on_surface)
                 && mesh.texture_id == egui::TextureId::default()
         }).count();
         assert_eq!(studio_contours, 6, "Focus must render the shared Material Tune contours");

@@ -36,6 +36,11 @@ pub enum IconKey {
     Prev,
     Next,
     Shuffle,
+    Randomize,
+    BentoGrid,
+    Tune,
+    MinimizeWindow,
+    MaximizeWindow,
     Repeat,
     RepeatOne,
     UpNext,
@@ -68,7 +73,7 @@ pub enum IconKey {
 
 #[cfg(test)]
 impl IconKey {
-    pub const ALL_CORE: [IconKey; 32] = [
+    pub const ALL_CORE: [IconKey; 37] = [
         Self::Home,
         Self::Explore,
         Self::Feed,
@@ -84,6 +89,11 @@ impl IconKey {
         Self::Prev,
         Self::Next,
         Self::Shuffle,
+        Self::Randomize,
+        Self::BentoGrid,
+        Self::Tune,
+        Self::MinimizeWindow,
+        Self::MaximizeWindow,
         Self::Repeat,
         Self::RepeatOne,
         Self::UpNext,
@@ -373,6 +383,28 @@ const ICON_NAV_LIBRARY_FILLED: [VectorIcon; 2] = [
     fill24("M 13.1 4.6 L 16.2 3.8 Q 17.7 3.4 18.1 4.9 L 21.2 17.8 Q 21.6 19.3 20.1 19.7 L 17 20.5 Q 15.5 20.9 15.1 19.4 L 12 6.5 Q 11.6 5 13.1 4.6 Z"),
 ];
 
+const ICON_RANDOMIZE: [VectorIcon; 4] = [
+    stroke24("M 12 4 H 5.5 Q 3 4 3 6.5 V 18.5 Q 3 21 5.5 21 H 17.5 Q 20 21 20 18.5 V 12", 2.0),
+    fill24("M 8 7.5 A 1.5 1.5 0 1 1 8 10.5 A 1.5 1.5 0 1 1 8 7.5 Z"),
+    fill24("M 15 14.5 A 1.5 1.5 0 1 1 15 17.5 A 1.5 1.5 0 1 1 15 14.5 Z"),
+    fill24("M 17.5 2 Q 18 1 18.5 2 L 19.5 4.5 L 22 5.5 Q 23 6 22 6.5 L 19.5 7.5 L 18.5 10 Q 18 11 17.5 10 L 16.5 7.5 L 14 6.5 Q 13 6 14 5.5 L 16.5 4.5 Z"),
+];
+const ICON_BENTO_GRID: [VectorIcon; 4] = [
+    fill24("M 5 3 H 9 Q 11 3 11 5 V 9 Q 11 11 9 11 H 5 Q 3 11 3 9 V 5 Q 3 3 5 3 Z"),
+    fill24("M 15 3 H 19 Q 21 3 21 5 V 9 Q 21 11 19 11 H 15 Q 13 11 13 9 V 5 Q 13 3 15 3 Z"),
+    fill24("M 5 13 H 9 Q 11 13 11 15 V 19 Q 11 21 9 21 H 5 Q 3 21 3 19 V 15 Q 3 13 5 13 Z"),
+    fill24("M 15 13 H 19 Q 21 13 21 15 V 19 Q 21 21 19 21 H 15 Q 13 21 13 19 V 15 Q 13 13 15 13 Z"),
+];
+const ICON_TUNE: [VectorIcon; 3] = [
+    stroke24("M 4 6 H 10 M 10 3.5 V 8.5 M 10 6 H 20", 2.0),
+    stroke24("M 4 12 H 15 M 15 9.5 V 14.5 M 15 12 H 20", 2.0),
+    stroke24("M 4 18 H 12 M 12 15.5 V 20.5 M 12 18 H 20", 2.0),
+];
+const ICON_MINIMIZE_WINDOW: [VectorIcon; 1] = [stroke24("M 5 12 H 19", 2.0)];
+const ICON_MAXIMIZE_WINDOW: [VectorIcon; 1] = [
+    stroke24("M 6 4.5 H 18 Q 19.5 4.5 19.5 6 V 18 Q 19.5 19.5 18 19.5 H 6 Q 4.5 19.5 4.5 18 V 6 Q 4.5 4.5 6 4.5 Z", 1.8),
+];
+
 fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
         IconKey::Gear => &ICON_GEAR,
@@ -398,6 +430,11 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Prev => &ICON_PREV,
         IconKey::Next => &ICON_NEXT,
         IconKey::Shuffle => &ICON_SHUFFLE,
+        IconKey::Randomize => &ICON_RANDOMIZE,
+        IconKey::BentoGrid => &ICON_BENTO_GRID,
+        IconKey::Tune => &ICON_TUNE,
+        IconKey::MinimizeWindow => &ICON_MINIMIZE_WINDOW,
+        IconKey::MaximizeWindow => &ICON_MAXIMIZE_WINDOW,
         IconKey::Repeat => &ICON_REPEAT,
         IconKey::RepeatOne => &ICON_REPEAT_ONE,
         IconKey::UpNext => &ICON_UP_NEXT,
@@ -1151,6 +1188,11 @@ pub fn paint_icon_for_preset(
     color: Color32,
 ) {
     if !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    if key == IconKey::Tune {
+        use crate::ui::m3e::shapes::{MaterialSymbol, paint_material_symbol};
+        paint_material_symbol(painter, MaterialSymbol::Tune, center, size, color);
         return;
     }
     let ctx = painter.ctx();

@@ -740,6 +740,8 @@ pub struct M3eConfig {
     #[serde(default)]
     pub block_decor_seed: u64,
     #[serde(default)]
+    pub sync_decor_random: bool,
+    #[serde(default)]
     pub clock_font_preference: ClockFontPreference,
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
@@ -780,6 +782,7 @@ impl Default for M3eConfig {
             mini_player_bg_mode: PlayerSurfaceBgMode::Theme,
             block_decor_mode: BlockDecorMode::Default,
             block_decor_seed: 0,
+            sync_decor_random: false,
             clock_font_preference: ClockFontPreference::Rounded,
             hotkeys: HotkeyConfig::default(),
         }
@@ -1227,6 +1230,7 @@ mod tests {
             mini_player_bg_mode: PlayerSurfaceBgMode::AppBackdrop,
             block_decor_mode: BlockDecorMode::Random,
             block_decor_seed: 1337,
+            sync_decor_random: true,
             clock_font_preference: ClockFontPreference::Editorial,
             hotkeys: HotkeyConfig::default(),
         };
@@ -1388,6 +1392,7 @@ mod tests {
         assert_eq!(legacy.mini_player_bg_mode, PlayerSurfaceBgMode::Theme);
         assert_eq!(legacy.block_decor_mode, BlockDecorMode::Default);
         assert_eq!(legacy.block_decor_seed, 0);
+        assert!(!legacy.sync_decor_random);
         assert_eq!(legacy.clock_font_preference, ClockFontPreference::Rounded);
 
         let partial: M3eConfig = serde_json::from_str(
