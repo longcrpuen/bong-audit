@@ -8,6 +8,7 @@
 //! - Adaptive Compact Player Card (`row_span == 3` / compact window) preventing clipping
 
 use std::collections::{HashMap, HashSet};
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
 use bong::audio::AudioState;
@@ -1621,9 +1622,13 @@ pub struct BentoState {
     pub queue_group: DynamicButtonGroupState,
     up_next_flash: Spring1D,
     up_next_trace_progress: f32,
-    up_next_dwell_secs: f32,
+    up_next_orbit_phase: f32,
+    up_next_follow_progress: f32,
+    up_next_charge: f32,
+    up_next_wave_phase: f32,
+    up_next_burst_progress: f32,
+    up_next_burst_charge: f32,
     up_next_trace_alpha: Spring1D,
-    up_next_lock_pulse: Spring1D,
     up_next_keyboard_held: bool,
     up_next_pointer_held: bool,
     up_next_trace_active: bool,
@@ -1666,9 +1671,13 @@ impl Default for BentoState {
             queue_group: DynamicButtonGroupState::default(),
             up_next_flash: Spring1D::new(0.0, SpringSpec::new(180.0, 1.0)),
             up_next_trace_progress: 0.0,
-            up_next_dwell_secs: 0.0,
+            up_next_orbit_phase: 0.0,
+            up_next_follow_progress: 0.0,
+            up_next_charge: 0.0,
+            up_next_wave_phase: 0.0,
+            up_next_burst_progress: 0.0,
+            up_next_burst_charge: 0.0,
             up_next_trace_alpha: Spring1D::new(0.0, SLOW_EFFECTS),
-            up_next_lock_pulse: Spring1D::new(0.0, FAST_SPATIAL),
             up_next_keyboard_held: false,
             up_next_pointer_held: false,
             up_next_trace_active: false,
@@ -1693,9 +1702,7 @@ impl BentoState {
         if !self.up_next_is_held() || !self.up_next_trace_active {
             self.up_next_flash.snap(1.0);
             self.up_next_flash.set_target(0.0);
-            self.up_next_trace_progress = 0.0;
-            self.up_next_dwell_secs = 0.0;
-            self.up_next_lock_pulse.snap(0.0);
+            self.reset_up_next_trace();
             self.up_next_trace_alpha.snap(1.0);
             self.up_next_trace_active = true;
         }
@@ -1719,42 +1726,99 @@ impl BentoState {
         self.up_next_pointer_held = held;
     }
 
+    fn reset_up_next_trace(&mut self) {
+        self.up_next_trace_progress = 0.0;
+        self.up_next_orbit_phase = 0.0;
+        self.up_next_follow_progress = 0.0;
+        self.up_next_charge = 0.0;
+        self.up_next_wave_phase = 0.0;
+        self.up_next_burst_progress = 0.0;
+        self.up_next_burst_charge = 0.0;
+        self.up_next_trace_alpha.snap(0.0);
+        self.up_next_trace_active = false;
+    }
+
+    fn step_up_next_charge(&mut self, dt: f32) -> f32 {
+        const CHARGE_SECS: f32 = 1.65;
+        self.up_next_charge = (self.up_next_charge + dt / CHARGE_SECS).min(1.0);
+        let charge_eased = queue_charge_eased(self.up_next_charge);
+        self.up_next_wave_phase =
+            (self.up_next_wave_phase + dt * TAU * (1.0 + 1.8 * charge_eased)).rem_euclid(TAU);
+        charge_eased
+    }
+
     fn step_up_next_trace(&mut self, dt: f32) -> bool {
         if !self.up_next_trace_active {
             return false;
         }
-        const TRACE_SECS: f32 = 0.72;
-        const TAP_DWELL_SECS: f32 = 0.24;
-        let step_dt = dt.clamp(0.0, 0.05);
+        const CHASE_SECS: f32 = 0.56;
+        const ORBIT_SPEED: f32 = 0.62;
+        const TAP_FOLLOW_SECS: f32 = 0.44;
+        const BURST_SECS: f32 = 0.42;
+        const BURST_MIN_CHARGE: f32 = 0.08;
+
+        let mut step_dt = dt.clamp(0.0, 0.05);
         let held = self.up_next_is_held();
         if self.up_next_trace_progress < 1.0 {
-            self.up_next_trace_progress =
-                (self.up_next_trace_progress + step_dt / TRACE_SECS).min(1.0);
-            if self.up_next_trace_progress == 1.0 {
-                self.up_next_lock_pulse.set_target(1.0);
+            let old = self.up_next_trace_progress;
+            let time_to_join = (1.0 - old) * CHASE_SECS;
+            let chase_dt = step_dt.min(time_to_join);
+            let progress = if step_dt >= time_to_join { 1.0 } else { old + chase_dt / CHASE_SECS };
+            self.up_next_trace_progress = progress;
+            self.up_next_orbit_phase = (self.up_next_orbit_phase + chase_dt * ORBIT_SPEED).rem_euclid(1.0);
+            if held && progress > 0.85 {
+                self.step_up_next_charge((progress - old.max(0.85)) * CHASE_SECS);
             }
-            return true;
+            step_dt -= chase_dt;
+            if progress < 1.0 || step_dt <= 0.0 {
+                return true;
+            }
         }
-        // Give a tap the full bloom, and count time spent locked toward that same dwell.
-        let dwell_remaining = TAP_DWELL_SECS - self.up_next_dwell_secs;
-        self.up_next_dwell_secs = (self.up_next_dwell_secs + step_dt).min(TAP_DWELL_SECS);
-        let pulse_animating = self.up_next_lock_pulse.step(step_dt);
+
         if held {
-            return pulse_animating;
-        }
-        if step_dt < dwell_remaining {
+            let charge_eased = self.step_up_next_charge(step_dt);
+            self.up_next_orbit_phase =
+                (self.up_next_orbit_phase + step_dt * (0.22 + 0.35 * charge_eased)).rem_euclid(1.0);
             return true;
         }
 
-        self.up_next_trace_alpha.set_target(0.0);
-        let needs_repaint = self.up_next_trace_alpha.step(step_dt - dwell_remaining);
-        if !needs_repaint {
-            self.up_next_trace_progress = 0.0;
-            self.up_next_dwell_secs = 0.0;
-            self.up_next_trace_active = false;
-            self.up_next_lock_pulse.snap(0.0);
+        if self.up_next_burst_charge > 0.0 || self.up_next_charge >= BURST_MIN_CHARGE {
+            if self.up_next_burst_charge == 0.0 {
+                self.up_next_burst_charge = std::mem::take(&mut self.up_next_charge);
+                self.up_next_burst_progress = 0.0;
+            }
+            self.up_next_burst_progress = (self.up_next_burst_progress + step_dt / BURST_SECS).min(1.0);
+            if self.up_next_burst_progress >= 1.0 {
+                self.reset_up_next_trace();
+                return false;
+            }
+            return true;
         }
-        needs_repaint
+
+        self.up_next_charge = 0.0;
+        let old_progress = self.up_next_follow_progress;
+        let old_time = old_progress.sqrt();
+        let remaining_secs = (1.0 - old_time) * TAP_FOLLOW_SECS;
+        let follow_dt = step_dt.min(remaining_secs);
+        let time = if step_dt >= remaining_secs { 1.0 } else { old_time + follow_dt / TAP_FOLLOW_SECS };
+        let progress = time * time;
+        self.up_next_follow_progress = progress;
+        // Ease into the braking so velocity carries through the join. Integrate
+        // the squared progress over this frame to keep the orbit independent of frame rate.
+        let mean_progress = (old_progress + old_time * time + progress) / 3.0;
+        let orbit_delta = follow_dt * ORBIT_SPEED * (1.0 - mean_progress);
+        self.up_next_orbit_phase = (self.up_next_orbit_phase + orbit_delta).rem_euclid(1.0);
+
+        if time >= 0.40 {
+            self.up_next_trace_alpha.set_target(0.0);
+            let fade_dt = step_dt - (0.40 - old_time).max(0.0) * TAP_FOLLOW_SECS;
+            let fading = self.up_next_trace_alpha.step(fade_dt.max(0.0));
+            if time >= 1.0 && !fading {
+                self.reset_up_next_trace();
+                return false;
+            }
+        }
+        true
     }
 
     #[cfg(test)]
@@ -2051,6 +2115,9 @@ pub fn render_bento_canvas(
                 };
 
                 let mut draw_widget = |ui: &mut Ui| {
+                    // Only the trace can extend outside the card clip, and it still follows arrival.
+                    let queue_trace_painter = (placement.id == WIDGET_UP_NEXT && bento.up_next_trace_active)
+                        .then(|| ui.painter().with_clip_rect(cell_rect.expand(26.0)));
                     ui.scope_builder(
                         UiBuilder::new()
                             .id_salt(("m3e_bento_cell", placement.id.as_str()))
@@ -2093,16 +2160,12 @@ pub fn render_bento_canvas(
                                     role,
                                     &mut out,
                                 ),
-                                WIDGET_UP_NEXT => render_queue_card(
-                                    ui,
-                                    cell_rect,
-                                    config,
-                                    bento,
-                                    &mut input,
-                                    card_r,
-                                    role,
-                                    &mut out,
-                                ),
+                                WIDGET_UP_NEXT => {
+                                    render_queue_card(ui, cell_rect, config, bento, &mut input, card_r, role, &mut out);
+                                    if let Some(painter) = &queue_trace_painter {
+                                        paint_rounded_rect_perimeter_trace(painter, cell_rect, card_r, bento, input.palette);
+                                    }
+                                }
                                 WIDGET_HEATMAP => render_heatmap_widget(
                                     ui,
                                     cell_rect,
@@ -3996,12 +4059,12 @@ fn render_queue_card(
         role
     };
     let (surface, _, _) = safe_role.resolve(palette);
-    let flash = bento.up_next_flash.value.clamp(0.0, 1.0);
-    let trace_alpha = bento.up_next_trace_alpha.value;
-    let lock_pulse = bento.up_next_lock_pulse.value.max(0.0);
-    let lock = lock_pulse.min(1.0);
-    let flash_fill = mix_rgb(surface, palette.secondary_container, flash * 0.24);
-    let card_fill = mix_rgb(flash_fill, palette.primary, trace_alpha * lock * 0.11);
+    let flash = if bento.up_next_is_held() || bento.up_next_trace_progress >= 1.0 {
+        0.0
+    } else {
+        bento.up_next_flash.value.clamp(0.0, 1.0)
+    };
+    let card_fill = mix_rgb(surface, palette.secondary_container, flash * 0.12);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
 
     let radius = f32::from(card_r.nw);
@@ -4078,126 +4141,183 @@ fn render_queue_card(
             }
         },
     );
-    if bento.up_next_trace_active && trace_alpha > 0.005 {
-        paint_rounded_rect_perimeter_trace(
-            ui.painter(),
-            card_rect,
-            card_r,
-            bento.up_next_trace_progress,
-            trace_alpha,
-            lock_pulse,
-            palette,
-        );
+}
+
+fn queue_charge_eased(charge: f32) -> f32 {
+    1.0 - (1.0 - charge).powf(1.5)
+}
+
+/// Arc-length parameterization of the clockwise inset rounded rectangle.
+struct QueuePerimeter {
+    rect: Rect,
+    radius: f32,
+    horizontal: f32,
+    vertical: f32,
+    total: f32,
+    wave_count: f32,
+    samples: f32,
+}
+
+impl QueuePerimeter {
+    fn new(rect: Rect, rounding: CornerRadius) -> Option<Self> {
+        const WAVY_WAVELENGTH_PX: f32 = 40.0;
+        let rect = rect.shrink(1.5);
+        if !rect.is_positive() {
+            return None;
+        }
+        let radius = (f32::from(rounding.nw) - 1.5)
+            .clamp(0.0, rect.width().min(rect.height()) * 0.5);
+        let horizontal = rect.width() - 2.0 * radius;
+        let vertical = rect.height() - 2.0 * radius;
+        let total = 2.0 * (horizontal + vertical) + TAU * radius;
+        Some(Self {
+            rect,
+            radius,
+            horizontal,
+            vertical,
+            total,
+            wave_count: (total / WAVY_WAVELENGTH_PX).round().max(8.0),
+            samples: 180.0_f32.max((total / 5.0).ceil()),
+        })
+    }
+
+    fn sample_wavy(&self, u: f32, wave_amp: f32, wave_phase: f32, radial_offset: f32) -> Pos2 {
+        let u = u.rem_euclid(1.0);
+        let (base, tangent) = self.sample_base(u);
+        let normal = vec2(tangent.y, -tangent.x);
+        let wave = wave_amp * (u * self.wave_count * TAU - wave_phase).sin();
+        base + normal * (wave + radial_offset)
+    }
+
+    fn sample_base(&self, u: f32) -> (Pos2, Vec2) {
+        let r = self.radius;
+        let arc_len = r * FRAC_PI_2;
+        let mut distance = (u * self.total - 0.5 * self.horizontal).rem_euclid(self.total);
+        let corners = [
+            (self.rect.right_top() + vec2(-r, r), -FRAC_PI_2, Vec2::X, self.vertical),
+            (self.rect.right_bottom() + vec2(-r, -r), 0.0, Vec2::Y, self.horizontal),
+            (self.rect.left_bottom() + vec2(r, -r), FRAC_PI_2, -Vec2::X, self.vertical),
+            (self.rect.left_top() + vec2(r, r), 2.0 * FRAC_PI_2, -Vec2::Y, self.horizontal),
+        ];
+        for (center, start_angle, side_normal, side_len) in corners {
+            if distance < arc_len {
+                let normal = Vec2::angled(start_angle + distance / r);
+                return (center + normal * r, vec2(-normal.y, normal.x));
+            }
+            distance -= arc_len;
+            let tangent = vec2(-side_normal.y, side_normal.x);
+            if distance <= side_len {
+                return (center + side_normal * r + tangent * distance, tangent);
+            }
+            distance -= side_len;
+        }
+        // The lap endpoint can round above the last segment by a fraction of a pixel.
+        (pos2(self.rect.right() - r, self.rect.top()), Vec2::X)
+    }
+
+    fn arc(&self, tail: f32, head: f32, sample: impl Fn(f32) -> Pos2) -> Vec<Pos2> {
+        let first = (tail * self.samples).floor() as i32 + 1;
+        let end = (head * self.samples).ceil() as i32;
+        std::iter::once(sample(tail))
+            .chain((first..end).map(|i| sample(i as f32 / self.samples)))
+            .chain(std::iter::once(sample(head)))
+            .collect()
+    }
+
+    fn ring(&self, sample: impl Fn(f32) -> Pos2) -> Vec<Pos2> {
+        (0..self.samples as usize).map(|i| sample(i as f32 / self.samples)).collect()
     }
 }
 
-fn chasing_arc(progress: f32) -> (f32, f32) {
-    let tail = progress * 0.45;
-    (tail, tail + progress)
+fn rounded_queue_arc(points: Vec<Pos2>, stroke: Stroke) -> Shape {
+    let first = points[0];
+    let last = points[points.len() - 1];
+    Shape::Vec(vec![
+        Shape::line(points, stroke),
+        Shape::circle_filled(first, stroke.width * 0.5, stroke.color),
+        Shape::circle_filled(last, stroke.width * 0.5, stroke.color),
+    ])
 }
 
-/// Paints the chase and lock on the same clockwise rounded perimeter.
+fn paint_queue_trace_burst(painter: &egui::Painter, path: &QueuePerimeter, bento: &BentoState, palette: &M3ePalette) {
+    const SHARD_COUNT: u16 = 12;
+    let charge = bento.up_next_burst_charge;
+    let remaining = 1.0 - bento.up_next_burst_progress;
+    let b = 1.0 - remaining.powi(3);
+    let fade = remaining.powi(2);
+    let span = (0.86 - 0.64 * b) / f32::from(SHARD_COUNT);
+    let radial = (4.0 + 14.0 * charge) * b;
+    let wave_amp = 3.4 * charge * (1.0 - b);
+    let sample = |u| path.sample_wavy(u, wave_amp, bento.up_next_wave_phase, radial);
+    let width = (2.6 + 3.6 * charge) * (1.0 - 0.55 * b);
+    let color = mix_rgb(palette.primary, palette.tertiary, 0.80 * charge);
+    let core = Stroke::new(width, unorm_tint(color, fade));
+    let halo = Stroke::new(width + 3.5, unorm_tint(palette.primary_container, 0.35 * fade));
+
+    for i in 0..SHARD_COUNT {
+        let center = bento.up_next_orbit_phase + f32::from(i) / f32::from(SHARD_COUNT);
+        let points = path.arc(center - span * 0.5, center + span * 0.5, sample);
+        painter.add(Shape::Vec(vec![
+            rounded_queue_arc(points.clone(), halo),
+            rounded_queue_arc(points, core),
+        ]));
+    }
+
+    let shock_radius = (6.0 + 18.0 * charge) * b;
+    painter.add(Shape::closed_line(
+        path.ring(|u| path.sample_wavy(u, 0.0, 0.0, shock_radius)),
+        Stroke::new(
+            (2.4 + 1.4 * charge) * (1.0 - 0.70 * b),
+            unorm_tint(palette.tertiary, 0.58 * charge * fade),
+        ),
+    ));
+}
+
+/// Uses one perimeter for the chasing arc, closed wave and releasing shards.
 fn paint_rounded_rect_perimeter_trace(
     painter: &egui::Painter,
     rect: Rect,
     rounding: CornerRadius,
-    progress: f32,
-    alpha: f32,
-    lock_pulse: f32,
+    bento: &BentoState,
     palette: &M3ePalette,
 ) {
-    use std::f32::consts::FRAC_PI_2;
-
-    let p = progress.clamp(0.0, 1.0);
-    let a = alpha.clamp(0.0, 1.0);
-    let inset_rect = rect.shrink(1.5);
-    if p <= 0.001 || a <= 0.001 || !inset_rect.is_positive() {
+    let p = bento.up_next_trace_progress;
+    let alpha = bento.up_next_trace_alpha.value;
+    if !bento.up_next_trace_active || p <= 0.0 || alpha <= 0.001 {
+        return;
+    }
+    let Some(path) = QueuePerimeter::new(rect, rounding) else { return };
+    if bento.up_next_burst_charge > 0.0 {
+        paint_queue_trace_burst(painter, &path, bento, palette);
         return;
     }
 
-    let max_r = inset_rect.width().min(inset_rect.height()) * 0.5;
-    let r = (f32::from(rounding.nw) - 1.5).clamp(0.0, max_r);
-    let top_center = pos2(inset_rect.center().x, inset_rect.top());
-    let corners = [
-        (inset_rect.right_top() + vec2(-r, r), -FRAC_PI_2),
-        (inset_rect.right_bottom() + vec2(-r, -r), 0.0),
-        (inset_rect.left_bottom() + vec2(r, -r), FRAC_PI_2),
-        (inset_rect.left_top() + vec2(r, r), 2.0 * FRAC_PI_2),
-    ];
-    const ARC_STEPS: u16 = 10;
-    let mut points = Vec::with_capacity(2 + corners.len() * (usize::from(ARC_STEPS) + 1));
-    points.push(top_center);
-    for (center, start) in corners {
-        for i in 0..=ARC_STEPS {
-            let angle = start + FRAC_PI_2 * (f32::from(i) / f32::from(ARC_STEPS));
-            points.push(center + Vec2::angled(angle) * r);
-        }
-    }
-    // A zero radius or a capsule can make corner samples coincide.
-    points.dedup_by(|a, b| a.distance_sq(*b) < 1e-8);
-    if points.last().is_some_and(|end| end.distance_sq(top_center) < 1e-8) {
-        points.pop();
-    }
-
-    let lock_clamped = lock_pulse.min(1.0);
-    let core_width = 2.6 + 1.15 * lock_pulse;
+    let orbit = bento.up_next_orbit_phase;
+    let charge_eased = if p < 1.0 { 0.0 } else { queue_charge_eased(bento.up_next_charge) };
+    let core_width = 2.6 + 3.6 * charge_eased;
     let halo = Stroke::new(
-        core_width + 4.0,
-        unorm_tint(palette.primary_container, a * (0.34 + 0.24 * lock_clamped)),
+        core_width + 3.5 + 3.0 * charge_eased,
+        unorm_tint(palette.primary_container, alpha * (0.30 + 0.28 * charge_eased)),
     );
-    let core_color = mix_rgb(palette.primary, palette.tertiary, (lock_pulse - 0.85).clamp(0.0, 0.35));
-    let core = Stroke::new(core_width, unorm_tint(core_color, a));
+    let core_color = mix_rgb(palette.primary, palette.tertiary, 0.72 * charge_eased);
+    let core = Stroke::new(core_width, unorm_tint(core_color, alpha));
+    let crest = Stroke::new(core_width + 0.6, unorm_tint(palette.tertiary, alpha));
+    let sample = |u| path.sample_wavy(u, 3.4 * charge_eased, bento.up_next_wave_phase, 0.0);
 
-    if p >= 1.0 {
-        painter.add(Shape::closed_line(points.clone(), halo));
-        painter.add(Shape::closed_line(points, core));
-        return;
+    if p < 1.0 {
+        let coverage = 1.0 - (1.0 - p).powi(3);
+        let head = orbit + coverage;
+        let arc = path.arc(orbit, head, sample);
+        painter.add(Shape::line(arc.clone(), halo));
+        painter.add(Shape::line(arc, core));
+        painter.add(Shape::line(path.arc(orbit.max(head - 0.24), head, sample), crest));
+    } else {
+        let ring = path.ring(sample);
+        painter.add(Shape::closed_line(ring.clone(), halo));
+        painter.add(Shape::closed_line(ring, core));
+        let half_span = if charge_eased > 0.0 { 0.11 } else { 0.13 };
+        painter.add(Shape::line(path.arc(orbit - half_span, orbit + half_span, sample), crest));
     }
-
-    points.push(top_center);
-    let mut distances = Vec::with_capacity(points.len());
-    distances.push(0.0);
-    let mut total = 0.0;
-    for segment in points.windows(2) {
-        total += segment[0].distance(segment[1]);
-        distances.push(total);
-    }
-    if total <= 1.0 {
-        return;
-    }
-    let sample_at = |dist: f32| {
-        let dist = dist.rem_euclid(total);
-        let idx = distances.partition_point(|&d| d <= dist).clamp(1, points.len() - 1);
-        let d0 = distances[idx - 1];
-        let d1 = distances[idx];
-        points[idx - 1].lerp(points[idx], (dist - d0) / (d1 - d0))
-    };
-    let arc_points = |tail: f32, head: f32| {
-        let start = tail * total;
-        let end = head * total;
-        let mut arc = vec![sample_at(start)];
-        for offset in [0.0, total] {
-            for (&point, &distance) in points.iter().zip(&distances).take(points.len() - 1) {
-                let distance = distance + offset;
-                if distance > start && distance < end {
-                    arc.push(point);
-                }
-            }
-        }
-        arc.push(sample_at(end));
-        arc
-    };
-
-    let eased_p = p * p * (3.0 - 2.0 * p);
-    let (tail, head) = chasing_arc(eased_p);
-    let arc = arc_points(tail, head);
-    painter.add(Shape::line(arc.clone(), halo));
-    painter.add(Shape::line(arc, core));
-    let tip_alpha = ((1.0 - p) / 0.22).clamp(0.0, 1.0) * a;
-    painter.add(Shape::line(
-        arc_points(tail.max(head - 0.22), head),
-        Stroke::new(core_width + 0.6, unorm_tint(palette.tertiary, tip_alpha)),
-    ));
 }
 
 fn render_up_next_list(
@@ -8989,50 +9109,47 @@ mod tests {
     }
 
     #[test]
-    fn up_next_chasing_arc_advances_and_wraps_clockwise() {
-        let (tail_early, head_early) = chasing_arc(0.25);
-        let (tail_late, head_late) = chasing_arc(0.80);
-        assert!(tail_late > tail_early && tail_early > 0.0);
-        assert!(head_late > 1.0 && head_late > head_early);
-        assert!((head_late - tail_late - 0.80).abs() < 1e-6);
-
+    fn up_next_tap_orbits_across_the_join_and_settles() {
         let mut bento = BentoState::default();
         bento.focus_up_next_card();
-        assert_eq!(bento.up_next_trace_progress, 0.0);
-        assert_eq!(bento.up_next_dwell_secs, 0.0);
-        for _ in 0..17 {
-            assert!(bento.step_up_next_trace(0.04));
-        }
-        assert!((bento.up_next_trace_progress - 0.68 / 0.72).abs() < 1e-5);
-        assert_eq!(bento.up_next_lock_pulse.value, 0.0);
-        assert!(bento.step_up_next_trace(0.041));
-        assert_eq!(bento.up_next_trace_progress, 1.0);
-        assert_eq!(bento.up_next_lock_pulse.target, 1.0);
-
-        let mut peak = 0.0_f32;
-        for _ in 0..23 {
-            assert!(bento.step_up_next_trace(0.01));
-            peak = peak.max(bento.up_next_lock_pulse.value);
-            assert_eq!(bento.up_next_trace_alpha.value, 1.0);
-        }
-        assert!(peak > 1.08, "tap bloom should overshoot, got {peak}");
-        assert!(bento.step_up_next_trace(0.02));
-        assert!((0.95..0.99).contains(&bento.up_next_trace_alpha.value));
-        for _ in 0..6 {
+        for _ in 0..11 {
             assert!(bento.step_up_next_trace(0.05));
         }
-        for _ in 0..4 {
-            bento.step_up_next_trace(0.05);
+        assert!((bento.up_next_trace_progress - 0.55 / 0.56).abs() < 1e-5);
+        let before_join = bento.up_next_orbit_phase;
+
+        assert!(bento.step_up_next_trace(0.02));
+        assert_eq!(bento.up_next_trace_progress, 1.0);
+        assert!(bento.up_next_follow_progress > 0.0);
+        assert!(bento.up_next_orbit_phase > before_join + 0.012);
+        assert_eq!(bento.up_next_charge, 0.0);
+        assert_eq!(bento.up_next_burst_charge, 0.0);
+        let at_join = bento.up_next_orbit_phase;
+        for _ in 0..3 {
+            assert!(bento.step_up_next_trace(0.05));
+            assert_eq!(bento.up_next_trace_alpha.value, 1.0);
+        }
+        assert!(bento.up_next_orbit_phase > at_join + 0.07);
+        assert!(bento.step_up_next_trace(0.03));
+        assert!(bento.up_next_trace_alpha.value < 1.0);
+        for _ in 0..5 {
+            assert!(bento.step_up_next_trace(0.05));
+        }
+        assert!((0.18..0.30).contains(&(bento.up_next_orbit_phase - 0.56 * 0.62)));
+        for _ in 0..12 {
+            if !bento.step_up_next_trace(0.05) {
+                break;
+            }
         }
         assert!(!bento.up_next_trace_active);
-        assert_eq!(bento.up_next_trace_progress, 0.0);
-        assert_eq!(bento.up_next_dwell_secs, 0.0);
+        assert!(!bento.step_up_next_trace(0.05));
+        assert_eq!(bento.up_next_follow_progress, 0.0);
+        assert_eq!(bento.up_next_orbit_phase, 0.0);
         assert_eq!(bento.up_next_trace_alpha.value, 0.0);
-        assert_eq!(bento.up_next_lock_pulse.value, 0.0);
     }
 
     #[test]
-    fn up_next_queue_key_locks_until_both_inputs_release() {
+    fn up_next_queue_key_and_pointer_charge_until_both_release() {
         let ctx = egui::Context::default();
         let hotkeys = bong::config::HotkeyConfig::default();
         let mut bento = BentoState::default();
@@ -9050,51 +9167,80 @@ mod tests {
                 },
                 |ctx| bento.set_up_next_keyboard_held(crate::app::queue_shortcut_held(ctx, &hotkeys)),
             );
-            bento.up_next_keyboard_held
         };
-        assert!(update_key(&mut bento, true));
-        assert!(bento.up_next_trace_active);
-        for _ in 0..17 {
-            assert!(bento.step_up_next_trace(0.04));
-        }
-        assert!(bento.up_next_trace_progress < 1.0);
-        assert!(bento.step_up_next_trace(0.041));
-        let mut peak = 0.0_f32;
-        for _ in 0..60 {
-            let animating = bento.step_up_next_trace(0.01);
-            peak = peak.max(bento.up_next_lock_pulse.value);
-            assert_eq!(bento.up_next_trace_alpha.value, 1.0);
-            if !animating {
-                break;
-            }
-        }
-        assert!(peak > 1.08, "hold bloom should overshoot, got {peak}");
-        assert_eq!(bento.up_next_trace_progress, 1.0);
-        assert_eq!(bento.up_next_lock_pulse.value, 1.0);
-        assert_eq!(bento.up_next_trace_alpha.value, 1.0);
-        assert!(!bento.step_up_next_trace(0.04));
-
-        bento.set_up_next_pointer_held(true);
-        bento.set_up_next_pointer_held(false);
-        assert!(!bento.step_up_next_trace(0.04));
-        bento.set_up_next_pointer_held(true);
-        assert!(!update_key(&mut bento, false));
-        assert!(!bento.step_up_next_trace(0.04));
-        bento.set_up_next_pointer_held(false);
-        assert!(bento.step_up_next_trace(0.05));
-        assert!((0.0..1.0).contains(&bento.up_next_trace_alpha.value));
-        for _ in 0..5 {
+        update_key(&mut bento, true);
+        for _ in 0..10 {
             assert!(bento.step_up_next_trace(0.05));
         }
-        for _ in 0..4 {
-            bento.step_up_next_trace(0.05);
+        assert!((0.85..1.0).contains(&bento.up_next_trace_progress));
+        assert!(bento.up_next_charge > 0.0 && bento.up_next_charge < 0.08);
+        assert!(bento.up_next_wave_phase > 0.0);
+
+        bento.set_up_next_pointer_held(true);
+        update_key(&mut bento, false);
+        assert!(bento.up_next_is_held());
+        for _ in 0..35 {
+            assert!(bento.step_up_next_trace(0.05));
         }
+        assert_eq!(bento.up_next_charge, 1.0);
+        assert_eq!(bento.up_next_trace_alpha.value, 1.0);
+        assert_eq!(bento.up_next_burst_charge, 0.0);
+        let phase = bento.up_next_wave_phase;
+        assert!(bento.step_up_next_trace(1.0 / 144.0));
+        assert!((bento.up_next_wave_phase - phase).rem_euclid(TAU) > 0.1);
+
+        bento.set_up_next_pointer_held(false);
+        assert!(bento.step_up_next_trace(0.05));
+        assert_eq!(bento.up_next_burst_charge, 1.0);
+        assert_eq!(bento.up_next_charge, 0.0);
+        assert!(bento.up_next_burst_progress > 0.0);
+        let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(240.0, 160.0));
+        let fragments = queue_trace_shapes(&bento, rect);
+        let [shards @ .., Shape::Path(shockwave)] = fragments.as_slice() else {
+            panic!("expected shards followed by one closed shockwave");
+        };
+        assert_eq!(shards.len(), 12);
+        assert!(shards.iter().all(|shape| matches!(shape, Shape::Vec(layers) if layers.len() == 2)));
+        assert!(shockwave.closed);
+        assert!(Rect::from_points(&shockwave.points).contains_rect(rect.expand(5.0)));
+
+        for _ in 0..7 {
+            assert!(bento.step_up_next_trace(0.05));
+        }
+        assert!(!bento.step_up_next_trace(0.05));
         assert!(!bento.up_next_trace_active);
         assert!(!bento.step_up_next_trace(0.05));
+        assert_eq!(
+            [bento.up_next_trace_progress, bento.up_next_orbit_phase, bento.up_next_follow_progress,
+                bento.up_next_charge, bento.up_next_wave_phase, bento.up_next_burst_progress,
+                bento.up_next_burst_charge, bento.up_next_trace_alpha.value],
+            [0.0; 8],
+        );
     }
 
     #[test]
-    fn up_next_perimeter_closes_on_the_chase_geometry() {
+    fn up_next_pointer_restarts_an_active_burst() {
+        let mut bento = BentoState::default();
+        bento.set_up_next_pointer_held(true);
+        for _ in 0..20 {
+            assert!(bento.step_up_next_trace(0.05));
+        }
+        let charge = bento.up_next_charge;
+        bento.set_up_next_pointer_held(false);
+        assert!(bento.step_up_next_trace(0.05));
+        assert!(charge >= 0.08);
+        assert_eq!(bento.up_next_burst_charge, charge);
+
+        bento.set_up_next_pointer_held(true);
+        assert!(bento.up_next_trace_active);
+        assert_eq!(bento.up_next_burst_charge, 0.0);
+        assert_eq!(bento.up_next_burst_progress, 0.0);
+        assert_eq!(bento.up_next_trace_progress, 0.0);
+        assert!(bento.step_up_next_trace(0.05));
+        assert!((0.0..1.0).contains(&bento.up_next_trace_progress));
+    }
+
+    fn queue_trace_shapes(bento: &BentoState, rect: Rect) -> Vec<Shape> {
         let ctx = egui::Context::default();
         let palette = generate_palette(
             DEFAULT_M3E_SEED,
@@ -9102,40 +9248,62 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
+        ctx.run(egui::RawInput::default(), |ctx| {
+            paint_rounded_rect_perimeter_trace(
+                &ctx.layer_painter(egui::LayerId::background()),
+                rect,
+                CornerRadius::same(24),
+                bento,
+                &palette,
+            );
+        })
+        .shapes
+        .into_iter()
+        .map(|clipped| clipped.shape)
+        .collect()
+    }
+
+    #[test]
+    fn up_next_perimeter_closes_on_the_chase_geometry() {
         let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 160.0));
-        let paint = |progress, lock| {
-            ctx.run(egui::RawInput::default(), |ctx| {
-                paint_rounded_rect_perimeter_trace(
-                    &ctx.layer_painter(egui::LayerId::background()),
-                    rect,
-                    CornerRadius::same(24),
-                    progress,
-                    1.0,
-                    lock,
-                    &palette,
-                );
-            })
-            .shapes
-            .into_iter()
-            .filter_map(|clipped| match clipped.shape {
-                Shape::Path(path) => Some(path),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+        let mut bento = BentoState::default();
+        bento.focus_up_next_card();
+        bento.up_next_trace_progress = 0.99;
+        bento.up_next_orbit_phase = 0.347;
+        let chase = queue_trace_shapes(&bento, rect);
+        bento.up_next_trace_progress = 1.0;
+        let follow = queue_trace_shapes(&bento, rect);
+        let [Shape::Path(chase_halo), Shape::Path(chase_core), Shape::Path(chase_crest)] =
+            chase.as_slice()
+        else {
+            panic!("expected three open chase paths");
         };
-        let chase = paint(0.99, 0.0);
-        let lock = paint(1.0, 1.095);
-        assert_eq!(chase.len(), 3);
-        assert_eq!(lock.len(), 2);
-        assert!(!chase[0].closed && !chase[1].closed && !chase[2].closed);
-        assert!(lock[0].closed && lock[1].closed);
-        assert_eq!(chase[0].points, chase[1].points);
-        assert_eq!(lock[0].points, lock[1].points);
-        assert_ne!(lock[1].points.first(), lock[1].points.last());
-        assert_eq!(Rect::from_points(&chase[1].points), rect.shrink(1.5));
-        assert_eq!(Rect::from_points(&lock[1].points), rect.shrink(1.5));
-        assert!((lock[0].stroke.width - lock[1].stroke.width - 4.0).abs() < 1e-5);
-        assert!(lock[1].stroke.width > 2.6 + 1.15, "bloom uses the spring overshoot");
+        let [Shape::Path(follow_halo), Shape::Path(follow_core), Shape::Path(follow_crest)] =
+            follow.as_slice()
+        else {
+            panic!("expected two closed trace paths and one crest");
+        };
+        assert!(!chase_halo.closed && !chase_core.closed && !chase_crest.closed);
+        assert!(follow_halo.closed && follow_core.closed && !follow_crest.closed);
+        assert_eq!(chase_halo.points, chase_core.points);
+        assert_eq!(follow_halo.points, follow_core.points);
+        assert_ne!(follow_core.points.first(), follow_core.points.last());
+        let leading_tip = *chase_crest.points.last().unwrap();
+        assert!(follow_core.points.iter().any(|point| point.distance(leading_tip) < 3.0));
+    }
+
+    #[test]
+    fn up_next_integer_cycle_wave_joins_without_a_seam() {
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 160.0));
+        let perimeter = QueuePerimeter::new(rect, CornerRadius::same(24)).unwrap();
+        assert_eq!(perimeter.wave_count.fract(), 0.0);
+        for phase in [0.0, 1.3, 3.9] {
+            let start = perimeter.sample_wavy(0.0, 3.4, phase, 6.0);
+            let end = perimeter.sample_wavy(1.0, 3.4, phase, 6.0);
+            let before_end = perimeter.sample_wavy(1.0 - 1e-7, 3.4, phase, 6.0);
+            assert!(start.distance(end) < 1e-3);
+            assert!(start.distance(before_end) < 1e-3);
+        }
     }
 
     #[test]
