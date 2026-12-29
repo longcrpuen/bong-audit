@@ -137,16 +137,15 @@ fn splitmix_f32(state: &mut u64) -> f32 {
 /// Resolves seeded decorative geometry for a non-Stats block.
 pub fn resolve_block_decor(card_rect: Rect, block_id: &str, seed: u64) -> ResolvedBlockDecor {
     let min_dim = card_rect.width().min(card_rect.height());
-    let max_dim = card_rect.width().max(card_rect.height());
     let mut rng = fnv1a_block_seed(block_id, seed);
     let shape = OFFICIAL_M3E_SHAPES
         [(splitmix_next(&mut rng) % OFFICIAL_M3E_SHAPES.len() as u64) as usize];
     let anchor = BlockDecorAnchor::ALL
         [(splitmix_next(&mut rng) as usize) % BlockDecorAnchor::ALL.len()];
     let flip_edge_left = (splitmix_next(&mut rng) & 1) == 1;
-    let scale = 0.54 + splitmix_f32(&mut rng) * 0.16;
-    let dim_w = (max_dim * scale).max(112.0).min(max_dim * 0.72);
-    let dim_h = (min_dim * (scale + 0.08)).max(92.0).min(min_dim * 0.78);
+    let side = (min_dim * (0.64 + splitmix_f32(&mut rng) * 0.22))
+        .max(96.0)
+        .min(min_dim * 0.90);
     let rotation_rad = (splitmix_f32(&mut rng) - 0.5) * 0.72;
     let (nx, ny) = anchor.normalized_center(flip_edge_left);
     let center = card_rect.min + card_rect.size() * vec2(nx, ny);
@@ -154,7 +153,7 @@ pub fn resolve_block_decor(card_rect: Rect, block_id: &str, seed: u64) -> Resolv
     ResolvedBlockDecor {
         shape,
         anchor,
-        rect: Rect::from_center_size(center, vec2(dim_w, dim_h)),
+        rect: Rect::from_center_size(center, Vec2::splat(side)),
         rotation_rad,
         alpha_scale,
     }
@@ -204,7 +203,7 @@ pub fn resolve_playbar_decor(bar_rect: Rect, seed: u64) -> [ResolvedBlockDecor; 
         ResolvedBlockDecor {
             shape,
             anchor: BlockDecorAnchor::EdgeMid,
-            rect: Rect::from_center_size(center, vec2(dim, dim)),
+            rect: Rect::from_center_size(center, Vec2::splat(dim)),
             rotation_rad: rot,
             alpha_scale: 1.0,
         }
@@ -778,6 +777,15 @@ mod tests {
     }
 
     #[test]
+    fn block_decor_keeps_square_bounds_across_card_aspect_ratios() {
+        for size in [vec2(600.0, 140.0), vec2(240.0, 240.0), vec2(180.0, 420.0)] {
+            let card = Rect::from_min_size(Pos2::ZERO, size);
+            let resolved = resolve_block_decor(card, "heatmap", 3);
+            assert_eq!(resolved.rect.width(), resolved.rect.height());
+        }
+    }
+
+    #[test]
     fn reroll_block_decor_advances_seed_and_preserves_stats_mode() {
         let mut cfg = M3eConfig::default();
         assert_eq!(cfg.block_decor_mode, BlockDecorMode::Default);
@@ -1044,6 +1052,9 @@ mod tests {
         let a = resolve_playbar_decor(bar, 3);
         let b = resolve_playbar_decor(bar, 3);
         assert_eq!(a, b);
+        for decor in a {
+            assert!((decor.rect.width() - decor.rect.height()).abs() < 0.0001);
+        }
         assert_ne!(a[0].shape, a[1].shape, "playbar decor shapes must be distinct");
         let c = resolve_playbar_decor(bar, 4);
         assert_ne!(a, c, "rerolling seed must change playbar decor");

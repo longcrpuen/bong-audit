@@ -2406,25 +2406,24 @@ pub struct VolumeSliderLayout {
     pub show_pct: bool,
 }
 
-/// Fits `[speaker | bar | %]` strictly inside `avail_w`, hiding `%` first before shrinking the
-/// slider bar so both rounded caps never clip on narrow viewports or while Queue Drawer is open.
-pub fn compute_volume_slider_layout(avail_w: f32, _max_pct_w: f32) -> Option<VolumeSliderLayout> {
-    const SPEAKER_W: f32 = 36.0;
-    const GAP: f32 = 6.0;
-    // Strict constant track width: Queue drawer animation never changes the bar.
-    const BAR: f32 = 64.0;
+const VOLUME_SPEAKER_W: f32 = 36.0;
+const VOLUME_GAP: f32 = 6.0;
+const PLAYBAR_VOLUME_TRACK_W: f32 = 64.0;
 
+/// Fits the Playbar speaker and fixed-width track inside `avail_w`.
+fn compute_volume_slider_layout(avail_w: f32) -> Option<VolumeSliderLayout> {
+    let full_w = VOLUME_SPEAKER_W + VOLUME_GAP + PLAYBAR_VOLUME_TRACK_W;
     let avail = avail_w.max(0.0);
-    if avail >= SPEAKER_W + GAP + BAR {
+    if avail >= full_w {
         return Some(VolumeSliderLayout {
-            total_w: SPEAKER_W + GAP + BAR,
-            bar_w: BAR,
+            total_w: full_w,
+            bar_w: PLAYBAR_VOLUME_TRACK_W,
             show_pct: false,
         });
     }
-    if avail >= SPEAKER_W {
+    if avail >= VOLUME_SPEAKER_W {
         return Some(VolumeSliderLayout {
-            total_w: SPEAKER_W,
+            total_w: VOLUME_SPEAKER_W,
             bar_w: 0.0,
             show_pct: false,
         });
@@ -2449,7 +2448,7 @@ pub fn m3e_pill_volume_slider(
         .x
         .ceil();
     let layout = VolumeSliderLayout {
-        total_w: 36.0 + 6.0 + bar_w + 6.0 + max_pct_w,
+        total_w: VOLUME_SPEAKER_W + VOLUME_GAP + bar_w + VOLUME_GAP + max_pct_w,
         bar_w,
         show_pct: true,
     };
@@ -2467,17 +2466,10 @@ pub fn m3e_pill_volume_slider_fit(
     avail_w: f32,
     volume_wheel: Option<&mut crate::ui::volume_wheel::VolumeWheel>,
 ) -> (Option<f32>, Rect) {
-    let pct_font = font_mono_bold(ui.ctx(), 11.0);
-    let max_pct_w = ui
-        .painter()
-        .layout_no_wrap("100%".to_string(), pct_font, palette.on_surface_variant)
-        .size()
-        .x
-        .ceil();
-    let Some(layout) = compute_volume_slider_layout(avail_w, max_pct_w) else {
+    let Some(layout) = compute_volume_slider_layout(avail_w) else {
         return (None, Rect::NOTHING);
     };
-    render_volume_slider_inner(ui, volume, palette, layout, max_pct_w, volume_wheel)
+    render_volume_slider_inner(ui, volume, palette, layout, 0.0, volume_wheel)
 }
 
 fn render_volume_slider_inner(
@@ -2499,7 +2491,6 @@ fn render_volume_slider_inner(
     let pct_galley = ui
         .painter()
         .layout_no_wrap(pct_text.clone(), pct_font, palette.on_surface_variant);
-    let gap = 6.0;
     let mut full_rect = Rect::NOTHING;
     let mut tip_anchor = Rect::NOTHING;
     let mut hovered_or_dragged = false;
@@ -2508,7 +2499,7 @@ fn render_volume_slider_inner(
         vec2(layout.total_w, 36.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().item_spacing.x = VOLUME_GAP;
 
             let speaker_key = if vol <= 0.01 {
                 IconKey::SpeakerMuted
@@ -2517,7 +2508,8 @@ fn render_volume_slider_inner(
             } else {
                 IconKey::SpeakerHigh
             };
-            let (sp_rect, mut sp_resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+            let (sp_rect, mut sp_resp) =
+                ui.allocate_exact_size(vec2(VOLUME_SPEAKER_W, 36.0), Sense::click());
             sp_resp = sp_resp.on_hover_cursor(CursorIcon::PointingHand);
             hovered_or_dragged |= sp_resp.hovered();
             if ui.is_rect_visible(sp_rect) {
@@ -3241,10 +3233,9 @@ mod tests {
 
     #[test]
     fn volume_slider_layout_never_overflows_and_hides_pct_first() {
-        let max_pct_w = 36.0;
         for avail in 0..=400 {
             let avail_w = avail as f32;
-            if let Some(layout) = compute_volume_slider_layout(avail_w, max_pct_w) {
+            if let Some(layout) = compute_volume_slider_layout(avail_w) {
                 assert!(
                     layout.total_w <= avail_w + 0.01,
                     "layout {layout:?} overflowed avail_w={avail_w}"
@@ -3252,16 +3243,16 @@ mod tests {
             }
         }
         // Below speaker + 64px bar the track hides; the bar never shrinks.
-        let tight = compute_volume_slider_layout(100.0, max_pct_w).unwrap();
+        let tight = compute_volume_slider_layout(100.0).unwrap();
         assert!(!tight.show_pct);
         assert_eq!(tight.bar_w, 0.0);
         // Ultra-tight width collapses to speaker mute toggle only.
-        let tiny = compute_volume_slider_layout(40.0, max_pct_w).unwrap();
+        let tiny = compute_volume_slider_layout(40.0).unwrap();
         assert!(!tiny.show_pct);
         assert_eq!(tiny.bar_w, 0.0);
         // Any width >= 106 (Queue open or closed) yields the same 64px bar.
         for avail in [106.0, 140.0, 220.0, 400.0] {
-            let wide = compute_volume_slider_layout(avail, max_pct_w).unwrap();
+            let wide = compute_volume_slider_layout(avail).unwrap();
             assert!(!wide.show_pct);
             assert_eq!(wide.bar_w, 64.0);
             assert_eq!(wide.total_w, 106.0);

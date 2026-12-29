@@ -157,6 +157,7 @@ pub const SHELF_CARD_W: f32 = 160.0;
 pub const SHELF_CARD_GAP: f32 = 16.0;
 pub const SHELF_CARD_H: f32 = 220.0;
 const SEARCH_PILL_MIN_WIDTH: f32 = 104.0;
+const SEARCH_MAX_W: f32 = 360.0;
 const TOP_PILL_INSET: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +331,8 @@ enum WallpaperAsyncEvent {
 }
 
 const PLAYBAR_SPLIT_GAP: f32 = 16.0;
+const PLAYBAR_VOLUME_MIN_W: f32 = 760.0;
+const PLAYBAR_FULL_RIGHT_MIN_W: f32 = 244.0;
 
 fn playbar_split_target(style: M3ePlayerBarStyle, host_width: f32, bar_width: f32) -> f32 {
     if style == M3ePlayerBarStyle::ExpressiveDock && host_width >= 1080.0 && bar_width >= 960.0 {
@@ -349,8 +352,9 @@ fn playbar_surface(palette: &M3ePalette, is_dark: bool) -> Color32 {
 
 fn playbar_wings(bar: Rect, pad: f32, narrow_right_w: f32, split_t: f32) -> (Rect, Rect, Rect) {
     let width = bar.width();
-    let merged_right_w = if width >= 760.0 {
-        (width * 0.28).clamp(240.0, 320.0).min((width * 0.34).max(180.0))
+    let show_volume = width >= PLAYBAR_VOLUME_MIN_W;
+    let merged_right_w = if show_volume {
+        (width * 0.28).clamp(PLAYBAR_FULL_RIGHT_MIN_W, 320.0)
     } else {
         narrow_right_w
     };
@@ -363,7 +367,8 @@ fn playbar_wings(bar: Rect, pad: f32, narrow_right_w: f32, split_t: f32) -> (Rec
     let split_transport_w = (bar.right() - pad - split_transport_left).max(0.0);
     let split_right_w = (split_transport_w * 0.34)
         .clamp(190.0, 290.0)
-        .min((split_transport_w * 0.40).max(160.0));
+        .min((split_transport_w * 0.40).max(160.0))
+        .max(if show_volume { PLAYBAR_FULL_RIGHT_MIN_W } else { 0.0 });
     let right_w = egui::lerp(merged_right_w..=split_right_w, split_t);
     let right = Rect::from_min_size(
         pos2((bar.right() - pad - right_w).max(left.right() + 8.0), bar.top()),
@@ -371,11 +376,15 @@ fn playbar_wings(bar: Rect, pad: f32, narrow_right_w: f32, split_t: f32) -> (Rec
     );
 
     let split_center = (split_transport_left + bar.right() - pad - split_right_w - 12.0) * 0.5;
-    let center_x = egui::lerp(bar.center().x..=split_center, split_t);
+    let mut center_x = egui::lerp(bar.center().x..=split_center, split_t);
     let center_left = left.right() + egui::lerp(12.0..=(2.0 * pad + PLAYBAR_SPLIT_GAP), split_t);
-    let center_half_w = (center_x - center_left)
-        .min(right.left() - 12.0 - center_x)
-        .max(110.0 - 20.0 * split_t);
+    let center_right = right.left() - 12.0;
+    let mut min_half_w = 110.0 - 20.0 * split_t;
+    if show_volume {
+        min_half_w = min_half_w.min((center_right - center_left) * 0.5);
+        center_x = center_x.max(center_left + min_half_w).min(center_right - min_half_w);
+    }
+    let center_half_w = (center_x - center_left).min(center_right - center_x).max(min_half_w);
     let center = Rect::from_center_size(
         pos2(center_x, bar.center().y),
         vec2(center_half_w * 2.0, bar.height()),
@@ -1592,16 +1601,8 @@ impl M3eShellState {
         // rendered strictly on `M3eLayer::Playbar` above `FocusSheet` across both Normal & Focus modes.
         let render_playbar = show_persistent_dock || vibe_attached_bar;
         if render_playbar {
-            let mut host_rect = screen_rect;
-            if let Some(drawer) = self.last_queue_drawer_rect.filter(|_| floating_bar) {
-                // The bar can reclaim width once the opaque Focus sheet covers the queue at bar height.
-                let focus_top = screen_rect.top() + focus_unified_y_offset(screen_rect.height(), focus_t);
-                let bar_top = compute_floating_playbar_rect(screen_rect, bar_style).top();
-                let covered = ((bar_top - focus_top) / (bar_top - screen_rect.top())).clamp(0.0, 1.0);
-                host_rect.max.x = egui::lerp(drawer.left()..=screen_rect.right(), covered);
-            }
             let base_rect = if floating_bar {
-                compute_floating_playbar_rect(host_rect, bar_style)
+                compute_floating_playbar_rect(screen_rect, bar_style)
             } else {
                 Rect::from_min_size(
                     pos2(screen_rect.left(), screen_rect.bottom() - SHARED_PLAYER_BAR_H),
@@ -1624,7 +1625,7 @@ impl M3eShellState {
                         let (bar_rep, go_vibe) = self.render_shared_player_bar(
                             ui,
                             bar_rect,
-                            host_rect.width(),
+                            screen_rect.width(),
                             &palette,
                             lang,
                             classic,
@@ -1968,7 +1969,7 @@ impl M3eShellState {
         let visible_w = (drawer_w * q).max(1.0);
         let mut body_repaint = false;
         let mut visible_sheet = Rect::NOTHING;
-        let floating_bar = is_floating_player_bar(classic.appearance.m3e.player_bar_style);
+        let bar_style = classic.appearance.m3e.player_bar_style;
 
         egui::SidePanel::right("bong_m3e_queue_sheet")
             .resizable(false)
@@ -1977,8 +1978,11 @@ impl M3eShellState {
             .frame(Frame::NONE)
             .show(ctx, |ui| {
                 let mut panel_rect = ui.max_rect();
-                if floating_bar {
-                    panel_rect.max.y -= 10.0;
+                if is_floating_player_bar(bar_style) {
+                    // Keep Queue clear of the stationary floating Playbar.
+                    panel_rect.max.y = panel_rect.max.y.min(
+                        screen.bottom() - playbar_reserved_bottom_height(bar_style),
+                    );
                 }
                 if !panel_rect.is_positive() {
                     return;
@@ -2719,7 +2723,7 @@ impl M3eShellState {
             vec2(nav_w.min((center_max_x - nav_x).max(0.0)), ISLAND_H),
         );
         let search_left = nav_rect.right() + gap;
-        let search_width = center_max_x - search_left;
+        let search_width = (center_max_x - search_left).min(SEARCH_MAX_W);
         let search_rect = if search_width >= ISLAND_H {
             Rect::from_min_size(pos2(search_left, island_top), vec2(search_width, ISLAND_H))
         } else {
@@ -3296,7 +3300,7 @@ impl M3eShellState {
                 let wing_h = bar_rect.height().max(60.0);
                 let bar_w = bar_rect.width();
                 let mid_y = wing_top + wing_h * 0.5;
-                let show_vol = bar_w >= 760.0;
+                let show_vol = bar_w >= PLAYBAR_VOLUME_MIN_W;
 
                 // Register background click-to-toggle Focus View BEFORE child zones so transport,
                 // seekbar, volume, Like, More, Shuffle, Repeat, Queue, and Back-to-Vibe win hit-testing.
@@ -3709,8 +3713,7 @@ impl M3eShellState {
                     },
                 );
 
-                // Right zone: [Speaker + Volume Slider + %] · 12 px · [Queue 40x40] · [Back to Vibe 40x40?].
-                // Keep Back-to-Vibe visible while in Focus so Queue and Volume never jump horizontally.
+                // Right zone: [Speaker + Volume Slider] [Mini Player] [Queue] [Back to Vibe?].
                 let right_inner = Rect::from_center_size(
                     right_rect.center(),
                     vec2(right_rect.width(), 40.0),
@@ -3722,7 +3725,7 @@ impl M3eShellState {
                     |ui| {
                         ui.set_clip_rect(right_inner.intersect(ui.clip_rect()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().item_spacing.x = 7.0;
 
                             if show_back_to_vibe {
                                 let (vibe_r, vibe_rep) = m3e_squircle_icon_button(
@@ -3804,7 +3807,7 @@ impl M3eShellState {
                             let (mini_r, mini_rep) = m3e_squircle_icon_button(
                                 ui,
                                 false,
-                                vec2(40.0, 40.0),
+                                Vec2::splat(36.0),
                                 palette,
                                 motion,
                                 &mut self.shared_player_bar.mini_player_btn,
@@ -3841,24 +3844,20 @@ impl M3eShellState {
                                 self.last_volume_slider_rect = None;
                             }
                             if show_vol {
-                                let avail_w = (ui.available_width() - 4.0).max(0.0);
-                                if avail_w >= 36.0 {
-                                    ui.add_space(4.0);
-                                    let (next_vol, _vol_rect) = m3e_pill_volume_slider_fit(
-                                        ui,
-                                        input.state.volume,
-                                        palette,
-                                        avail_w,
-                                        Some(input.volume_wheel),
-                                    );
-                                    #[cfg(test)]
-                                    {
-                                        self.last_volume_slider_rect = Some(_vol_rect);
-                                    }
-                                    if let Some(next_vol) = next_vol {
-                                        child_clicked = true;
-                                        player_actions.set_volume = Some(next_vol);
-                                    }
+                                let (next_vol, _vol_rect) = m3e_pill_volume_slider_fit(
+                                    ui,
+                                    input.state.volume,
+                                    palette,
+                                    ui.available_width(),
+                                    Some(input.volume_wheel),
+                                );
+                                #[cfg(test)]
+                                {
+                                    self.last_volume_slider_rect = Some(_vol_rect);
+                                }
+                                if let Some(next_vol) = next_vol {
+                                    child_clicked = true;
+                                    player_actions.set_volume = Some(next_vol);
                                 }
                             }
                         });
@@ -6659,6 +6658,14 @@ fn render_search_pill(
         pos2(inner_rect.right() - CONTENT_INSET - CLEAR_WIDTH * 0.5, inner_rect.center().y),
         vec2(CLEAR_WIDTH, 22.0),
     );
+    // Register the pill first so the text edit and Clear button receive their own clicks.
+    let pill = ui
+        .interact(
+            inner_rect,
+            edit_id.with("pill"),
+            Sense::click() - Sense::focusable_noninteractive(),
+        )
+        .on_hover_cursor(CursorIcon::Text);
     vector::paint_icon(ui.painter(), IconKey::Search, icon.center(), 14.0, palette.on_surface_variant);
 
     let font = font_body(&ctx, 12.5);
@@ -6681,6 +6688,13 @@ fn render_search_pill(
             .desired_width(edit_rect.width())
             .return_key(None),
     );
+    if pill.clicked()
+        && pill.interact_pointer_pos().is_some_and(|pos| {
+            search.query_input.is_empty() || !clear.contains(pos)
+        })
+    {
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+    }
     if response.has_focus() {
         ctx.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -9683,7 +9697,7 @@ mod tests {
         assert!(queue_rect.bottom() <= screen.bottom() + 0.5);
         if let Some(dock_rect) = h.shell.last_mini_dock_rect() {
             assert!(
-                dock_rect.right() <= queue_rect.left() + 0.5,
+                dock_rect.top() >= queue_rect.bottom() - 0.5,
                 "floating playbar {dock_rect:?} must not overlap queue drawer {queue_rect:?}"
             );
         }
@@ -10754,6 +10768,31 @@ mod tests {
     }
 
     #[test]
+    fn topbar_search_padding_and_icon_focus_the_editor() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
+        let inner = h.shell.last_search_pill_rect().shrink(TOP_PILL_INSET);
+        let edit_id = Id::new(M3E_GLOBAL_SEARCH_EDIT_ID);
+        for (index, pos) in [
+            pos2(inner.center().x, inner.top() + 1.0),
+            pos2(inner.center().x, inner.bottom() - 1.0),
+            pos2(inner.left() + 20.0, inner.center().y),
+        ].into_iter().enumerate() {
+            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            h.click(&ctx, screen, pos, 0.05 + index as f64 * 0.1);
+            assert!(
+                ctx.memory(|m| m.has_focus(edit_id)),
+                "search did not focus at {pos:?}, pill response: {:?}",
+                ctx.read_response(edit_id.with("pill"))
+            );
+        }
+    }
+
+    #[test]
     fn topbar_search_clear_button_fits_at_minimum_width() {
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
@@ -10869,7 +10908,7 @@ mod tests {
     }
 
     #[test]
-    fn top_nav_and_search_pills_are_opaque_and_concentric_with_equal_gaps() {
+    fn top_nav_and_search_pills_are_opaque_and_concentric() {
         let mut h = TestShellHarness::new(M3eDestination::Home);
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
@@ -10880,7 +10919,7 @@ mod tests {
         let search = h.shell.last_search_pill_rect();
         let right = h.shell.last_right_island_rect();
         assert_eq!(search.left() - nav.right(), 10.0);
-        assert_eq!(right.left() - search.right(), 10.0);
+        assert!(right.left() - search.right() >= 10.0);
 
         let indicator = h.shell.last_nav_indicator_rect().unwrap();
         assert!(nav.shrink(4.0).contains_rect(indicator));
@@ -11463,7 +11502,8 @@ mod tests {
         assert_eq!(drag_rect.right(), screen.width());
         let search = h.shell.last_search_pill_rect();
         let right = h.shell.last_right_island_rect();
-        assert_eq!(right.left() - search.right(), 10.0);
+        assert_eq!(search.width(), 360.0);
+        assert!(right.left() - search.right() > 10.0);
         let gap_pos = pos2((search.right() + right.left()) * 0.5, TOP_BAR_H * 0.5);
 
         let (_, press_out) = h.step(
@@ -12210,15 +12250,13 @@ mod tests {
         );
 
         // Settle Focus View at focus_t == 1.0 (opaque): queue_drawer_open stays true while occluded.
-        let mut bar_moved_during_slide = false;
         for _ in 0..180 {
             t += 0.016;
             let _ = h.step(&ctx, screen, t, Vec::new(), false);
             if let Some(drawer) = h.shell.last_queue_drawer_rect() {
                 let bar = h.shell.last_mini_dock_rect().expect("Playbar during Focus slide");
-                let focus_top = screen.top() + focus_unified_y_offset(screen.height(), h.shell.focus_spring.value);
-                assert!(bar.right() <= drawer.left() || bar.top() >= focus_top);
-                bar_moved_during_slide |= bar.center().x > dock_before.center().x + 1.0;
+                assert!(bar.top() >= drawer.bottom());
+                assert_eq!(bar, dock_before);
             }
             if !h.shell.needs_repaint() {
                 break;
@@ -12226,7 +12264,6 @@ mod tests {
         }
         assert!(h.shell.is_focus_open());
         assert!(h.shell.is_queue_open(), "settled Focus must keep queue_drawer_open intact");
-        assert!(bar_moved_during_slide, "floating Playbar must recenter before Focus settles");
 
         // Mouse wheel over Focus Up Next panel scrolls the list (R1.1).
         let up_next_pt = pos2(screen.width() * 0.75, screen.height() * 0.5);
@@ -12286,6 +12323,33 @@ mod tests {
         assert!((drawer_rect_after.width() - drawer_rect_before.width()).abs() < 1.0);
     }
 
+    fn playbar_right_button_rects(
+        shapes: &[egui::epaint::ClippedShape],
+        shell: &M3eShellState,
+    ) -> Vec<Rect> {
+        fn collect(shape: &Shape, zone: Rect, out: &mut Vec<Rect>) {
+            match shape {
+                Shape::Rect(rs)
+                    if zone.contains_rect(rs.rect.shrink(0.5))
+                        && [36.0, 40.0].iter().any(|&size| {
+                            (rs.rect.size() - Vec2::splat(size)).length() < 0.5
+                        }) =>
+                {
+                    out.push(rs.rect);
+                }
+                Shape::Vec(v) => v.iter().for_each(|s| collect(s, zone, out)),
+                _ => {}
+            }
+        }
+        let right = shell.last_playbar_right_inner_rect.expect("right wing");
+        let mut rects = Vec::new();
+        for entry in shapes {
+            collect(&entry.shape, right.intersect(entry.clip_rect), &mut rects);
+        }
+        rects.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
+        rects
+    }
+
     #[test]
     fn shared_player_bar_back_to_vibe_stays_stable_in_focus_and_jumps_to_bento() {
         let mut h = TestShellHarness::new(M3eDestination::Explore);
@@ -12296,40 +12360,7 @@ mod tests {
 
         let mut t = 0.016;
         let (out, _) = h.step(&ctx, screen, t, Vec::new(), false);
-        let dock_rect = h
-            .shell
-            .last_mini_dock_rect()
-            .expect("persistent bottom bar must render on Explore");
-
-        let collect_right_40s = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Rect> {
-            fn walk(shape: &Shape, dock: Rect, out: &mut Vec<Rect>) {
-                match shape {
-                    Shape::Rect(rs)
-                        if dock.contains(rs.rect.center())
-                            && rs.rect.center().x > dock.right() - 340.0
-                            && (rs.rect.width() - 40.0).abs() < 0.5
-                            && (rs.rect.height() - 40.0).abs() < 0.5 =>
-                    {
-                        out.push(rs.rect);
-                    }
-                    Shape::Vec(v) => {
-                        for s in v {
-                            walk(s, dock, out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut rects = Vec::new();
-            for cs in shapes {
-                walk(&cs.shape, dock_rect, &mut rects);
-            }
-            rects.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
-            rects
-        };
-
-        // On Explore (non-Vibe, not in Focus): Mini Player + Queue + Back-to-Vibe (3 right-side 40x40 buttons).
-        let right_btns = collect_right_40s(&out.shapes);
+        let right_btns = playbar_right_button_rects(&out.shapes, &h.shell);
         assert_eq!(
             right_btns.len(),
             3,
@@ -12342,7 +12373,7 @@ mod tests {
         h.shell.toggle_focus();
         t += 0.016;
         let (focus_out, _) = h.step(&ctx, screen, t, Vec::new(), false);
-        let focus_right_btns = collect_right_40s(&focus_out.shapes);
+        let focus_right_btns = playbar_right_button_rects(&focus_out.shapes, &h.shell);
         assert_eq!(
             focus_right_btns.len(),
             3,
@@ -12405,33 +12436,9 @@ mod tests {
             "UI-2c.2c.2: entering Fullscreen with Queue closed must sync up_next_open=false"
         );
 
-        // Find Queue button in bottom player bar right zone (first of two 40x40 right buttons).
-        let dock_rect = h.shell.last_mini_dock_rect().expect("dock rect in fullscreen");
-        let mut right_40s = Vec::new();
-        fn collect_40s(shape: &Shape, dock: Rect, out: &mut Vec<Rect>) {
-            match shape {
-                Shape::Rect(rs)
-                    if dock.contains(rs.rect.center())
-                        && rs.rect.center().x > dock.right() - 340.0
-                        && (rs.rect.width() - 40.0).abs() < 0.5
-                        && (rs.rect.height() - 40.0).abs() < 0.5 =>
-                {
-                    out.push(rs.rect);
-                }
-                Shape::Vec(v) => {
-                    for s in v {
-                        collect_40s(s, dock, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for cs in &fs_out.shapes {
-            collect_40s(&cs.shape, dock_rect, &mut right_40s);
-        }
-        right_40s.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
-        assert_eq!(right_40s.len(), 3);
-        let queue_btn_pt = right_40s[1].center();
+        let right_btns = playbar_right_button_rects(&fs_out.shapes, &h.shell);
+        assert_eq!(right_btns.len(), 3);
+        let queue_btn_pt = right_btns[1].center();
 
         // R5b: Clicking Queue in Fullscreen toggles BOTH `focus_state.up_next_open` AND
         // `queue_drawer_open` in 1:1 lockstep (snapping hidden `queue_drawer_spring` while opaque).
@@ -12476,6 +12483,7 @@ mod tests {
         );
 
         // R5c: Clicking shared player bar background in Fullscreen cleanly exits Fullscreen & Focus.
+        let dock_rect = h.shell.last_mini_dock_rect().expect("dock rect in fullscreen");
         let bg_pt = pos2(dock_rect.left() + 420.0, dock_rect.center().y);
         let mut exited_fs = false;
         for pressed in [true, false] {
@@ -13781,14 +13789,8 @@ mod tests {
             let (frame, _) = h.step(&ctx, screen, 0.016 * (index + 1) as f64, Vec::new(), false);
             let bar = h.shell.last_mini_dock_rect().expect("Playbar");
             let drawer = h.shell.last_queue_drawer_rect().expect("Global Queue Drawer");
-            if is_floating_player_bar(style) {
-                assert!((screen.bottom() - drawer.bottom() - 10.0).abs() < 0.5, "{style:?}");
-                assert!(bar.right() <= drawer.left());
-                assert!((bar.center().x - (screen.left() + drawer.left()) * 0.5).abs() < 0.5);
-            } else {
-                assert!((bar.top() - drawer.bottom() - PLAYBAR_CONTENT_GAP_PX).abs() < 0.5, "{style:?}");
-                assert_eq!(bar.width(), screen.width());
-            }
+            assert!((bar.top() - drawer.bottom() - PLAYBAR_CONTENT_GAP_PX).abs() < 0.5, "{style:?}");
+            assert_eq!(bar.center().x, screen.center().x);
             let background = h.shell.palette_cache.current().surface_container_low;
             let bottom_fades: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
                 Shape::Mesh(mesh) if mesh.vertices.len() == 12
@@ -13878,22 +13880,38 @@ mod tests {
 
     #[test]
     fn volume_slider_stays_inside_right_inner_at_narrow_width_with_queue_open() {
-        let ctx = egui::Context::default();
-        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
-        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0));
-        let mut h = TestShellHarness::new(M3eDestination::Home);
-        h.classic.appearance.m3e.player_bar_style = M3ePlayerBarStyle::ExpressiveDock;
-        h.state.active_track = Some(sample_track(1, "Narrow Track"));
-        h.shell.toggle_queue_drawer();
-        h.shell.queue_drawer_spring.snap(1.0);
-        let _ = h.step(&ctx, narrow, 0.016, Vec::new(), false);
-        let right_inner = h.shell.last_playbar_right_inner_rect.expect("right_inner rect");
-        if let Some(vol_rect) = h.shell.last_volume_slider_rect.filter(|r| r.is_positive()) {
-            assert!(
-                vol_rect.left() >= right_inner.left() - 0.5,
-                "volume slider {vol_rect:?} clipped past right_inner.left()={}",
-                right_inner.left()
-            );
+        for width in [796.0, 960.0, 1280.0] {
+            let ctx = egui::Context::default();
+            crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 720.0));
+            let mut h = TestShellHarness::new(M3eDestination::Home);
+            h.classic.appearance.m3e.player_bar_style = M3ePlayerBarStyle::ExpressiveDock;
+            h.state.active_track = Some(sample_track(1, "Narrow Track"));
+            let _ = h.step(&ctx, screen, 0.016, Vec::new(), false);
+            let closed = h.shell.last_volume_slider_rect.expect("volume with Queue closed");
+
+            h.shell.toggle_queue_drawer();
+            let _ = h.step(&ctx, screen, 0.032, Vec::new(), false);
+            assert_eq!(h.shell.last_volume_slider_rect, Some(closed));
+            h.shell.queue_drawer_spring.snap(1.0);
+            let (frame, _) = h.step(&ctx, screen, 0.048, Vec::new(), false);
+            assert!(h.shell.last_queue_drawer_rect().is_some());
+            let right_inner = h.shell.last_playbar_right_inner_rect.expect("right wing");
+            let volume = h.shell.last_volume_slider_rect.expect("volume with Queue open");
+            assert!(right_inner.width() >= 244.0);
+            assert!(right_inner.contains_rect(volume));
+            assert!((volume.width() - (36.0 + 6.0 + 64.0)).abs() < 0.001, "{width}: {volume:?}");
+            assert_eq!(volume, closed);
+            assert!(frame.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                Shape::Rect(rect) if rect.rect.size() == vec2(4.0, 20.0)
+                    && volume.contains_rect(rect.rect)
+                    && shape.clip_rect.contains_rect(rect.rect)
+            )), "volume track must paint its thumb at {width}px");
+
+            h.shell.toggle_queue_drawer();
+            let _ = h.step(&ctx, screen, 0.064, Vec::new(), false);
+            assert_eq!(h.shell.last_volume_slider_rect, Some(closed));
         }
     }
 
@@ -14069,28 +14087,10 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
 
         let (frame, _) = h.step(&ctx, screen, 0.016, Vec::new(), false);
-        let dock_rect = h.shell.last_mini_dock_rect().expect("dock rect");
-        let mut right_40s = Vec::new();
-        fn collect_40s(shape: &Shape, dock: Rect, out: &mut Vec<Rect>) {
-            match shape {
-                Shape::Rect(rs)
-                    if dock.contains(rs.rect.center())
-                        && rs.rect.center().x > dock.right() - 340.0
-                        && (rs.rect.width() - 40.0).abs() < 0.5
-                        && (rs.rect.height() - 40.0).abs() < 0.5 =>
-                {
-                    out.push(rs.rect);
-                }
-                Shape::Vec(v) => v.iter().for_each(|s| collect_40s(s, dock, out)),
-                _ => {}
-            }
-        }
-        for cs in &frame.shapes {
-            collect_40s(&cs.shape, dock_rect, &mut right_40s);
-        }
-        right_40s.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
-        assert_eq!(right_40s.len(), 3, "expected [Mini, Queue, BackToVibe]");
-        let mini_pt = right_40s[0].center();
+        let right_btns = playbar_right_button_rects(&frame.shapes, &h.shell);
+        assert_eq!(right_btns.len(), 3, "expected [Mini, Queue, BackToVibe]");
+        assert_eq!(right_btns[0].size(), Vec2::splat(36.0));
+        let mini_pt = right_btns[0].center();
         let win_out = h.click(&ctx, screen, mini_pt, 0.05);
         assert!(
             win_out.toggle_mini_player,
@@ -14222,25 +14222,8 @@ mod tests {
             "narrow playbar with Back-to-Vibe must reserve >= 144px, got {}",
             right_inner.width()
         );
-        let mut right_40s = Vec::new();
-        fn collect(shape: &Shape, zone: Rect, out: &mut Vec<Rect>) {
-            match shape {
-                Shape::Rect(rs)
-                    if zone.contains_rect(rs.rect.shrink(0.5))
-                        && (rs.rect.width() - 40.0).abs() < 0.5
-                        && (rs.rect.height() - 40.0).abs() < 0.5 =>
-                {
-                    out.push(rs.rect);
-                }
-                Shape::Vec(v) => v.iter().for_each(|s| collect(s, zone, out)),
-                _ => {}
-            }
-        }
-        for cs in &frame.shapes {
-            collect(&cs.shape, right_inner, &mut right_40s);
-        }
         assert_eq!(
-            right_40s.len(),
+            playbar_right_button_rects(&frame.shapes, &h.shell).len(),
             3,
             "all 3 right-wing buttons (Mini, Queue, Back-to-Vibe) must fit unclipped at 700px"
         );

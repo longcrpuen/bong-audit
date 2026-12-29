@@ -486,7 +486,7 @@ pub fn widget_bounds(id: &str) -> WidgetBounds {
         },
         WIDGET_HEATMAP => WidgetBounds {
             min_w: 2,
-            min_h: 2,
+            min_h: HEATMAP_MIN_ROWS,
             max_w: BENTO_COLS,
             max_h: BENTO_ROWS,
         },
@@ -528,7 +528,7 @@ fn default_widget_size(id: &str) -> (u8, u8) {
         WIDGET_PLAYER_CONTROLS => (6, 4),
         WIDGET_QUICK_PICKS => (6, 3),
         WIDGET_UP_NEXT => (6, 5),
-        WIDGET_HEATMAP => (6, 2),
+        WIDGET_HEATMAP => (6, HEATMAP_MIN_ROWS),
         WIDGET_STATS => (4, 2),
         WIDGET_CLOCK => (3, 2),
         WIDGET_NOTE => (4, 2),
@@ -888,9 +888,20 @@ pub fn ensure_valid_widgets(config: &mut M3eConfig) {
     }
     let mut seen = HashSet::new();
     let mut valid = Vec::with_capacity(ALL_WIDGET_IDS.len());
+    let mut grown_heatmap = None;
     for w in &config.bento_widgets {
         if ALL_WIDGET_IDS.contains(&w.id.as_str()) && seen.insert(w.id.clone()) {
-            valid.push(clamp_placement(w));
+            let clamped = clamp_placement(w);
+            if w.id == WIDGET_HEATMAP && w.visible && clamped.h > w.h {
+                grown_heatmap = Some(valid.len());
+            }
+            valid.push(clamped);
+        }
+    }
+    if let Some(idx) = grown_heatmap {
+        if overlaps_other(&valid, idx, &valid[idx]) {
+            // Let optional-widget placement relocate the grown card without resetting the preset.
+            valid[idx].visible = false;
         }
     }
 
@@ -2093,22 +2104,33 @@ pub fn render_bento_canvas(
     });
     let mut visible_widget_rects: Vec<Rect> = Vec::with_capacity(config.bento_widgets.len());
 
-    egui::Frame::new()
-        .inner_margin(Margin::symmetric(
-            BENTO_OUTER_MARGIN_X as i8,
-            BENTO_OUTER_MARGIN_Y as i8,
-        ))
-        .show(ui, |ui| {
+    let card_r = card_corner_radius(config);
+    let stage = ui.available_rect_before_wrap()
+        .shrink2(vec2(BENTO_OUTER_MARGIN_X, BENTO_OUTER_MARGIN_Y));
+    let canvas_h = if config.show_heatmap_widget {
+        stage.height().max(heatmap_min_canvas_height(stage.width(), card_r))
+    } else {
+        stage.height()
+    };
+    let frame = egui::Frame::new().inner_margin(Margin::symmetric(
+        BENTO_OUTER_MARGIN_X as i8,
+        BENTO_OUTER_MARGIN_Y as i8,
+    ));
+    let mut draw_canvas = |ui: &mut Ui| {
+        frame.show(ui, |ui| {
             let palette = input.palette;
 
-            let canvas_rect = bento_canvas_rect(ui.available_rect_before_wrap());
+            let stage = ui.available_rect_before_wrap();
+            let canvas_rect = bento_canvas_rect(Rect::from_min_size(
+                stage.min,
+                vec2(stage.width(), canvas_h),
+            ));
             let _ = ui.allocate_rect(canvas_rect, Sense::hover());
 
             if bento.edit_mode {
                 paint_dot_grid_matrix(ui.painter(), canvas_rect, palette);
             }
 
-            let card_r = card_corner_radius(config);
             let surface_roles = solve_bento_surface_roles(
                 &config.bento_widgets,
                 config.bento_color_strategy,
@@ -2266,6 +2288,15 @@ pub fn render_bento_canvas(
                 out.needs_repaint |= out.config_changed;
             }
         });
+    };
+    if canvas_h > stage.height() {
+        egui::ScrollArea::vertical()
+            .id_salt("bento_heatmap_canvas")
+            .auto_shrink([false; 2])
+            .show(ui, draw_canvas);
+    } else {
+        draw_canvas(ui);
+    }
 
     if let Some(bg_drag) = bg_drag_resp {
         let on_widget = bg_drag
@@ -4630,32 +4661,48 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
 const HEATMAP_FIXED_CELL_PX: f32 = 16.0;
 const HEATMAP_FIXED_GAP_PX: f32 = 4.0;
 const HEATMAP_FIXED_RADIUS: u8 = 4;
-const HEATMAP_WEEKS: usize = 10;
+const HEATMAP_MIN_ROWS: u8 = 3;
 const HEATMAP_DAYS_PER_WEEK: usize = 7;
+const HEATMAP_STRIDE: f32 = HEATMAP_FIXED_CELL_PX + HEATMAP_FIXED_GAP_PX;
+const HEATMAP_GRID_H: f32 = HEATMAP_DAYS_PER_WEEK as f32 * HEATMAP_STRIDE - HEATMAP_FIXED_GAP_PX;
+const HEATMAP_HEADER_GAP: f32 = 8.0;
+const HEATMAP_MIN_CONTENT_H: f32 = 155.0;
 
-fn heatmap_cells(avail_rect: Rect) -> impl Iterator<Item = Rect> {
-    let cell = HEATMAP_FIXED_CELL_PX;
-    let stride = cell + HEATMAP_FIXED_GAP_PX;
-    let size = vec2(
-        (HEATMAP_WEEKS - 1) as f32 * stride + cell,
-        (HEATMAP_DAYS_PER_WEEK - 1) as f32 * stride + cell,
-    );
-    let grid = Rect::from_center_size(avail_rect.center(), size);
-    (0..HEATMAP_WEEKS * HEATMAP_DAYS_PER_WEEK).map(move |index| {
+fn heatmap_min_canvas_height(canvas_w: f32, card_r: CornerRadius) -> f32 {
+    let gutter = responsive_gutter(canvas_w);
+    let rows = f32::from(HEATMAP_MIN_ROWS);
+    let card_h = HEATMAP_MIN_CONTENT_H + BENTO_HEADER_H + HEATMAP_HEADER_GAP
+        + 2.0 * optical_safe_pad_y(f32::from(card_r.nw));
+    // Invert the grid's height calculation for a minimum-span heatmap.
+    ((card_h - (rows - 1.0) * gutter) / rows * f32::from(BENTO_ROWS)
+        + gutter * f32::from(BENTO_ROWS - 1))
+    .ceil()
+}
+
+fn heatmap_grid(avail_rect: Rect) -> (Rect, usize) {
+    let weeks = ((avail_rect.width() + HEATMAP_FIXED_GAP_PX) / HEATMAP_STRIDE).floor() as usize;
+    let weeks = weeks.clamp(4, 52);
+    let width = weeks as f32 * HEATMAP_STRIDE - HEATMAP_FIXED_GAP_PX;
+    let grid = Rect::from_center_size(avail_rect.center(), vec2(width, HEATMAP_GRID_H));
+    (grid, weeks)
+}
+
+fn heatmap_cells(grid: Rect, weeks: usize) -> impl Iterator<Item = Rect> {
+    (0..weeks * HEATMAP_DAYS_PER_WEEK).map(move |index| {
         // Column-major: one column per week, Monday at the top row.
         let col = index / HEATMAP_DAYS_PER_WEEK;
         let row = index % HEATMAP_DAYS_PER_WEEK;
         Rect::from_min_size(
-            grid.min + vec2(col as f32 * stride, row as f32 * stride),
-            Vec2::splat(cell),
+            grid.min + vec2(col as f32 * HEATMAP_STRIDE, row as f32 * HEATMAP_STRIDE),
+            Vec2::splat(HEATMAP_FIXED_CELL_PX),
         )
     })
 }
 
-fn heatmap_first_day(today: i64) -> i64 {
-    // 1970-01-01 was a Thursday. Anchor the final row to this week's Monday.
+fn heatmap_first_day(today: i64, weeks: usize) -> i64 {
+    // 1970-01-01 was a Thursday. Anchor the final column to this week's Monday.
     let weekday = (today + 3).rem_euclid(HEATMAP_DAYS_PER_WEEK as i64);
-    today - weekday - ((HEATMAP_WEEKS - 1) * HEATMAP_DAYS_PER_WEEK) as i64
+    today - weekday - ((weeks - 1) * HEATMAP_DAYS_PER_WEEK) as i64
 }
 
 fn paint_heatmap_header(
@@ -4774,10 +4821,13 @@ fn render_heatmap_widget(
                 card_fg,
                 palette,
             );
-            ui.add_space(if card_rect.height() < 110.0 { 3.0 } else { 6.0 });
-            let avail_rect = ui.available_rect_before_wrap();
+            let avail_rect = Rect::from_min_max(
+                inner.min + vec2(0.0, BENTO_HEADER_H + HEATMAP_HEADER_GAP),
+                inner.max,
+            );
+            let (grid, weeks) = heatmap_grid(avail_rect);
             let grid_clip = avail_rect.intersect(ui.clip_rect());
-            if !grid_clip.is_positive() {
+            if !avail_rect.contains_rect(grid) || !grid_clip.is_positive() {
                 return;
             }
             ui.set_clip_rect(grid_clip);
@@ -4815,9 +4865,9 @@ fn render_heatmap_widget(
                     (now.year, now.month, now.day)
                 });
             let today = days_from_civil(year, month, day);
-            let first_day = heatmap_first_day(today);
+            let first_day = heatmap_first_day(today, weeks);
             let corner_radius = CornerRadius::same(HEATMAP_FIXED_RADIUS);
-            for (index, cell_rect) in heatmap_cells(avail_rect).enumerate() {
+            for (index, cell_rect) in heatmap_cells(grid, weeks).enumerate() {
                 if !ui.is_rect_visible(cell_rect) {
                     continue;
                 }
@@ -10459,14 +10509,25 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_cells_form_ten_vertical_week_columns_at_a_fixed_size() {
-        for (w, h) in [(360.0, 160.0), (170.0, 95.0), (90.0, 50.0)] {
-            let avail = Rect::from_min_size(pos2(20.0, 35.0), vec2(w, h));
-            let cells: Vec<_> = heatmap_cells(avail).collect();
-            assert_eq!(cells.len(), 70);
-            let grid = cells[0].union(cells[69]);
-            assert_eq!(grid.size(), vec2(196.0, 136.0));
+    fn heatmap_fits_complete_fixed_size_weeks_in_three_row_cards() {
+        let radius = 32.0;
+        for (canvas_w, cols, expected_weeks) in [(812.0, 2, 4), (912.0, 6, 20), (1232.0, 12, 52)] {
+            let canvas_h = heatmap_min_canvas_height(canvas_w, CornerRadius::same(32));
+            let canvas = Rect::from_min_size(Pos2::ZERO, vec2(canvas_w, canvas_h));
+            let card = grid_cell_rect(canvas, &placement(WIDGET_HEATMAP, 0, 0, cols, 3));
+            let inner = card.shrink2(vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius)));
+            let avail = Rect::from_min_max(
+                inner.min + vec2(0.0, BENTO_HEADER_H + HEATMAP_HEADER_GAP),
+                inner.max,
+            );
+            let (grid, weeks) = heatmap_grid(avail);
+            assert_eq!(weeks, expected_weeks);
+            assert!(avail.height() >= 155.0);
+            assert!(avail.contains_rect(grid));
             assert_eq!(grid.center(), avail.center());
+            let cells: Vec<_> = heatmap_cells(grid, weeks).collect();
+            assert_eq!(cells.len(), weeks * 7);
+            assert_eq!(cells[0].union(*cells.last().unwrap()), grid);
             for (index, cell) in cells.iter().enumerate() {
                 assert_eq!(cell.size(), vec2(16.0, 16.0));
                 assert_eq!(
@@ -10478,20 +10539,43 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_widget_is_at_least_two_rows_and_saved_one_row_layouts_clamp_up() {
-        assert!(widget_bounds(WIDGET_HEATMAP).min_h >= 2);
-        assert_eq!(default_widget_size(WIDGET_HEATMAP).1, 2);
-        let clamped = clamp_placement(&placement(WIDGET_HEATMAP, 0, 0, 6, 1));
-        assert_eq!(clamped.h, 2);
+    fn saved_heatmaps_grow_to_three_rows_without_resetting_other_widgets() {
+        assert_eq!(widget_bounds(WIDGET_HEATMAP).min_h, 3);
+        assert_eq!(default_widget_size(WIDGET_HEATMAP), (6, 3));
+        for old_h in [1, 2] {
+            let hero = placement(WIDGET_HERO_ART, 0, 0, 4, 4);
+            let player = placement(WIDGET_PLAYER_CONTROLS, 8, 5, 4, 3);
+            let mut config = M3eConfig {
+                bento_widgets: vec![
+                    hero.clone(),
+                    player.clone(),
+                    placement(WIDGET_HEATMAP, 8, 5 - old_h, 4, old_h),
+                ],
+                show_heatmap_widget: true,
+                show_queue_widget: false,
+                show_recent_widget: false,
+                ..Default::default()
+            };
+            ensure_valid_widgets(&mut config);
+            assert!(config.bento_widgets.contains(&hero));
+            assert!(config.bento_widgets.contains(&player));
+            let idx = config.bento_widgets.iter().position(|w| w.id == WIDGET_HEATMAP).unwrap();
+            let heatmap = &config.bento_widgets[idx];
+            assert!(heatmap.visible);
+            assert_eq!(heatmap.h, 3);
+            assert!(!overlaps_other(&config.bento_widgets, idx, heatmap));
+        }
     }
 
     #[test]
     fn heatmap_weeks_run_monday_to_sunday_with_current_week_last() {
         let current_monday = days_from_civil(2026, 12, 28);
-        for weekday in 0..7 {
-            let first_day = heatmap_first_day(current_monday + weekday);
-            assert_eq!(civil_from_days(first_day), (2026, 10, 26));
-            assert_eq!(civil_from_days(first_day + 69), (2027, 1, 3));
+        for weeks in [4, 10, 52] {
+            for weekday in 0..7 {
+                let first_day = heatmap_first_day(current_monday + weekday, weeks);
+                assert_eq!((first_day + 3).rem_euclid(7), 0);
+                assert_eq!(civil_from_days(first_day + (weeks * 7 - 1) as i64), (2027, 1, 3));
+            }
         }
     }
 
@@ -10787,15 +10871,16 @@ mod tests {
                         && rs.rect.size() == vec2(16.0, 16.0)
                         && rs.corner_radius == CornerRadius::same(4) =>
                 {
+                    assert!(cs.clip_rect.contains_rect(rs.rect));
                     Some((rs.rect, rs.fill))
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(cells.len(), 70);
+        assert_eq!(cells.len(), 20 * 7);
         let (cell_rect, idle_fill) = cells[0];
-        let grid = cell_rect.union(cells[69].0);
-        assert_eq!(grid.size(), vec2(196.0, 136.0));
+        let grid = cell_rect.union(cells.last().unwrap().0);
+        assert_eq!(grid.size(), vec2(396.0, 136.0));
         assert_eq!(grid.center().x, zone.center().x);
 
         let hover_frame = run(Some(cell_rect.center()));
