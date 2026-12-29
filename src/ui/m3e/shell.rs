@@ -6281,7 +6281,7 @@ fn render_explore_tab(
                         "m3e_explore_kind_group",
                         &kind_opts,
                         input.explore_state.kind,
-                        32.0,
+                        36.0,
                         palette,
                         motion,
                         kind_group,
@@ -6839,7 +6839,7 @@ fn render_search_tab(
                 "m3e_search_tabs",
                 &tab_opts,
                 input.search_state.active_tab,
-                32.0,
+                36.0,
                 palette,
                 classic.appearance.m3e.motion_preset,
                 tab_group,
@@ -6866,11 +6866,23 @@ fn render_search_tab(
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(i18n::m3e_text(lang, M3eTextKey::TopResult))
-                                    .font(font_medium(ui.ctx(), 12.0))
-                                    .color(palette.on_primary_container),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (icon, _) =
+                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                vector::paint_icon(
+                                    ui.painter(),
+                                    IconKey::Search,
+                                    icon.center(),
+                                    13.0,
+                                    palette.primary,
+                                );
+                                ui.label(
+                                    RichText::new(i18n::m3e_text(lang, M3eTextKey::TopResult))
+                                        .font(font_medium(ui.ctx(), 12.0))
+                                        .color(palette.on_primary_container),
+                                );
+                            });
                             ui.add_space(8.0);
                             let (row, _) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), 64.0),
@@ -6882,16 +6894,30 @@ fn render_search_tab(
                                     .max_rect(row)
                                     .layout(Layout::right_to_left(Align::Center)),
                             );
-                            let play = m3e_pill_action_button(
-                                &mut play_ui,
-                                i18n::tr(lang, "Phát ngay", "Play"),
-                                true,
+                            let (play_rect, play) =
+                                play_ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+                            let play = play.on_hover_cursor(CursorIcon::PointingHand);
+                            let play_bg = mix_rgb(
                                 palette.primary,
                                 palette.on_primary,
-                                palette.primary,
-                                palette.on_primary,
-                                38.0,
+                                m3e_state_layer_alpha(&play),
                             );
+                            ui.painter().rect_filled(play_rect, CornerRadius::same(24), play_bg);
+                            vector::paint_icon(
+                                ui.painter(),
+                                IconKey::Play,
+                                play_rect.center() + vec2(1.0, 0.0),
+                                22.0,
+                                palette.on_primary,
+                            );
+                            if play.hovered() {
+                                controls::m3e_upward_tooltip(
+                                    ui.ctx(),
+                                    play_rect,
+                                    i18n::tr(lang, "Phát ngay", "Play"),
+                                    palette,
+                                );
+                            }
                             let cover = Rect::from_min_size(row.min, vec2(64.0, 64.0));
                             paint_simple_thumb(
                                 ui,
@@ -6935,6 +6961,23 @@ fn render_search_tab(
                             play
                         });
                     let play = card.inner;
+                    let m3e_cfg = &classic.appearance.m3e;
+                    if m3e_cfg.block_decor_level != bong::config::M3eBlockDecorLevel::Off {
+                        // Painted in the text ink color so the watermark never lowers contrast.
+                        bento::paint_seeded_block_decor(
+                            ui.painter(),
+                            card.response.rect,
+                            card_r,
+                            m3e_cfg.block_decor_level,
+                            "search_top_result",
+                            None,
+                            m3e_cfg.block_decor_seed,
+                            1.0,
+                            palette.on_primary_container,
+                            0.08,
+                            is_dark,
+                        );
+                    }
                     let mut body_rect = card.response.rect;
                     body_rect.max.x = play.rect.left() - 8.0;
                     let card_resp = ui
@@ -7125,7 +7168,7 @@ fn render_library_tab(
                 "m3e_library_tabs",
                 &subtabs,
                 classic.library_subtab,
-                34.0,
+                36.0,
                 palette,
                 classic.appearance.m3e.motion_preset,
                 tab_group,
@@ -14282,17 +14325,11 @@ mod tests {
         for i in 0..20 {
             frame = h.step(&ctx, screen, 0.02 * (i + 1) as f64, Vec::new(), false).0;
         }
-        let pos = frame.shapes.iter().find_map(|entry| match &entry.shape {
-            Shape::Text(text) if text.galley.text() == "Phát ngay" => {
-                Some(text.pos + text.galley.size() * 0.5)
-            }
-            _ => None,
-        }).expect("top result Play label");
         let play = frame.shapes.iter().find_map(|entry| match &entry.shape {
-            Shape::Rect(shape) if (shape.rect.height() - 38.0).abs() <= 0.5
-                && shape.rect.contains(pos) => Some(shape.rect),
+            Shape::Rect(shape) if shape.rect.size() == vec2(48.0, 48.0) => Some(shape.rect),
             _ => None,
-        }).expect("top result Play pill");
+        }).expect("top result Play icon button");
+        let pos = play.center();
         let cover = frame.shapes.iter().find_map(|entry| match &entry.shape {
             Shape::Rect(shape) if shape.rect.size() == vec2(64.0, 64.0) => Some(shape.rect),
             _ => None,

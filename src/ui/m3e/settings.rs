@@ -862,8 +862,6 @@ fn render_full_settings_content(
     let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
-    let pane_fill = input.palette.surface_container_low;
-    ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, pane_fill);
     let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
         let studio_module = (drawer_state.active_tab == M3eSettingsTab::Studio)
             .then_some(drawer_state.studio_module);
@@ -929,14 +927,6 @@ fn render_full_settings_content(
         ui.add_space(24.0 + floating_clearance);
     });
     ui.visuals_mut().clip_rect_margin = clip_margin;
-    crate::ui::classic::queue::paint_scroll_edge_fades(
-        ui.painter(),
-        scroll_out.inner_rect,
-        pane_fill,
-        SETTINGS_EDGE_FADE_H,
-        scroll_out.state.offset.y > 1.0,
-        scroll_out.state.offset.y + scroll_out.inner_rect.height() < scroll_out.content_size.y - 1.0,
-    );
     out.scroll_offset_y = scroll_out.state.offset.y;
 }
 
@@ -6071,7 +6061,7 @@ mod tests {
     }
 
     #[test]
-    fn full_settings_rail_and_content_share_the_24px_fade() {
+    fn full_settings_page_paints_no_content_fade_only_the_rail_fade() {
         let ctx = egui::Context::default();
         fonts::configure_vietnamese_fonts(&ctx);
         let palette = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, true);
@@ -6107,7 +6097,8 @@ mod tests {
                     && mesh.vertices[10].color == Color32::TRANSPARENT
                     && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y + 4.0 - 24.0).abs() < 0.01
         )).collect::<Vec<_>>();
-        assert_eq!(fades.len(), 2);
+        // Only the nav rail fade remains; the content pane paints none (Studio drawer is separate).
+        assert_eq!(fades.len(), 1);
         for fade in fades {
             assert!(matches!(&fade.shape, Shape::Mesh(mesh)
                 if mesh.vertices[0].color == palette.surface_container_low

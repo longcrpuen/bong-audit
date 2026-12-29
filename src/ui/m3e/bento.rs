@@ -1974,7 +1974,7 @@ fn block_decor_alpha(level: M3eBlockDecorLevel, base: f32, is_dark: bool) -> f32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_seeded_block_decor(
+pub(crate) fn paint_seeded_block_decor(
     painter: &egui::Painter,
     card_rect: Rect,
     card_r: CornerRadius,
@@ -4627,23 +4627,24 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
-const HEATMAP_FIXED_CELL_PX: f32 = 20.0;
-const HEATMAP_FIXED_GAP_PX: f32 = 5.0;
-const HEATMAP_FIXED_RADIUS: u8 = 6;
-const HEATMAP_WEEKS: usize = 4;
+const HEATMAP_FIXED_CELL_PX: f32 = 11.0;
+const HEATMAP_FIXED_GAP_PX: f32 = 3.0;
+const HEATMAP_FIXED_RADIUS: u8 = 3;
+const HEATMAP_WEEKS: usize = 10;
 const HEATMAP_DAYS_PER_WEEK: usize = 7;
 
 fn heatmap_cells(avail_rect: Rect) -> impl Iterator<Item = Rect> {
     let cell = HEATMAP_FIXED_CELL_PX;
     let stride = cell + HEATMAP_FIXED_GAP_PX;
     let size = vec2(
-        (HEATMAP_DAYS_PER_WEEK - 1) as f32 * stride + cell,
         (HEATMAP_WEEKS - 1) as f32 * stride + cell,
+        (HEATMAP_DAYS_PER_WEEK - 1) as f32 * stride + cell,
     );
     let grid = Rect::from_center_size(avail_rect.center(), size);
     (0..HEATMAP_WEEKS * HEATMAP_DAYS_PER_WEEK).map(move |index| {
-        let col = index % HEATMAP_DAYS_PER_WEEK;
-        let row = index / HEATMAP_DAYS_PER_WEEK;
+        // Column-major: one column per week, Monday at the top row.
+        let col = index / HEATMAP_DAYS_PER_WEEK;
+        let row = index % HEATMAP_DAYS_PER_WEEK;
         Rect::from_min_size(
             grid.min + vec2(col as f32 * stride, row as f32 * stride),
             Vec2::splat(cell),
@@ -7810,8 +7811,12 @@ mod tests {
                     if rs.fill == primary && rs.rect.height() >= 34.0 && rs.rect.width() >= 34.0 {
                         *play_rect = Some(rs.rect);
                     }
-                    if rs.fill == vol_bg && (rs.rect.height() - 7.0).abs() < 1.0 && rs.rect.width() > 60.0 {
-                        *vol_bg_rect = Some(rs.rect);
+                    if rs.fill == primary && (rs.rect.height() - 7.0).abs() < 1.0 {
+                        // Active half of the split M3E volume track.
+                        *vol_bg_rect = Some(vol_bg_rect.map_or(rs.rect, |r| r.union(rs.rect)));
+                    }
+                    if rs.fill == vol_bg && (rs.rect.height() - 7.0).abs() < 1.0 && rs.rect.width() > 1.0 {
+                        *vol_bg_rect = Some(vol_bg_rect.map_or(rs.rect, |r| r.union(rs.rect)));
                     }
                 }
                 egui::Shape::Vec(v) => {
@@ -10454,19 +10459,19 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_cells_form_four_centered_weeks_at_a_fixed_size() {
+    fn heatmap_cells_form_ten_vertical_week_columns_at_a_fixed_size() {
         for (w, h) in [(360.0, 160.0), (170.0, 95.0), (90.0, 50.0)] {
             let avail = Rect::from_min_size(pos2(20.0, 35.0), vec2(w, h));
             let cells: Vec<_> = heatmap_cells(avail).collect();
-            assert_eq!(cells.len(), 28);
-            let grid = cells[0].union(cells[27]);
-            assert_eq!(grid.size(), vec2(170.0, 95.0));
+            assert_eq!(cells.len(), 70);
+            let grid = cells[0].union(cells[69]);
+            assert_eq!(grid.size(), vec2(137.0, 95.0));
             assert_eq!(grid.center(), avail.center());
             for (index, cell) in cells.iter().enumerate() {
-                assert_eq!(cell.size(), vec2(20.0, 20.0));
+                assert_eq!(cell.size(), vec2(11.0, 11.0));
                 assert_eq!(
                     cell.min - grid.min,
-                    vec2((index % 7) as f32 * 25.0, (index / 7) as f32 * 25.0),
+                    vec2((index / 7) as f32 * 14.0, (index % 7) as f32 * 14.0),
                 );
             }
         }
@@ -10477,8 +10482,8 @@ mod tests {
         let current_monday = days_from_civil(2026, 12, 28);
         for weekday in 0..7 {
             let first_day = heatmap_first_day(current_monday + weekday);
-            assert_eq!(civil_from_days(first_day), (2026, 12, 7));
-            assert_eq!(civil_from_days(first_day + 27), (2027, 1, 3));
+            assert_eq!(civil_from_days(first_day), (2026, 10, 26));
+            assert_eq!(civil_from_days(first_day + 69), (2027, 1, 3));
         }
     }
 
@@ -10771,18 +10776,18 @@ mod tests {
             .filter_map(|cs| match &cs.shape {
                 Shape::Rect(rs)
                     if zone.contains_rect(rs.rect)
-                        && rs.rect.size() == vec2(20.0, 20.0)
-                        && rs.corner_radius == CornerRadius::same(6) =>
+                        && rs.rect.size() == vec2(11.0, 11.0)
+                        && rs.corner_radius == CornerRadius::same(3) =>
                 {
                     Some((rs.rect, rs.fill))
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(cells.len(), 28);
+        assert_eq!(cells.len(), 70);
         let (cell_rect, idle_fill) = cells[0];
-        let grid = cell_rect.union(cells[27].0);
-        assert_eq!(grid.size(), vec2(170.0, 95.0));
+        let grid = cell_rect.union(cells[69].0);
+        assert_eq!(grid.size(), vec2(137.0, 95.0));
         assert_eq!(grid.center().x, zone.center().x);
 
         let hover_frame = run(Some(cell_rect.center()));
