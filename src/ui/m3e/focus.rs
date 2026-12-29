@@ -27,8 +27,8 @@ use crate::ui::m3e::controls::{
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::queue_list::{
-    QUEUE_ROW_GAP, QUEUE_ROW_H, paint_queue_track_row, queue_row_responses, queue_row_rounding,
-    queue_scroll_area,
+    QUEUE_ROW_GAP, QUEUE_ROW_H, QueueScrollFade, paint_queue_track_row, queue_row_responses,
+    queue_row_rounding, queue_scroll_area,
 };
 use crate::ui::m3e::shapes;
 use crate::ui::row_drag::{self, Rows};
@@ -100,8 +100,8 @@ fn focus_tab_content(ui: &mut Ui, offset_y: f32) -> Ui {
     content
 }
 
-fn focus_backdrop_zoom(open_progress: f32) -> f32 {
-    1.0 + 0.10 * open_progress.clamp(0.0, 1.0)
+fn focus_backdrop_zoom(_open_progress: f32) -> f32 {
+    1.0
 }
 
 impl Default for FocusViewState {
@@ -334,11 +334,10 @@ pub(super) fn render_m3e_queue_panel_body(
         scroll_bounds.size(),
         Layout::top_down(Align::LEFT),
         |ui| {
-            let _ = queue_scroll_area(
+            queue_scroll_area(
                 ui,
                 scroll_id,
-                palette.surface_container_low,
-                panel_alpha,
+                QueueScrollFade::new(pal.surface_container_low, inner_r),
                 0.0,
                 interactive,
                 |ui, row_w| {
@@ -598,11 +597,10 @@ fn render_m3e_related_panel_body(
         scroll_bounds.size(),
         Layout::top_down(Align::LEFT),
         |ui| {
-            let _ = queue_scroll_area(
+            queue_scroll_area(
                 ui,
                 "m3e_focus_related_scroll",
-                palette.surface_container_low,
-                panel_alpha,
+                QueueScrollFade::new(pal.surface_container_low, inner_r),
                 0.0,
                 interactive,
                 |ui, row_w| {
@@ -1646,15 +1644,10 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_zoom_increases_through_focus_open() {
-        let mut previous = 1.0;
+    fn backdrop_zoom_stays_at_native_scale_through_focus_open() {
         for i in 0..=100 {
-            let scale = super::focus_backdrop_zoom(i as f32 / 100.0);
-            assert!(scale >= previous);
-            previous = scale;
+            assert_eq!(super::focus_backdrop_zoom(i as f32 / 100.0), 1.0);
         }
-        assert_eq!(previous, 1.10);
-        assert_eq!(super::focus_backdrop_zoom(1.5), 1.10);
     }
 
     use super::*;

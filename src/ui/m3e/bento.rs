@@ -13,13 +13,17 @@ use std::time::Duration;
 
 use bong::audio::AudioState;
 use bong::config::{
-    AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, HeatmapRange, M3E_CARD_RADIUS_MAX,
+    AppLanguage, AudioDspConfig, DEFAULT_M3E_BENTO_PRESET, M3E_CARD_RADIUS_MAX,
     M3E_CARD_RADIUS_MIN, M3E_GRID_ROWS, M3eBentoColorStrategy, M3eBlockDecorLevel, M3eConfig,
     M3eWidgetPlacement,
 };
 #[cfg(test)]
-use bong::config::ClockStyle;
-use bong::db::{DailyListeningStat, ListeningStatsSnapshot, format_ymd, local_now, offset_ymd};
+use bong::config::{ClockStyle, HeatmapRange};
+#[cfg(test)]
+use bong::db::DailyListeningStat;
+use bong::db::{
+    ListeningStatsSnapshot, civil_from_days, days_from_civil, format_ymd, local_now, parse_ymd,
+};
 use bong::models::{CrossfadeStyle, PlayHistoryEntry, StreamProtocol, Track};
 use egui::text::LayoutJob;
 use egui::{
@@ -42,7 +46,7 @@ use crate::ui::m3e::controls::{
 };
 use crate::ui::m3e::motion::{FAST_SPATIAL, SLOW_EFFECTS, Spring1D, SpringSpec};
 use crate::ui::m3e::queue_list::{
-    QUEUE_LIST_TOP_PAD, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, paint_queue_track_row,
+    QUEUE_LIST_TOP_PAD, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, QueueScrollFade, paint_queue_track_row,
     queue_row_responses, queue_row_rounding, queue_scroll_area,
 };
 use crate::ui::m3e::shapes::{
@@ -2194,7 +2198,7 @@ pub fn render_bento_canvas(
                                         paint_rounded_rect_perimeter_trace(painter, cell_rect, card_r, bento, input.palette);
                                     }
                                 }
-                                WIDGET_HEATMAP => out.config_changed |= render_heatmap_widget(
+                                WIDGET_HEATMAP => render_heatmap_widget(
                                     ui,
                                     cell_rect,
                                     config,
@@ -4190,9 +4194,10 @@ fn render_queue_card(
 
             ui.add_space(LIST_HEADER_GAP);
 
+            let fade = QueueScrollFade::new(card_fill, card_r);
             match bento.queue_tab {
-                QueueTab::UpNext => render_up_next_list(ui, input, card_fill, out),
-                QueueTab::Liked => render_liked_list(ui, input, card_fill, out),
+                QueueTab::UpNext => render_up_next_list(ui, input, fade, out),
+                QueueTab::Liked => render_liked_list(ui, input, fade, out),
             }
         },
     );
@@ -4424,7 +4429,7 @@ fn paint_rounded_rect_perimeter_trace(
 fn render_up_next_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
-    card_fill: Color32,
+    fade: QueueScrollFade,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -4448,7 +4453,7 @@ fn render_up_next_list(
     ui.scope_builder(
         UiBuilder::new().id_salt("bento_up_next_area").max_rect(expanded),
         |ui| {
-            let _ = queue_scroll_area(ui, "bento_up_next_scroll", card_fill, 1.0, QUEUE_LIST_TOP_PAD, true, |ui, row_w| {
+            queue_scroll_area(ui, "bento_up_next_scroll", fade, QUEUE_LIST_TOP_PAD, true, |ui, row_w| {
                 let count = input.audio.queue.len();
                 for (idx, track) in input.audio.queue.iter().enumerate() {
                     let is_active = input.audio.queue_index == Some(idx);
@@ -4512,7 +4517,7 @@ fn render_up_next_list(
 fn render_liked_list(
     ui: &mut Ui,
     input: &mut BentoRenderInput<'_>,
-    card_fill: Color32,
+    fade: QueueScrollFade,
     out: &mut BentoRenderOutput,
 ) {
     let palette = input.palette;
@@ -4537,7 +4542,7 @@ fn render_liked_list(
     ui.scope_builder(
         UiBuilder::new().id_salt("bento_liked_area").max_rect(expanded),
         |ui| {
-            let _ = queue_scroll_area(ui, "bento_liked_scroll", card_fill, 1.0, QUEUE_LIST_TOP_PAD, true, |ui, row_w| {
+            queue_scroll_area(ui, "bento_liked_scroll", fade, QUEUE_LIST_TOP_PAD, true, |ui, row_w| {
                 let count = liked_slice.len();
                 for (idx, track) in liked_slice.iter().enumerate() {
                     let is_active = input.audio.active_track.as_ref().is_some_and(|t| t.id == track.id);
@@ -4622,34 +4627,36 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
-const HEATMAP_HSCROLL_MIN_CELL_PX: f32 = 14.0;
-const HEATMAP_MAX_CELL_PX: f32 = 24.0;
-const HEATMAP_RANGES: [(HeatmapRange, &str); 3] = [
-    (HeatmapRange::W4, "4W"),
-    (HeatmapRange::W8, "8W"),
-    (HeatmapRange::W16, "16W"),
-];
+const HEATMAP_FIXED_CELL_PX: f32 = 20.0;
+const HEATMAP_FIXED_GAP_PX: f32 = 5.0;
+const HEATMAP_FIXED_RADIUS: u8 = 6;
+const HEATMAP_WEEKS: usize = 4;
+const HEATMAP_DAYS_PER_WEEK: usize = 7;
 
-/// Keeps cells readable and leaves horizontal overflow to the scroll area.
-fn heatmap_grid_metrics(avail_w: f32, avail_h: f32, range: HeatmapRange) -> (Vec2, f32, usize) {
-    let weeks = match range {
-        HeatmapRange::W4 => 4,
-        HeatmapRange::W8 => 8,
-        HeatmapRange::W16 => 16,
-    };
-    let gap = (avail_h * 0.025).clamp(3.0, 5.0).min(avail_h / 12.0);
-    let vertical_fit = ((avail_h - 6.0 * gap) / 7.0).max(0.0);
-    // Preserve all seven rows even when the shortest cards cannot fit the scrolling floor.
-    let max_side_w = ((avail_w - (weeks - 1) as f32 * gap) / weeks as f32)
-        .clamp(HEATMAP_HSCROLL_MIN_CELL_PX, HEATMAP_MAX_CELL_PX);
-    let mut side = vertical_fit.min(max_side_w);
-    if 7.0 * side + 6.0 * gap > avail_h && side > 0.0 {
-        side = side.next_down();
-    }
-    (Vec2::splat(side), gap, weeks)
+fn heatmap_cells(avail_rect: Rect) -> impl Iterator<Item = Rect> {
+    let cell = HEATMAP_FIXED_CELL_PX;
+    let stride = cell + HEATMAP_FIXED_GAP_PX;
+    let size = vec2(
+        (HEATMAP_DAYS_PER_WEEK - 1) as f32 * stride + cell,
+        (HEATMAP_WEEKS - 1) as f32 * stride + cell,
+    );
+    let grid = Rect::from_center_size(avail_rect.center(), size);
+    (0..HEATMAP_WEEKS * HEATMAP_DAYS_PER_WEEK).map(move |index| {
+        let col = index % HEATMAP_DAYS_PER_WEEK;
+        let row = index / HEATMAP_DAYS_PER_WEEK;
+        Rect::from_min_size(
+            grid.min + vec2(col as f32 * stride, row as f32 * stride),
+            Vec2::splat(cell),
+        )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
+fn heatmap_first_day(today: i64) -> i64 {
+    // 1970-01-01 was a Thursday. Anchor the final row to this week's Monday.
+    let weekday = (today + 3).rem_euclid(HEATMAP_DAYS_PER_WEEK as i64);
+    today - weekday - ((HEATMAP_WEEKS - 1) * HEATMAP_DAYS_PER_WEEK) as i64
+}
+
 fn paint_heatmap_header(
     ui: &mut Ui,
     width: f32,
@@ -4658,7 +4665,6 @@ fn paint_heatmap_header(
     streak_days: u32,
     card_fg: Color32,
     palette: &M3ePalette,
-    range: &mut HeatmapRange,
 ) {
     let available = (width - edit_inset).max(0.0);
     let badge = match lang {
@@ -4673,14 +4679,8 @@ fn paint_heatmap_header(
     );
     let pill_h = badge_g.size().y + 4.0;
     let badge_w = badge_g.size().x + 12.0;
-    let range_gap = 2.0;
-    let range_w = available.min(106.0);
-    let separate_row = (available < 180.0 && ui.available_height() >= 112.0)
-        || (available < badge_w + range_w + 80.0 && ui.available_height() >= 164.0);
-    let badge_fits = available >= badge_w + 56.0 + if separate_row { 0.0 } else { range_w };
-    let pill_w = if badge_fits { badge_w } else { 0.0 };
-    let badge_inset = if separate_row { 0.0 } else { range_w + 8.0 };
-    let avail_title_w = (available - pill_w - badge_inset - 8.0).max(0.0);
+    let pill_w = if available >= badge_w + 56.0 { badge_w } else { 0.0 };
+    let avail_title_w = (available - pill_w - 8.0).max(0.0);
     let (header, _) = ui.allocate_exact_size(vec2(width, BENTO_HEADER_H), Sense::hover());
     let title_rect =
         Rect::from_min_size(header.min, vec2(avail_title_w.min(width), header.height()));
@@ -4712,7 +4712,7 @@ fn paint_heatmap_header(
     if pill_w > 0.0 {
         let pill_rect = Rect::from_center_size(
             pos2(
-                header.right() - edit_inset - badge_inset - pill_w * 0.5,
+                header.right() - edit_inset - pill_w * 0.5,
                 header.center().y,
             ),
             vec2(pill_w, pill_h),
@@ -4725,63 +4725,19 @@ fn paint_heatmap_header(
             palette.on_primary_container,
         );
     }
-    let range_height = 24.0;
-    let range_right = header.right() - edit_inset;
-    let range_rect = if separate_row {
-        ui.allocate_exact_size(vec2(width, range_height), Sense::hover()).0
-    } else {
-        header
-    };
-    let option_w = ((range_w - 2.0 * range_gap) / 3.0).max(0.0);
-    for (index, (value, label)) in HEATMAP_RANGES.into_iter().enumerate() {
-        let left = range_right - range_w + index as f32 * (option_w + range_gap);
-        let rect = Rect::from_center_size(
-            pos2(left + option_w * 0.5, range_rect.center().y),
-            vec2(option_w, range_height),
-        );
-        let selected = *range == value;
-        let mut response = ui.interact(
-            rect,
-            ui.id().with(("heatmap_range", index)),
-            if edit_inset > 0.0 { Sense::hover() } else { Sense::click() },
-        );
-        if edit_inset == 0.0 {
-            response = response.on_hover_cursor(CursorIcon::PointingHand);
-        }
-        let (bg, fg) = if selected {
-            (palette.secondary_container, palette.on_secondary_container)
-        } else {
-            (palette.surface_container, palette.on_surface_variant)
-        };
-        let fill = mix_rgb(bg, fg, super::controls::m3e_state_layer_alpha(&response));
-        let painter = ui.painter().with_clip_rect(rect);
-        let cap = (range_height * 0.5) as u8;
-        let left = if selected || index == 0 { cap } else { 6 };
-        let right = if selected || index + 1 == HEATMAP_RANGES.len() { cap } else { 6 };
-        painter.rect_filled(
-            rect,
-            CornerRadius { nw: left, sw: left, ne: right, se: right },
-            fill,
-        );
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font_mono_bold(ui.ctx(), 10.5), fg);
-        if response.clicked() {
-            *range = value;
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_heatmap_widget(
     ui: &mut Ui,
     card_rect: Rect,
-    config: &mut M3eConfig,
+    config: &M3eConfig,
     edit_mode: bool,
     decor_morph: Option<(u64, f32)>,
     input: &BentoRenderInput<'_>,
     card_r: CornerRadius,
     role: BentoSurfaceRole,
-) -> bool {
-    let previous_range = config.heatmap_range;
+) {
     let palette = input.palette;
     let (card_fill, card_fg, _) = role.resolve(palette);
     ui.painter().rect_filled(card_rect, card_r, card_fill);
@@ -4816,20 +4772,16 @@ fn render_heatmap_widget(
                 input.listening_stats.active_streak_days,
                 card_fg,
                 palette,
-                &mut config.heatmap_range,
             );
-
             ui.add_space(if card_rect.height() < 110.0 { 3.0 } else { 6.0 });
-
             let avail_rect = ui.available_rect_before_wrap();
-            if avail_rect.width() < 24.0 || avail_rect.height() < 16.0 || !ui.is_rect_visible(avail_rect) {
+            let grid_clip = avail_rect.intersect(ui.clip_rect());
+            if !grid_clip.is_positive() {
                 return;
             }
-            let (cell_size, cell_gap, weeks) =
-                heatmap_grid_metrics(avail_rect.width(), avail_rect.height(), config.heatmap_range);
-            let cell_r = CornerRadius::same((cell_size.min_elem() * 0.25).round().min(5.0) as u8);
+            ui.set_clip_rect(grid_clip);
+
             let empty = mix_rgb(card_fill, card_fg, 0.14);
-            let unavailable = unorm_tint(card_fg, 0.06);
             let mid_accent = if contrast_ratio(palette.secondary, card_fill) >= 2.2 {
                 palette.secondary
             } else {
@@ -4841,7 +4793,7 @@ fn render_heatmap_widget(
                 palette.primary
             };
 
-            let stats_by_date: HashMap<&str, &DailyListeningStat> = input
+            let stats_by_date: HashMap<_, _> = input
                 .listening_stats
                 .days
                 .iter()
@@ -4856,129 +4808,61 @@ fn render_heatmap_widget(
                 .unwrap_or(0)
                 .max(1800);
 
-            let now = local_now();
-            let today_str = if input.listening_stats.today_ymd.is_empty() {
-                format_ymd(now.year, now.month, now.day)
-            } else {
-                input.listening_stats.today_ymd.clone()
-            };
-            let today_row = usize::from(now.weekday.min(6));
-            let today_idx = (weeks - 1) * 7 + today_row;
-            // The application refreshes this snapshot with a 112-day lookback.
-            let first_known_date = offset_ymd(&today_str, -112).unwrap_or_else(|| today_str.clone());
-
-            let content_w = weeks as f32 * cell_size.x + (weeks - 1) as f32 * cell_gap;
-            let content_h = 7.0 * cell_size.y + 6.0 * cell_gap;
-
-            let grid_top = avail_rect.top() + (avail_rect.height() - content_h).max(0.0) * 0.5;
-            let spare_w = avail_rect.width() - content_w;
-            let show_day_labels = cell_size.y >= 10.0 && spare_w >= 24.0;
-            let label_w = if show_day_labels { 20.0 } else { 0.0 };
-            let grid_left = avail_rect.left() + (spare_w - label_w).max(0.0) * 0.5 + label_w;
-            if show_day_labels {
-                let labels = match input.lang {
-                    AppLanguage::Vi => ["CN", "T2", "T3", "T4", "T5", "T6", "T7"],
-                    AppLanguage::En => ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"],
-                };
-                for (row, label) in labels.into_iter().enumerate() {
-                    let y = grid_top + row as f32 * (cell_size.y + cell_gap) + cell_size.y * 0.5;
-                    ui.painter().text(
-                        pos2(grid_left - 12.0, y), egui::Align2::CENTER_CENTER,
-                        label, font_medium(ui.ctx(), 10.0), card_fg,
-                    );
-                }
-            }
-
-            let grid_right = (grid_left + content_w).min(avail_rect.right());
-            let viewport = Rect::from_min_max(
-                pos2(grid_left, grid_top), pos2(grid_right, grid_top + content_h),
-            );
-            let mut grid_ui = ui.new_child(
-                UiBuilder::new().id_salt("heatmap_grid").max_rect(viewport),
-            );
-            grid_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
-            grid_ui.spacing_mut().scroll.floating = true;
-            egui::ScrollArea::horizontal()
-                .id_salt(("bento_heatmap_hscroll", weeks))
-                .stick_to_right(true)
-                .auto_shrink([false, false])
-                .max_width(viewport.width())
-                .max_height(viewport.height())
-                .show(&mut grid_ui, |ui| {
-                    let (grid_rect, _) =
-                        ui.allocate_exact_size(vec2(content_w, content_h), Sense::hover());
-                    for w in 0..weeks {
-                        for d in 0..7_usize {
-                            let day_idx = w * 7 + d;
-                            if day_idx > today_idx {
-                                continue;
-                            }
-                            let cell_rect = Rect::from_min_size(
-                                pos2(
-                                    grid_rect.left() + w as f32 * (cell_size.x + cell_gap),
-                                    grid_rect.top() + d as f32 * (cell_size.y + cell_gap),
-                                ),
-                                cell_size,
-                            );
-                            if !ui.is_rect_visible(cell_rect) {
-                                continue;
-                            }
-                            let delta = -((today_idx - day_idx) as i64);
-                            let ymd =
-                                offset_ymd(&today_str, delta).unwrap_or_else(|| today_str.clone());
-                            let stat = stats_by_date.get(ymd.as_str()).copied();
-                            let secs = stat.map_or(0, |s| s.play_seconds);
-                            let tracks = stat.map_or(0, |s| s.tracks_played);
-
-                            let ratio = if secs == 0 {
-                                0.0
-                            } else {
-                                (secs as f32) / (max_secs as f32)
-                            };
-                            let known = stat.is_some() || ymd >= first_known_date;
-                            let fill = if !known {
-                                unavailable
-                            } else if secs == 0 {
-                                empty
-                            } else if ratio <= 0.25 {
-                                mix_rgb(empty, mid_accent, 0.36)
-                            } else if ratio <= 0.55 {
-                                mix_rgb(empty, mid_accent, 0.68)
-                            } else if ratio <= 0.80 {
-                                mix_rgb(mid_accent, high_accent, 0.55)
-                            } else {
-                                high_accent
-                            };
-
-                            let resp = ui.interact(
-                                cell_rect,
-                                ui.id().with(("bento_heatmap_cell", w, d)),
-                                Sense::hover(),
-                            );
-                            let cell_fill = if resp.hovered() {
-                                mix_rgb(fill, palette.on_surface, 0.14)
-                            } else {
-                                fill
-                            };
-                            ui.painter().rect_filled(cell_rect, cell_r, cell_fill);
-                            let mins = secs / 60;
-                            let tip = match (input.lang, known) {
-                                (AppLanguage::Vi, true) => {
-                                    format!("{ymd} · {mins} phút · {tracks} bài")
-                                }
-                                (AppLanguage::En, true) => {
-                                    format!("{ymd} · {mins} min · {tracks} tracks")
-                                }
-                                (AppLanguage::Vi, false) => format!("{ymd} · Không có dữ liệu"),
-                                (AppLanguage::En, false) => format!("{ymd} · History unavailable"),
-                            };
-                            resp.on_hover_text(tip);
-                        }
-                    }
+            let (year, month, day) = parse_ymd(&input.listening_stats.today_ymd)
+                .unwrap_or_else(|| {
+                    let now = local_now();
+                    (now.year, now.month, now.day)
                 });
+            let today = days_from_civil(year, month, day);
+            let first_day = heatmap_first_day(today);
+            let corner_radius = CornerRadius::same(HEATMAP_FIXED_RADIUS);
+            for (index, cell_rect) in heatmap_cells(avail_rect).enumerate() {
+                if !ui.is_rect_visible(cell_rect) {
+                    continue;
+                }
+                let day = first_day + index as i64;
+                if day > today {
+                    ui.painter().rect_filled(cell_rect, corner_radius, empty);
+                    continue;
+                }
+                let (year, month, day) = civil_from_days(day);
+                let ymd = format_ymd(year, month, day);
+                let stat = stats_by_date.get(ymd.as_str());
+                let secs = stat.map_or(0, |s| s.play_seconds);
+                let tracks = stat.map_or(0, |s| s.tracks_played);
+                let ratio = secs as f32 / max_secs as f32;
+                let fill = if secs == 0 {
+                    empty
+                } else if ratio <= 0.25 {
+                    mix_rgb(empty, mid_accent, 0.36)
+                } else if ratio <= 0.55 {
+                    mix_rgb(empty, mid_accent, 0.68)
+                } else if ratio <= 0.80 {
+                    mix_rgb(mid_accent, high_accent, 0.55)
+                } else {
+                    high_accent
+                };
+
+                let resp = ui.interact(
+                    cell_rect,
+                    ui.id().with(("bento_heatmap_cell", index)),
+                    Sense::hover(),
+                );
+                let cell_fill = if resp.hovered() {
+                    mix_rgb(fill, palette.on_surface, 0.14)
+                } else {
+                    fill
+                };
+                ui.painter().rect_filled(cell_rect, corner_radius, cell_fill);
+                let mins = secs / 60;
+                let tip = match input.lang {
+                    AppLanguage::Vi => format!("{ymd} · {mins} phút · {tracks} bài"),
+                    AppLanguage::En => format!("{ymd} · {mins} min · {tracks} tracks"),
+                };
+                resp.on_hover_text(tip);
+            }
         },
     );
-    config.heatmap_range != previous_range
 }
 
 /// Computes 4 harmonious stepped tonal fills `(tile_bg, tile_fg, watermark_back, watermark_front)`
@@ -9705,7 +9589,8 @@ mod tests {
                         let mut state = egui::scroll_area::State::default();
                         state.offset.y = offset;
                         state.store(ctx, ui.make_persistent_id(egui::Id::new(id)));
-                        let _ = queue_scroll_area(ui, id, card_fill, 1.0, QUEUE_LIST_TOP_PAD, true, |content, _row_w| {
+                        let fade = QueueScrollFade::new(card_fill, CornerRadius::same(16));
+                        queue_scroll_area(ui, id, fade, QUEUE_LIST_TOP_PAD, true, |content, _row_w| {
                             clip = content.clip_rect();
                             let (_, first) = content.allocate_space(vec2(120.0, QUEUE_ROW_H));
                             assert_eq!(first.top() - clip.top() + offset, QUEUE_LIST_TOP_PAD);
@@ -9718,15 +9603,15 @@ mod tests {
                     Shape::Rect(rect) if rect.fill == Color32::WHITE && rect.rect.height() == QUEUE_ROW_H
                 )));
                 let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
-                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 3.5 => Some(rect.rect),
+                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 6.0 => Some(rect.rect),
                     _ => None,
                 }).collect();
                 assert_eq!(caps.len(), if offset == 0.0 { 1 } else { 2 }, "{id}");
                 assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 2.0);
-                assert_eq!(caps.last().unwrap().top(), clip.bottom() - 1.5);
+                assert_eq!(caps.last().unwrap().top(), clip.bottom() - 4.0);
                 if offset > 0.0 {
                     assert_eq!(caps[0].top(), clip.top() - 2.0);
-                    assert_eq!(caps[0].bottom(), clip.top() + 1.5);
+                    assert_eq!(caps[0].bottom(), clip.top() + 4.0);
                 }
             }
         }
@@ -10527,7 +10412,6 @@ mod tests {
                             5,
                             palette.on_surface,
                             &palette,
-                            &mut HeatmapRange::default(),
                         );
                     });
                 });
@@ -10560,89 +10444,41 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_range_preserves_the_cell_floor_and_scrolls_when_narrow() {
-        let bounds = widget_bounds(WIDGET_HEATMAP);
-        assert_eq!((bounds.min_w, bounds.min_h), (2, 2));
-        for (range, expected_weeks) in [(HeatmapRange::W4, 4), (HeatmapRange::W8, 8), (HeatmapRange::W16, 16)] {
-            let (cell, gap, weeks) = heatmap_grid_metrics(30.0, 54.0, range);
-            assert!((5.0..=6.0).contains(&cell.x));
-            assert_eq!(cell.x, cell.y);
-            assert_eq!(weeks, expected_weeks);
-            assert!((7.0 * cell.y + 6.0 * gap - 54.0).abs() < 0.001);
-
+    fn persisted_heatmap_ranges_still_round_trip() {
+        for range in [HeatmapRange::W4, HeatmapRange::W8, HeatmapRange::W16] {
             let config = M3eConfig { heatmap_range: range, ..Default::default() };
             let saved = serde_json::to_string(&config).unwrap();
             assert_eq!(serde_json::from_str::<M3eConfig>(&saved).unwrap().heatmap_range, range);
         }
         assert_eq!(serde_json::from_str::<M3eConfig>("{}").unwrap().heatmap_range, HeatmapRange::W16);
-
-        let (cell, gap, weeks) = heatmap_grid_metrics(140.0, 180.0, HeatmapRange::W16);
-        assert_eq!(cell, Vec2::splat(HEATMAP_HSCROLL_MIN_CELL_PX));
-        assert!(weeks as f32 * cell.x + (weeks - 1) as f32 * gap > 140.0);
-        for (range, _) in HEATMAP_RANGES {
-            let (cell, gap, _) = heatmap_grid_metrics(900.0, 360.0, range);
-            assert_eq!(cell, Vec2::splat(24.0));
-            assert!((3.0..=5.0).contains(&gap));
-        }
     }
 
     #[test]
-    fn heatmap_connected_ranges_switch_without_moving_the_header() {
-        let ctx = egui::Context::default();
-        let palette = generate_palette(
-            DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, true,
-        );
-        let mut range = HeatmapRange::W16;
-        let mut frame = |events| {
-            let out = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    paint_heatmap_header(
-                        ui, 440.0, 0.0, AppLanguage::En, 5, palette.on_surface, &palette, &mut range,
-                    );
-                });
-            });
-            let rects: Vec<_> = out.shapes.into_iter().filter_map(|entry| match entry.shape {
-                Shape::Rect(r) if r.rect.height() == 24.0 => Some((r.rect, r.corner_radius)),
-                _ => None,
-            }).collect();
-            (rects, range, out.platform_output.cursor_icon)
-        };
-        let (initial, _, _) = frame(Vec::new());
-        assert_eq!(initial.len(), 3);
-        assert!((initial[1].0.left() - initial[0].0.right() - 2.0).abs() < 0.001);
-        for (i, (expected, _)) in HEATMAP_RANGES.into_iter().enumerate() {
-            let pos = initial[i].0.center();
-            let button = |pressed| egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            };
-            let (_, _, cursor) = frame(vec![egui::Event::PointerMoved(pos), button(true)]);
-            assert_eq!(cursor, CursorIcon::PointingHand);
-            let (_, selected, _) = frame(vec![button(false)]);
-            assert_eq!(selected, expected);
-            let (after, _, _) = frame(Vec::new());
-            assert!(after.iter().zip(&initial).all(|(now, initial)| now.0 == initial.0));
-            assert_eq!(after[i].1, CornerRadius::same(12));
-        }
-    }
-
-    #[test]
-    fn heatmap_cells_are_square_with_all_seven_rows_at_desktop_sizes() {
-        let heatmap = placement(WIDGET_HEATMAP, 0, 0, 6, 2);
-        let radius = 28.0;
-        for (w, h) in [(1280.0, 720.0), (1280.0, 800.0), (1440.0, 900.0)] {
-            let canvas = Rect::from_min_max(
-                pos2(BENTO_OUTER_MARGIN_X, super::super::shell::TOP_BAR_H + BENTO_OUTER_MARGIN_Y),
-                pos2(w - BENTO_OUTER_MARGIN_X, h - super::super::shell::SHARED_PLAYER_BAR_H - BENTO_OUTER_MARGIN_Y),
-            );
-            let inner_size = grid_cell_rect(canvas, &heatmap).size()
-                - 2.0 * vec2(optical_safe_pad_x(radius), optical_safe_pad_y(radius));
-            let avail_h = inner_size.y - BENTO_HEADER_H - 6.0 - 3.0;
-            assert!(avail_h >= 54.0);
-            for (range, _) in HEATMAP_RANGES {
-                let (cell, gap, _) = heatmap_grid_metrics(inner_size.x, avail_h, range);
-                assert_eq!(cell.x, cell.y, "{range:?} at {w}x{h}");
-                assert!(7.0 * cell.y + 6.0 * gap <= avail_h, "{range:?} at {w}x{h}");
+    fn heatmap_cells_form_four_centered_weeks_at_a_fixed_size() {
+        for (w, h) in [(360.0, 160.0), (170.0, 95.0), (90.0, 50.0)] {
+            let avail = Rect::from_min_size(pos2(20.0, 35.0), vec2(w, h));
+            let cells: Vec<_> = heatmap_cells(avail).collect();
+            assert_eq!(cells.len(), 28);
+            let grid = cells[0].union(cells[27]);
+            assert_eq!(grid.size(), vec2(170.0, 95.0));
+            assert_eq!(grid.center(), avail.center());
+            for (index, cell) in cells.iter().enumerate() {
+                assert_eq!(cell.size(), vec2(20.0, 20.0));
+                assert_eq!(
+                    cell.min - grid.min,
+                    vec2((index % 7) as f32 * 25.0, (index / 7) as f32 * 25.0),
+                );
             }
+        }
+    }
+
+    #[test]
+    fn heatmap_weeks_run_monday_to_sunday_with_current_week_last() {
+        let current_monday = days_from_civil(2026, 12, 28);
+        for weekday in 0..7 {
+            let first_day = heatmap_first_day(current_monday + weekday);
+            assert_eq!(civil_from_days(first_day), (2026, 12, 7));
+            assert_eq!(civil_from_days(first_day + 27), (2027, 1, 3));
         }
     }
 
@@ -10866,7 +10702,7 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
-        let mut cfg = M3eConfig { heatmap_range: HeatmapRange::W4, ..Default::default() };
+        let cfg = M3eConfig { heatmap_range: HeatmapRange::W16, ..Default::default() };
         let audio = sample_audio(false, false);
         let dsp = AudioDspConfig::default();
         let liked_ids = HashSet::new();
@@ -10912,7 +10748,7 @@ mod tests {
                         render_heatmap_widget(
                             ui,
                             zone,
-                            &mut cfg,
+                            &cfg,
                             false,
                             None,
                             &input,
@@ -10929,34 +10765,25 @@ mod tests {
             matches!(&entry.shape, Shape::Text(text)
                 if matches!(text.galley.job.text.as_str(), "Listened" | "Active days" | "Peak day"))
         }));
-        let (cell_rect, idle_fill) = idle_frame
+        let cells: Vec<_> = idle_frame
             .shapes
             .iter()
-            .find_map(|cs| match &cs.shape {
+            .filter_map(|cs| match &cs.shape {
                 Shape::Rect(rs)
                     if zone.contains_rect(rs.rect)
-                        && rs.rect.width() >= 9.5
-                        && rs.rect.width() <= 24.0
-                        && (rs.rect.width() - rs.rect.height()).abs() < 2.0 =>
+                        && rs.rect.size() == vec2(20.0, 20.0)
+                        && rs.corner_radius == CornerRadius::same(6) =>
                 {
                     Some((rs.rect, rs.fill))
                 }
                 _ => None,
             })
-            .expect("heatmap cell rect");
-        // A wide card centers the cells and the weekday label column as a block.
-        let right = idle_frame.shapes.iter().filter_map(|entry| match &entry.shape {
-            Shape::Rect(r)
-                if zone.contains_rect(r.rect) && (r.rect.size() - cell_rect.size()).length() < 0.01 =>
-            {
-                Some(r.rect.right())
-            }
-            _ => None,
-        }).fold(cell_rect.right(), f32::max);
-        assert!(
-            ((cell_rect.left() - 20.0 + right) * 0.5 - zone.center().x).abs() < 0.5,
-            "cells from {} to {right} in {zone:?}", cell_rect.left(),
-        );
+            .collect();
+        assert_eq!(cells.len(), 28);
+        let (cell_rect, idle_fill) = cells[0];
+        let grid = cell_rect.union(cells[27].0);
+        assert_eq!(grid.size(), vec2(170.0, 95.0));
+        assert_eq!(grid.center().x, zone.center().x);
 
         let hover_frame = run(Some(cell_rect.center()));
         let mut saw_cell = false;

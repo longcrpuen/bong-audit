@@ -47,7 +47,7 @@ use crate::ui::m3e::color::{
 use crate::ui::m3e::controls::{
     self, DynamicButtonGroupState, ExpressiveSwitchState, MorphPlayState, NavIndicatorSpring,
     NavPillTabState, SeekbarSpringState, SquircleToggleState, concentric_corner_radius,
-    corner_u8, font_mono_bold, m3e_connected_button_group, m3e_morph_play_button,
+    corner_u8, font_mono_bold, m3e_morph_play_button,
     m3e_nav_pill_tab_label, m3e_nav_pill_tab_width, m3e_pill_action_button,
     m3e_pill_volume_slider_fit, m3e_seekbar_with_timestamps, m3e_squircle_icon_button,
     m3e_filter_chips, m3e_state_layer_alpha, m3e_stationary_pill_tabs,
@@ -59,11 +59,12 @@ use crate::ui::m3e::focus::{
 use crate::ui::m3e::layers::{self, M3eLayer};
 use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::queue_list::{
-    QUEUE_LIST_TOP_PAD, QUEUE_ROW_GAP, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER,
+    QUEUE_LIST_TOP_PAD, QUEUE_ROW_GAP, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, QueueScrollFade,
     paint_queue_track_row, queue_row_responses, queue_row_rounding, queue_scroll_area,
 };
 use crate::ui::m3e::settings::{
     M3eFullSettingsExtras, M3eSettingsDrawerState, M3eSettingsInput, M3eSettingsOutput,
+    STUDIO_EDGE_FADE_H,
     pick_wallpaper_file_native, render_m3e_full_settings_view, render_m3e_settings_drawer,
 };
 use crate::ui::m3e::shapes::{
@@ -1987,16 +1988,13 @@ impl M3eShellState {
                     vec2(drawer_w, panel_rect.height()),
                 );
                 ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
-                ui.painter().rect_filled(
-                    sheet_rect,
-                    CornerRadius {
-                        nw: 26,
-                        sw: 26,
-                        ne: 0,
-                        se: 0,
-                    },
-                    palette.surface_container_low,
-                );
+                let drawer_radius = CornerRadius {
+                    nw: 26,
+                    sw: 26,
+                    ne: 0,
+                    se: 0,
+                };
+                ui.painter().rect_filled(sheet_rect, drawer_radius, palette.surface_container_low);
 
                 ui.scope_builder(
                     UiBuilder::new()
@@ -2099,10 +2097,13 @@ impl M3eShellState {
                                 .max_rect(body_rect)
                                 .layout(Layout::top_down(Align::LEFT)),
                             |ui| {
-                                ui.set_clip_rect(body_rect.intersect(panel_rect));
+                                let mut body_clip = body_rect;
+                                body_clip.max.y += 2.0;
+                                ui.set_clip_rect(body_clip.intersect(ui.clip_rect()));
                                 body_repaint |= render_global_queue_body(
                                     ui,
                                     sheet_rect,
+                                    drawer_radius,
                                     palette,
                                     lang,
                                     is_dark,
@@ -4382,6 +4383,7 @@ impl M3eShellState {
 fn render_global_queue_body(
     ui: &mut Ui,
     panel_rect: Rect,
+    drawer_radius: CornerRadius,
     palette: &M3ePalette,
     lang: AppLanguage,
     is_dark: bool,
@@ -4459,11 +4461,12 @@ fn render_global_queue_body(
 
     let drag_theme = m3e_drag_theme(&classic.theme, palette, is_dark);
     let window_active = input.window_visible && !input.window_minimized;
-    let scroll = queue_scroll_area(
+    let mut fade = QueueScrollFade::new(palette.surface_container_low, drawer_radius);
+    fade.height = STUDIO_EDGE_FADE_H;
+    queue_scroll_area(
         ui,
         "m3e_global_queue_scroll",
-        palette.surface_container_low,
-        0.0,
+        fade,
         QUEUE_LIST_TOP_PAD,
         true,
         |ui, row_w| {
@@ -4542,14 +4545,6 @@ fn render_global_queue_body(
                 actions.insert_queue_at = Some((gap, track));
             }
         },
-    );
-    paint_scroll_edge_fades(
-        ui.painter(),
-        scroll.inner_rect,
-        palette.surface_container_low,
-        6.0,
-        scroll.state.offset.y > 1.0,
-        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
     );
     needs_repaint
 }
@@ -6281,12 +6276,12 @@ fn render_explore_tab(
                             i18n::chart_kind_label(lang, ChartKind::Trending),
                         ),
                     ];
-                    let (picked_kind, kind_rep) = m3e_connected_button_group(
+                    let (picked_kind, kind_rep) = m3e_stationary_pill_tabs(
                         ui,
                         "m3e_explore_kind_group",
                         &kind_opts,
                         input.explore_state.kind,
-                        34.0,
+                        32.0,
                         palette,
                         motion,
                         kind_group,
@@ -6865,8 +6860,7 @@ fn render_search_tab(
             if let Some(top_track) = top {
                 crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
                     let top_list_id = Id::new("m3e_search_top_drag");
-                    let mut play_btn_clicked = false;
-                    let card_resp = Frame::new()
+                    let card = Frame::new()
                         .fill(palette.primary_container)
                         .corner_radius(card_r)
                         .inner_margin(Margin::same(18))
@@ -6878,58 +6872,73 @@ fn render_search_tab(
                                     .color(palette.on_primary_container),
                             );
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                let (tr_r, _) =
-                                    ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                                paint_simple_thumb(
-                                    ui,
-                                    tr_r,
-                                    top_track.artwork_url.as_deref(),
-                                    input.artwork,
-                                    palette,
+                            let (row, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 64.0),
+                                Sense::hover(),
+                            );
+                            let mut play_ui = ui.new_child(
+                                UiBuilder::new()
+                                    .id_salt("play")
+                                    .max_rect(row)
+                                    .layout(Layout::right_to_left(Align::Center)),
+                            );
+                            let play = m3e_pill_action_button(
+                                &mut play_ui,
+                                i18n::tr(lang, "Phát ngay", "Play"),
+                                true,
+                                palette.primary,
+                                palette.on_primary,
+                                palette.primary,
+                                palette.on_primary,
+                                38.0,
+                            );
+                            let cover = Rect::from_min_size(row.min, vec2(64.0, 64.0));
+                            paint_simple_thumb(
+                                ui,
+                                cover,
+                                top_track.artwork_url.as_deref(),
+                                input.artwork,
+                                palette,
+                            );
+                            let text_rect = Rect::from_min_max(
+                                pos2(cover.right() + 12.0, row.top()),
+                                pos2(play.rect.left() - 16.0, row.bottom()),
+                            );
+                            if text_rect.is_positive() {
+                                let mut text = ui.new_child(
+                                    UiBuilder::new()
+                                        .id_salt("text")
+                                        .max_rect(text_rect)
+                                        .layout(Layout::top_down(Align::LEFT)),
                                 );
-                                ui.add_space(12.0);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&top_track.title)
-                                                .font(font_display(ui.ctx(), 20.0))
-                                                .color(palette.on_primary_container),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&top_track.artist)
-                                                .font(font_body(ui.ctx(), 13.5))
-                                                .color(unorm_tint(palette.on_primary_container, 0.85)),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if m3e_pill_action_button(
-                                        ui,
-                                        i18n::tr(lang, "Phát ngay", "Play"),
-                                        true,
-                                        palette.primary,
-                                        palette.on_primary,
-                                        palette.primary,
-                                        palette.on_primary,
-                                        38.0,
+                                text.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                                text.spacing_mut().item_spacing.y = 4.0;
+                                text.add(
+                                    egui::Label::new(
+                                        RichText::new(&top_track.title)
+                                            .font(font_display(ui.ctx(), 20.0))
+                                            .color(palette.on_primary_container),
                                     )
-                                    .clicked()
-                                    {
-                                        play_btn_clicked = true;
-                                        actions.set_queue_and_play =
-                                            Some((vec![top_track.clone()], 0));
-                                    }
-                                });
-                            });
-                        })
-                        .response
-                        .interact(Sense::click())
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                text.add(
+                                    egui::Label::new(
+                                        RichText::new(&top_track.artist)
+                                            .font(font_body(ui.ctx(), 13.5))
+                                            .color(unorm_tint(palette.on_primary_container, 0.85)),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            }
+                            play
+                        });
+                    let play = card.inner;
+                    let mut body_rect = card.response.rect;
+                    body_rect.max.x = play.rect.left() - 8.0;
+                    let card_resp = ui
+                        .interact(body_rect, top_list_id.with("body"), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                     if queue_open {
                         crate::ui::row_drag::grip_rect(
@@ -6938,7 +6947,7 @@ fn render_search_tab(
                             top_list_id,
                             0,
                             &top_track,
-                            card_resp.rect,
+                            body_rect,
                         );
                         crate::ui::row_drag::carry(
                             ui,
@@ -6961,7 +6970,7 @@ fn render_search_tab(
                         actions,
                         open_external_url,
                     );
-                    if card_resp.clicked() && !play_btn_clicked && !menu_active {
+                    if play.clicked() || (card_resp.clicked() && !play.hovered() && !menu_active) {
                         actions.set_queue_and_play = Some((vec![top_track.clone()], 0));
                     }
                 });
@@ -13363,7 +13372,7 @@ mod tests {
                     && mesh.vertices[10].color == Color32::TRANSPARENT =>
                 {
                     let dy = mesh.vertices[10].pos.y - mesh.vertices[0].pos.y;
-                    assert_eq!(dy.abs() + 1.5, 6.0);
+                    assert_eq!(dy.abs() + 4.0, STUDIO_EDGE_FADE_H);
                     Some(dy > 0.0)
                 }
                 _ => None,
@@ -13751,9 +13760,9 @@ mod tests {
             let [(edge, end)] = bottom_fades.as_slice() else {
                 panic!("{style:?}: expected one bottom fade in the queue drawer");
             };
-            let edge = edge + 1.5;
+            let edge = edge + 4.0;
             assert!((drawer.bottom() - edge - 12.0).abs() < 0.5, "{style:?}");
-            assert!((edge - end - 6.0).abs() < 0.01, "{style:?}");
+            assert!((edge - end - STUDIO_EDGE_FADE_H).abs() < 0.01, "{style:?}");
         }
     }
 
@@ -13801,7 +13810,7 @@ mod tests {
             _ => None,
         }).collect();
         let [fade] = fades.as_slice() else { panic!("expected one bottom gradient for CleanDocked") };
-        assert!((fade.vertices[0].pos.y - (bottom - 1.5)).abs() < 0.01);
+        assert!((fade.vertices[0].pos.y - (bottom - 4.0)).abs() < 0.01);
         assert!((fade.vertices[10].pos.y - (bottom - 30.0)).abs() < 0.01);
         assert_eq!(fade.vertices[0].color, Color32::BLACK);
         assert_eq!(fade.vertices[10].color, Color32::TRANSPARENT);
@@ -14255,5 +14264,65 @@ mod tests {
         assert_eq!(idx, 0);
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].id, 808);
+    }
+
+    #[test]
+    fn search_top_result_play_keeps_its_hitbox_with_the_queue_open() {
+        let mut h = TestShellHarness::new(M3eDestination::Search);
+        h.classic.appearance.language = AppLanguage::Vi;
+        let mut top = sample_track(808, &"Long title ".repeat(30));
+        top.artist = "Long artist name ".repeat(30);
+        h.search_state.results.top_track = Some(top);
+        h.shell.toggle_queue_drawer();
+        h.shell.queue_drawer_spring.snap(1.0);
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(860.0, 800.0));
+        let mut frame = egui::FullOutput::default();
+        for i in 0..20 {
+            frame = h.step(&ctx, screen, 0.02 * (i + 1) as f64, Vec::new(), false).0;
+        }
+        let pos = frame.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Text(text) if text.galley.text() == "Phát ngay" => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        }).expect("top result Play label");
+        let play = frame.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Rect(shape) if (shape.rect.height() - 38.0).abs() <= 0.5
+                && shape.rect.contains(pos) => Some(shape.rect),
+            _ => None,
+        }).expect("top result Play pill");
+        let cover = frame.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Rect(shape) if shape.rect.size() == vec2(64.0, 64.0) => Some(shape.rect),
+            _ => None,
+        }).expect("top result cover");
+        assert!((play.center().y - cover.center().y).abs() <= 0.5);
+        for prefix in ["Long title", "Long artist"] {
+            let (text, clip) = frame.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                    Some((text, entry.clip_rect))
+                }
+                _ => None,
+            }).expect("top result text");
+            assert!(text.galley.elided);
+            assert!(clip.right() <= play.left() - 16.0);
+        }
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (hovered, _) = h.step(&ctx, screen, 0.50, vec![egui::Event::PointerMoved(pos)], false);
+        assert_eq!(hovered.platform_output.cursor_icon, CursorIcon::PointingHand);
+        let _ = h.step(&ctx, screen, 0.52, vec![button(true)], false);
+        let (_, out) = h.step(&ctx, screen, 0.54, vec![button(false)], false);
+        let (queued, index) = out.view_actions.set_queue_and_play.expect("Play click");
+        assert_eq!(index, 0);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, 808);
+        assert!(h.row_drag.is_none());
     }
 }

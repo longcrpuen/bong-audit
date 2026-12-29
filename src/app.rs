@@ -864,7 +864,42 @@ impl BongApp {
         self.download_mgr.set_ui_wakeup(wakeup);
     }
 
-    fn poll_download_events(&mut self) {
+    fn show_toast(
+        &mut self,
+        ctx: &egui::Context,
+        message: impl Into<String>,
+        undo: Option<ToastUndoAction>,
+    ) {
+        self.shell.classic_mut().toast.show(message, undo, Instant::now());
+        ctx.request_repaint();
+    }
+
+    fn remove_queue_track_with_toast(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        expected_id: Option<u64>,
+    ) {
+        let state = self.engine.snapshot();
+        let Some(track) = state.queue.get(index).filter(|track| {
+            expected_id.is_none_or(|id| track.id == id)
+        }) else {
+            return;
+        };
+        let track = track.clone();
+        self.engine.remove_from_queue(index);
+        self.auto_vibe_last_triggered = None;
+        let post = self.engine.snapshot();
+        self.maybe_trigger_auto_vibe(ctx, &post);
+        let msg = format!(
+            "{}: \"{}\"",
+            crate::ui::i18n::m3e_text(self.lang(), crate::ui::i18n::M3eTextKey::RemovedFromQueue),
+            track.title,
+        );
+        self.show_toast(ctx, msg, Some(ToastUndoAction::RestoreQueueTrack { index, track }));
+    }
+
+    fn poll_download_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.download_rx.try_recv() {
             match &ev {
                 DownloadEvent::Completed { item } => {
@@ -875,20 +910,14 @@ impl BongApp {
                         );
                     }
                     let msg = format!("{}: {}", self.tr("Đã tải xong", "Downloaded"), item.title);
-                    self.shell
-                        .classic_mut()
-                        .toast
-                        .show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 DownloadEvent::Failed { title, error, .. } => {
                     let msg = format!(
                         "{} ({title}): {error}",
                         self.tr("Tải thất bại", "Download failed")
                     );
-                    self.shell
-                        .classic_mut()
-                        .toast
-                        .show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 DownloadEvent::Removed { track_id } => {
                     if let Some(prev) = self
@@ -913,10 +942,7 @@ impl BongApp {
                             format!("Removed {removed_count} downloaded tracks")
                         }
                     };
-                    self.shell
-                        .classic_mut()
-                        .toast
-                        .show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 DownloadEvent::Queued { track } => {
                     let lang = self.lang();
@@ -927,6 +953,7 @@ impl BongApp {
                         0.0,
                         Instant::now(),
                     );
+                    ctx.request_repaint();
                 }
                 DownloadEvent::Progress {
                     track_id, progress, ..
@@ -943,6 +970,7 @@ impl BongApp {
                                 *progress,
                                 Instant::now(),
                             );
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -950,6 +978,7 @@ impl BongApp {
                     let toast = &mut self.shell.classic_mut().toast;
                     if toast.download.is_some_and(|(id, _)| id == *track_id) {
                         toast.clear();
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -1644,13 +1673,13 @@ impl BongApp {
                 self.tr("Đã bỏ khỏi bài hát đã thích", "Removed from likes")
                     .to_string()
             };
-            self.shell.classic_mut().toast.show(
+            self.show_toast(
+                ctx,
                 msg,
                 Some(ToastUndoAction::RestoreLike {
                     track: track.clone(),
                     was_liked,
                 }),
-                Instant::now(),
             );
         }
         let track_db = track.clone();
@@ -3875,7 +3904,7 @@ impl BongApp {
                 "Opening SoundCloud sign-in window...",
             )
             .to_string();
-        self.shell.classic_mut().toast.show(msg, None, Instant::now());
+        self.show_toast(ctx, msg, None);
     }
 
     fn complete_sign_in_with_token(&mut self, ctx: &egui::Context, token: SecretToken) {
@@ -4226,8 +4255,7 @@ impl BongApp {
                 "SoundCloud session expired. Please sign in again.",
             )
             .to_string();
-        self.shell.classic_mut().toast.show(msg, None, Instant::now());
-        ctx.request_repaint();
+        self.show_toast(ctx, msg, None);
     }
 
     fn sign_out(&mut self, ctx: &egui::Context) {
@@ -4246,8 +4274,7 @@ impl BongApp {
         let msg = self
             .tr("Đã đăng xuất khỏi SoundCloud", "Signed out of SoundCloud")
             .to_string();
-        self.shell.classic_mut().toast.show(msg, None, Instant::now());
-        ctx.request_repaint();
+        self.show_toast(ctx, msg, None);
     }
 
     fn poll_auth_events(&mut self, ctx: &egui::Context) {
@@ -4262,19 +4289,19 @@ impl BongApp {
                     let msg = self
                         .tr("Đã hủy đăng nhập SoundCloud", "SoundCloud sign-in cancelled")
                         .to_string();
-                    self.shell.classic_mut().toast.show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 Ok(SignInResult::Unavailable(reason)) => {
                     self.account.is_signing_in = false;
                     self.account.status_error = Some(reason.clone());
                     self.account.popover_open = true;
                     self.account.manual_token_open = true;
-                    self.shell.classic_mut().toast.show(reason, None, Instant::now());
+                    self.show_toast(ctx, reason, None);
                 }
                 Ok(SignInResult::Failed(reason)) => {
                     self.account.is_signing_in = false;
                     self.account.status_error = Some(reason.clone());
-                    self.shell.classic_mut().toast.show(reason, None, Instant::now());
+                    self.show_toast(ctx, reason, None);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.account.is_signing_in = false;
@@ -4302,10 +4329,7 @@ impl BongApp {
                     self.account.profile = Some(profile);
                     if is_fresh_login {
                         let msg = format!("{}: {name}", self.tr("Đã đăng nhập", "Signed in as"));
-                        self.shell
-                            .classic_mut()
-                            .toast
-                            .show(msg, None, Instant::now());
+                        self.show_toast(ctx, msg, None);
                     }
                     self.sync_all_account_data(ctx, true);
                 }
@@ -4315,7 +4339,7 @@ impl BongApp {
                     }
                     self.account.is_loading_profile = false;
                     self.account.status_error = Some(message.clone());
-                    self.shell.classic_mut().toast.show(message, None, Instant::now());
+                    self.show_toast(ctx, message, None);
                 }
                 AuthOutcome::FeedLoaded {
                     auth_gen,
@@ -4594,7 +4618,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã sao chép liên kết SoundCloud", "Copied SoundCloud link")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if let Some(url) = actions.open_external_url {
             if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
@@ -4654,7 +4678,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã xóa bản tải xuống", "Removed download")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
     }
 
@@ -4705,7 +4729,7 @@ impl BongApp {
                 self.engine.enqueue(track);
             }
             let msg = format!("{}: \"{title}\"", self.tr("Sẽ phát tiếp theo", "Playing next"));
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
             queue_mutated = true;
         }
         if let Some(track) = actions.enqueue {
@@ -4715,7 +4739,7 @@ impl BongApp {
                 "{}: \"{title}\"",
                 self.tr("Đã thêm vào hàng đợi", "Added to queue")
             );
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
             queue_mutated = true;
         }
         if let Some(url) = actions.copy_url {
@@ -4723,7 +4747,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã sao chép liên kết SoundCloud", "Copied SoundCloud link")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if let Some(track) = actions.toggle_like {
             self.toggle_like_track_with_toast(ctx, &track, true);
@@ -4739,11 +4763,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(idx) = actions.remove_queue_index {
-            self.engine.remove_from_queue(idx);
-            self.auto_vibe_last_triggered = None;
-            let post = self.engine.snapshot();
-            self.maybe_trigger_auto_vibe(ctx, &post);
-            queue_mutated = true;
+            self.remove_queue_track_with_toast(ctx, idx, None);
         }
         if let Some((from, gap, expected_id)) = actions.reorder_queue {
             if self.engine.reorder_queue(from, gap, expected_id) {
@@ -4763,7 +4783,7 @@ impl BongApp {
                 "{}: \"{title}\"",
                 self.tr("Đã thêm vào hàng đợi", "Added to queue")
             );
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
             queue_mutated = true;
         }
         if actions.clear_queue {
@@ -4906,7 +4926,7 @@ impl BongApp {
                     bong::config::AppLanguage::Vi => format!("Đã thêm {count} bài vào hàng đợi"),
                     bong::config::AppLanguage::En => format!("Added {count} tracks to queue"),
                 };
-                self.shell.classic_mut().toast.show(msg, None, Instant::now());
+                self.show_toast(ctx, msg, None);
                 queue_mutated = true;
             }
         }
@@ -5062,7 +5082,7 @@ impl BongApp {
                     .tr("oauth_token không hợp lệ.", "Invalid oauth_token.")
                     .to_string();
                 self.account.status_error = Some(msg.clone());
-                self.shell.classic_mut().toast.show(msg, None, Instant::now());
+                self.show_toast(ctx, msg, None);
             }
         }
         if actions.sign_out {
@@ -5116,7 +5136,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã xóa bản tải xuống", "Removed download")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if let Some((playlist_id, tracks)) = actions.download_playlist_tracks {
             let queued = self.download_mgr.enqueue_batch(tracks, Some(playlist_id));
@@ -5136,7 +5156,7 @@ impl BongApp {
                 )
                 .to_string()
             };
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if actions.open_downloads_dir {
             let dir = self.downloads_ui.downloads_dir.clone();
@@ -5464,7 +5484,7 @@ impl BongApp {
     pub fn sync_background(&mut self, ctx: &egui::Context) {
         self.poll_async_results();
         self.poll_auth_events(ctx);
-        self.poll_download_events();
+        self.poll_download_events(ctx);
         let state = self.engine.snapshot();
         self.maybe_trigger_auto_vibe(ctx, &state);
         if self.was_playing_last_frame
@@ -5522,7 +5542,7 @@ impl BongApp {
         }
         self.poll_async_results();
         self.poll_auth_events(ctx);
-        self.poll_download_events();
+        self.poll_download_events(ctx);
         if !self.is_mini_player() {
             self.maybe_spawn_autocomplete(ctx);
 
@@ -5738,34 +5758,7 @@ impl BongApp {
         self.apply_player_actions(ctx, &state, frame_out.player_actions);
         self.apply_views_actions(ctx, &state, frame_out.view_actions);
         if let Some((idx, expected_id)) = self.m3e_shell.take_pending_drag_remove() {
-            let cur_state = self.engine.snapshot();
-            if let Some(removed_track) = cur_state
-                .queue
-                .get(idx)
-                .filter(|t| t.id == expected_id)
-                .cloned()
-            {
-                self.engine.remove_from_queue(idx);
-                self.auto_vibe_last_triggered = None;
-                let post = self.engine.snapshot();
-                self.maybe_trigger_auto_vibe(ctx, &post);
-                let msg = format!(
-                    "{}: \"{}\"",
-                    crate::ui::i18n::m3e_text(
-                        self.lang(),
-                        crate::ui::i18n::M3eTextKey::RemovedFromQueue
-                    ),
-                    removed_track.title,
-                );
-                self.shell.classic_mut().toast.show(
-                    msg,
-                    Some(ToastUndoAction::RestoreQueueTrack {
-                        index: idx,
-                        track: removed_track,
-                    }),
-                    Instant::now(),
-                );
-            }
+            self.remove_queue_track_with_toast(ctx, idx, Some(expected_id));
         }
         if let Some(q) = frame_out.submit_search_query {
             self.submit_query(ctx, &q, false);
@@ -6661,6 +6654,81 @@ mod tests {
             permalink_url: format!("https://soundcloud.com/bong/{id}"),
             transcodings: Vec::new(),
         }
+    }
+
+    fn app_for_toast_test() -> BongApp {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        BongApp::new(rt, db, sc, engine, None, "Test GPU".into())
+    }
+
+    fn settled_egui_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        ctx
+    }
+
+    #[test]
+    fn queue_remove_action_shows_localized_undo_and_requests_repaint() {
+        let mut app = app_for_toast_test();
+        let first = sample_track(1, "First");
+        let removed = sample_track(2, "Second");
+        app.engine.enqueue(first.clone());
+
+        for (lang, expected) in [
+            (bong::config::AppLanguage::En, "Removed from queue: \"Second\""),
+            (bong::config::AppLanguage::Vi, "Đã xóa khỏi hàng đợi: \"Second\""),
+        ] {
+            app.shell.classic_mut().appearance.language = lang;
+            app.engine.enqueue(removed.clone());
+            let state = app.engine.snapshot();
+            let ctx = settled_egui_context();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                app.apply_views_actions(ctx, &state, ViewsActions {
+                    remove_queue_index: Some(1),
+                    ..Default::default()
+                });
+            });
+
+            assert_eq!(app.engine.snapshot().queue.as_ref(), std::slice::from_ref(&first));
+            let toast = &app.shell.classic().toast;
+            assert_eq!(toast.message.as_deref(), Some(expected));
+            assert_eq!(toast.undo, Some(ToastUndoAction::RestoreQueueTrack {
+                index: 1,
+                track: removed.clone(),
+            }));
+            assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn toast_shown_after_render_wakes_an_idle_frame_before_expiration() {
+        let mut app = app_for_toast_test();
+        let ctx = settled_egui_context();
+        let idle = ctx.run(egui::RawInput::default(), |_| {});
+        assert_eq!(idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(!app.shell.classic().toast.is_visible(Instant::now()));
+            app.show_toast(ctx, "Test toast", None);
+            let toast_remaining = app.shell.classic().toast.remaining(Instant::now());
+            let expiration_repaint = compute_next_repaint(RepaintScheduleInput {
+                toast_remaining,
+                ..Default::default()
+            }).expect("toast expiration repaint");
+            assert!(expiration_repaint > Duration::ZERO);
+            ctx.request_repaint_after(expiration_repaint);
+        });
+        assert!(app.shell.classic().toast.is_visible(Instant::now()));
+        assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::ZERO);
     }
 
     #[test]

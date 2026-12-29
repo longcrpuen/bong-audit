@@ -14,7 +14,7 @@ use egui::{
 };
 
 use crate::ui::artwork::ArtworkCache;
-use crate::ui::classic::queue::{child_no_advance, paint_scroll_edge_fades};
+use crate::ui::classic::queue::{child_no_advance, paint_scroll_edge_fades_rounded};
 use crate::ui::classic::vector::{IconKey, paint_icon};
 use crate::ui::color::unorm_tint;
 use crate::ui::m3e::color::M3ePalette;
@@ -27,7 +27,7 @@ pub const QUEUE_ROW_H: f32 = 54.0;
 pub const QUEUE_ROW_GAP: f32 = 2.0;
 /// Dedicated right gutter reserving space for the vertical scrollbar thumb outside rows & `×`.
 pub const QUEUE_SCROLLBAR_GUTTER: f32 = 10.0;
-pub const QUEUE_EDGE_FADE_H: f32 = 22.0;
+pub const QUEUE_EDGE_FADE_H: f32 = 34.0;
 pub const QUEUE_LIST_TOP_PAD: f32 = 12.0;
 pub const QUEUE_LIST_BOTTOM_PAD: f32 = 16.0;
 /// Harmonious medium radius for active queue rows (never a full pill).
@@ -148,24 +148,38 @@ pub fn queue_row_responses(
     (row, remove)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct QueueScrollFade {
+    fill: Color32,
+    radius: CornerRadius,
+    pub(super) height: f32,
+}
+
+impl QueueScrollFade {
+    pub(super) fn new(fill: Color32, radius: CornerRadius) -> Self {
+        Self { fill, radius, height: QUEUE_EDGE_FADE_H }
+    }
+}
+
 /// Shared vertical scroll wrapper with separated right scrollbar gutter, clean `clip_rect_margin`,
-/// trailing bottom inner padding (`>= 12px`), and alpha-multiplied scroll-edge fades.
-pub fn queue_scroll_area(
+/// trailing bottom inner padding (`>= 12px`), and rounded scroll-edge seals.
+pub(super) fn queue_scroll_area(
     ui: &mut Ui,
     id: &str,
-    card_fill: Color32,
-    fade_alpha: f32,
+    fade: QueueScrollFade,
     top_pad: f32,
     interactive: bool,
     render_rows: impl FnOnce(&mut Ui, f32),
-) -> egui::scroll_area::ScrollAreaOutput<()> {
-    let fade_alpha = fade_alpha.clamp(0.0, 1.0);
+) {
+    // Leave room for the fade's outward seal inside the parent's clip.
+    let max_height = ui.available_height().min(ui.clip_rect().bottom() - ui.cursor().top() - 2.0);
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
     let scroll = egui::ScrollArea::vertical()
         .id_salt(id)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .auto_shrink([false, false])
+        .max_height(max_height.max(0.0))
         .enable_scrolling(interactive)
         .show(ui, |ui| {
             if top_pad > 0.0 {
@@ -179,18 +193,15 @@ pub fn queue_scroll_area(
             ui.add_space(bottom_pad);
         });
     ui.visuals_mut().clip_rect_margin = clip_margin;
-    if fade_alpha > 0.01 {
-        let fade_col = unorm_tint(card_fill, fade_alpha);
-        paint_scroll_edge_fades(
-            ui.painter(),
-            scroll.inner_rect,
-            fade_col,
-            QUEUE_EDGE_FADE_H,
-            scroll.state.offset.y > 1.0,
-            scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
-        );
-    }
-    scroll
+    paint_scroll_edge_fades_rounded(
+        ui.painter(),
+        scroll.inner_rect,
+        fade.fill,
+        fade.height,
+        scroll.state.offset.y > 1.0,
+        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
+        fade.radius,
+    );
 }
 
 /// Paints the active-row thumbnail playback indicator.

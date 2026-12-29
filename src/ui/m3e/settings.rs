@@ -58,7 +58,7 @@ const INSPECTOR_WIDTH_PX: f32 = 310.0;
 const DRAWER_OUTER_RADIUS_PX: f32 = 30.0;
 const DRAWER_SCROLL_SIDE_PAD_PX: f32 = 8.0;
 const SETTINGS_EDGE_FADE_H: f32 = 24.0;
-const STUDIO_EDGE_FADE_H: f32 = 6.0;
+pub(super) const STUDIO_EDGE_FADE_H: f32 = 30.0;
 const DRAWER_CORNER_CLEARANCE: i8 = 8;
 const RAIL_BOTTOM_SPACE: i8 = 28;
 const DRAWER_SCROLLBAR_GUTTER_PX: f32 = 14.0;
@@ -862,7 +862,8 @@ fn render_full_settings_content(
     let reset_scroll = std::mem::take(&mut drawer_state.reset_scroll_next_frame);
     let clip_margin = ui.visuals().clip_rect_margin;
     ui.visuals_mut().clip_rect_margin = 0.0;
-    ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, input.palette.bg_base);
+    let pane_fill = input.palette.surface_container_low;
+    ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, pane_fill);
     let scroll_out = m3e_vertical_scroll(ui, "bong_m3e_full_settings_scroll", reset_scroll, |ui| {
         let studio_module = (drawer_state.active_tab == M3eSettingsTab::Studio)
             .then_some(drawer_state.studio_module);
@@ -931,7 +932,7 @@ fn render_full_settings_content(
     crate::ui::classic::queue::paint_scroll_edge_fades(
         ui.painter(),
         scroll_out.inner_rect,
-        input.palette.bg_base,
+        pane_fill,
         SETTINGS_EDGE_FADE_H,
         scroll_out.state.offset.y > 1.0,
         scroll_out.state.offset.y + scroll_out.inner_rect.height() < scroll_out.content_size.y - 1.0,
@@ -6101,13 +6102,16 @@ mod tests {
                 );
             });
         });
-        for bg in [palette.surface_container_low, palette.bg_base] {
-            assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Mesh(mesh)
+        let fades = frame.shapes.iter().filter(|entry| matches!(&entry.shape, Shape::Mesh(mesh)
                 if mesh.vertices.len() == 12
-                    && mesh.vertices[0].color == bg
                     && mesh.vertices[10].color == Color32::TRANSPARENT
-                    && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y + 1.5 - 24.0).abs() < 0.01
-            )), "missing bottom fade for {bg:?}");
+                    && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y + 4.0 - 24.0).abs() < 0.01
+        )).collect::<Vec<_>>();
+        assert_eq!(fades.len(), 2);
+        for fade in fades {
+            assert!(matches!(&fade.shape, Shape::Mesh(mesh)
+                if mesh.vertices[0].color == palette.surface_container_low
+            ));
         }
     }
 
@@ -6174,7 +6178,7 @@ mod tests {
             })
             .expect("overflowing Studio drawer paints a bottom fade");
         let (edge, end) = bottom_edge;
-        let edge = edge + vec2(0.0, 1.5);
+        let edge = edge + vec2(0.0, 4.0);
         assert!((edge.y - end.y - STUDIO_EDGE_FADE_H).abs() < 0.01);
         let corner_center = drawer_rect.left_bottom() + vec2(26.0, -26.0);
         assert!(edge.distance(corner_center) < 26.0, "bottom fade enters the rounded corner");

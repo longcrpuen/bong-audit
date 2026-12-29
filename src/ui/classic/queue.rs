@@ -121,7 +121,7 @@ pub(crate) fn paint_scroll_edge_fades_rounded(
     bottom_rounding: egui::CornerRadius,
 ) {
     const OUTWARD_SEAL: f32 = 2.0;
-    const INWARD_SOLID_CAP: f32 = 1.5;
+    const INWARD_SOLID_CAP: f32 = 4.0;
     const STOPS: u32 = 6;
     if !clip_rect.is_positive() || card_bg.a() == 0 || fade_h <= 0.0 {
         return;
@@ -197,10 +197,10 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
         }).collect();
         let mut expected = Vec::new();
         if up {
-            expected.push((viewport.top() - 2.0, viewport.top() + 1.5));
+            expected.push((viewport.top() - 2.0, viewport.top() + 4.0));
         }
         if down {
-            expected.push((viewport.bottom() - 1.5, viewport.bottom() + 2.0));
+            expected.push((viewport.bottom() - 4.0, viewport.bottom() + 2.0));
         }
         assert_eq!(caps, expected);
         assert_eq!(frame.shapes.len(), 2 * expected.len());
@@ -211,7 +211,7 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
         });
         for (mesh, (_, edge, direction)) in meshes.zip(edges.into_iter().filter(|e| e.0)) {
             assert_eq!(mesh.vertices.len(), 12);
-            assert_eq!(mesh.vertices[0].pos.y, edge + direction * 1.5);
+            assert_eq!(mesh.vertices[0].pos.y, edge + direction * 4.0);
             assert_eq!(mesh.vertices[0].color, color);
             assert_eq!(mesh.vertices[10].pos.y, edge + direction * fade_h);
             assert_eq!(mesh.vertices[10].color, Color32::TRANSPARENT);

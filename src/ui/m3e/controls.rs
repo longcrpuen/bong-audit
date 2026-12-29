@@ -1979,9 +1979,12 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
                 }
                 if ui.is_rect_visible(rect) {
                     let t = state.select_springs[i].value.clamp(0.0, 1.0);
-                    let radius = egui::lerp(12.0..=h * 0.5, t);
-                    let bg = mix_rgb(palette.surface_container_high, palette.secondary_container, t);
-                    let fg = mix_rgb(palette.on_surface, palette.on_secondary_container, t);
+                    let radius = egui::lerp(8.0..=h * 0.5, t);
+                    let (bg, fg) = if selected[i] {
+                        (palette.primary, palette.on_primary)
+                    } else {
+                        (palette.surface_container_high, palette.on_surface)
+                    };
                     ui.painter().rect_filled(
                         rect, corner_u8(radius), mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
                     );
@@ -3812,9 +3815,16 @@ mod tests {
 
     #[test]
     fn filter_chips_and_stationary_tabs_morph_selection_without_moving_neighbors() {
-        for (chips, height) in [(true, 32.0), (false, 36.0)] {
+        for (chips, is_dark) in [(true, true), (true, false), (false, true), (false, false)] {
+            let height = 32.0;
             let ctx = egui::Context::default();
-            let palette = test_palette();
+            let palette = super::super::color::palette_for_preset(
+                super::super::color::M3eColorPreset::Emerald,
+                bong::config::M3eColorScheme::Expressive,
+                bong::config::M3eContrast::Standard,
+                is_dark,
+            );
+            assert!(super::super::color::contrast_ratio(palette.on_primary, palette.primary) >= 4.5);
             let mut state = DynamicButtonGroupState::default();
             let options = [(0, "Pop"), (1, "Rock"), (2, "Electronic")];
             let mut render = |active| {
@@ -3842,7 +3852,7 @@ mod tests {
                     Shape::Rect(r) if r.rect.height() == height => {
                         assert_eq!(r.fill.a(), 255);
                         assert!(r.stroke.is_empty());
-                        Some((r.rect, r.corner_radius.nw))
+                        Some((r.rect, r.corner_radius.nw, r.fill))
                     }
                     _ => None,
                 }).collect();
@@ -3853,14 +3863,16 @@ mod tests {
             let full = (height * 0.5) as u8;
             assert!(!moving);
             assert_eq!(initial.len(), 3);
-            assert_eq!([initial[0].1, initial[1].1, initial[2].1], [full, 12, 12]);
+            assert_eq!([initial[0].1, initial[1].1, initial[2].1], [full, 8, 8]);
+            assert_eq!(initial[0].2, palette.primary);
+            assert_eq!(initial[1].2, palette.surface_container_high);
             assert_eq!(initial[1].0.left() - initial[0].0.right(), 8.0);
             assert_eq!(initial[2].0.top() - initial[0].0.bottom(), 8.0);
             let mut saw_intermediate = false;
             for _ in 0..120 {
                 let (buttons, moving) = render(1);
                 assert!(buttons.iter().zip(&initial).all(|(current, original)| current.0 == original.0));
-                saw_intermediate |= (13..full).contains(&buttons[1].1);
+                saw_intermediate |= (9..full).contains(&buttons[1].1);
                 if !moving {
                     break;
                 }
@@ -3868,7 +3880,8 @@ mod tests {
             assert!(saw_intermediate);
             let (settled, moving) = render(1);
             assert!(!moving);
-            assert_eq!([settled[0].1, settled[1].1, settled[2].1], [12, full, 12]);
+            assert_eq!([settled[0].1, settled[1].1, settled[2].1], [8, full, 8]);
+            assert_eq!(settled[1].2, palette.primary);
         }
     }
 
