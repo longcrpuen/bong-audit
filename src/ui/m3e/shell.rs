@@ -431,9 +431,6 @@ struct SharedPlayerBarState {
     thumb_hover_spring: Spring1D,
     thumb_hovered: bool,
     wave_breath_phase: f32,
-    decor_prev_seed: Option<u64>,
-    decor_curr_seed: Option<u64>,
-    decor_morph_spring: Spring1D,
 }
 
 impl Default for SharedPlayerBarState {
@@ -451,9 +448,6 @@ impl Default for SharedPlayerBarState {
             thumb_hover_spring: Spring1D::new(0.0, FAST_EFFECTS),
             thumb_hovered: false,
             wave_breath_phase: 0.0,
-            decor_prev_seed: None,
-            decor_curr_seed: None,
-            decor_morph_spring: Spring1D::new(1.0, SpringSpec::new(240.0, 0.90)),
         }
     }
 }
@@ -524,6 +518,9 @@ pub struct M3eShellState {
     mini_player_spring: Option<Spring1D>,
     settings_spring: Option<Spring1D>,
     shared_player_bar: SharedPlayerBarState,
+    decor_prev_seed: Option<u64>,
+    decor_curr_seed: Option<u64>,
+    decor_morph_spring: Spring1D,
     focus_view_open: bool,
     focus_spring: Spring1D,
     focus_synced: bool,
@@ -613,6 +610,9 @@ impl Default for M3eShellState {
             mini_player_spring: None,
             settings_spring: None,
             shared_player_bar: SharedPlayerBarState::default(),
+            decor_prev_seed: None,
+            decor_curr_seed: None,
+            decor_morph_spring: Spring1D::new(1.0, SpringSpec::new(240.0, 0.90)),
             focus_view_open: false,
             focus_spring: Spring1D::new(0.0, SpringSpec::focus_sheet(bong::config::M3eMotionPreset::Expressive)),
             focus_synced: false,
@@ -1054,6 +1054,23 @@ impl M3eShellState {
         let now = Instant::now();
         self.last_frame_at = now;
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let decor_seed = classic.appearance.m3e.block_decor_seed;
+        if self.decor_curr_seed != Some(decor_seed) {
+            if let Some(prev) = self.decor_curr_seed {
+                self.decor_prev_seed = Some(prev);
+                self.decor_morph_spring.snap(0.0);
+                self.decor_morph_spring.set_target(1.0);
+            }
+            self.decor_curr_seed = Some(decor_seed);
+        }
+        let decor_stepping = if ctx.output(|o| o.num_completed_passes == 0) {
+            self.decor_morph_spring.step(dt)
+        } else {
+            !self.decor_morph_spring.is_settled()
+        };
+        if !decor_stepping && self.decor_morph_spring.value >= 0.999 {
+            self.decor_prev_seed = None;
+        }
 
         crate::ui::arrive::begin_frame_with_speed(ctx, classic.appearance.anim_speed);
         crate::ui::classic::shelf::begin_frame(ctx);
@@ -1794,12 +1811,17 @@ impl M3eShellState {
         classic.shelf_scroll_active = crate::ui::classic::shelf::is_active(ctx);
         classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
 
+        let decor_repaint = decor_stepping || decor_seed != classic.appearance.m3e.block_decor_seed;
+        if decor_repaint {
+            ctx.request_repaint();
+        }
         self.last_needs_repaint = top_nav_repaint
             || popover_repaint
             || popover_closed
             || backdrop_repaint
             || bento_needs_repaint
             || shared_bar_repaint
+            || decor_repaint
             || focus_spring_repaint
             || focus_sheet_repaint
             || focus_toggled_from_sheet
@@ -3118,20 +3140,6 @@ impl M3eShellState {
                 .snap(0.0);
         }
 
-        if self.shared_player_bar.decor_curr_seed != Some(classic.appearance.m3e.block_decor_seed) {
-            if let Some(prev) = self.shared_player_bar.decor_curr_seed {
-                self.shared_player_bar.decor_prev_seed = Some(prev);
-                self.shared_player_bar.decor_morph_spring.snap(0.0);
-                self.shared_player_bar.decor_morph_spring.set_target(1.0);
-                needs_repaint = true;
-            }
-            self.shared_player_bar.decor_curr_seed = Some(classic.appearance.m3e.block_decor_seed);
-        }
-        if self.shared_player_bar.decor_morph_spring.step(dt) {
-            needs_repaint = true;
-        } else if self.shared_player_bar.decor_morph_spring.value >= 0.999 {
-            self.shared_player_bar.decor_prev_seed = None;
-        }
         self.shared_player_bar
             .thumb_hover_spring
             .set_spec(FAST_EFFECTS);
@@ -3212,9 +3220,11 @@ impl M3eShellState {
             (M3eBlockDecorLevel::Expressive, false) => 0.165,
         };
         if decor_alpha > 0.0 {
-            let decor_seed = classic.appearance.m3e.block_decor_seed;
-            let decor_prev = self.shared_player_bar.decor_prev_seed;
-            let decor_t = self.shared_player_bar.decor_morph_spring.value.clamp(0.0, 1.0);
+            let decor_seed = self
+                .decor_curr_seed
+                .unwrap_or(classic.appearance.m3e.block_decor_seed);
+            let decor_prev = self.decor_prev_seed;
+            let decor_t = self.decor_morph_spring.value.clamp(0.0, 1.0);
             if let Some((track, transport, track_r, transport_r)) = islands {
                 let curr = super::decor_system::resolve_playbar_decor(bar_rect, decor_seed);
                 let prev = decor_prev
@@ -3991,6 +4001,8 @@ impl M3eShellState {
                     lang,
                     is_dark,
                     card_r,
+                    self.decor_prev_seed
+                        .map(|ps| (ps, self.decor_morph_spring.value)),
                     classic,
                     queue_open,
                     reset_scroll,
@@ -6824,6 +6836,7 @@ fn render_search_tab(
     lang: AppLanguage,
     is_dark: bool,
     card_r: CornerRadius,
+    decor_morph: Option<(u64, f32)>,
     classic: &mut ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
@@ -6875,11 +6888,17 @@ fn render_search_tab(
             if let Some(top_track) = top {
                 crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
                     let top_list_id = Id::new("m3e_search_top_drag");
+                    let m3e_cfg = &classic.appearance.m3e;
+                    let decor_enabled =
+                        m3e_cfg.block_decor_level != bong::config::M3eBlockDecorLevel::Off;
                     let card = Frame::new()
                         .fill(palette.primary_container)
                         .corner_radius(card_r)
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
+                            // Reserve a watermark slot between the frame fill and the content.
+                            let decor_slot =
+                                decor_enabled.then(|| ui.painter().add(egui::Shape::Noop));
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -6973,11 +6992,12 @@ fn render_search_tab(
                                     .selectable(false),
                                 );
                             }
-                            play
+                            (play, decor_slot)
                         });
-                    let play = card.inner;
-                    let m3e_cfg = &classic.appearance.m3e;
-                    if m3e_cfg.block_decor_level != bong::config::M3eBlockDecorLevel::Off {
+                    let (play, decor_slot) = card.inner;
+                    if let Some(decor_slot) = decor_slot {
+                        let layer = ui.layer_id();
+                        let decor_index = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
                         // Painted in the text ink color so the watermark never lowers contrast.
                         bento::paint_seeded_block_decor(
                             ui.painter(),
@@ -6985,13 +7005,28 @@ fn render_search_tab(
                             card_r,
                             m3e_cfg.block_decor_level,
                             "search_top_result",
-                            None,
+                            decor_morph.map(|(ps, _)| ps),
                             m3e_cfg.block_decor_seed,
-                            1.0,
+                            decor_morph.map_or(1.0, |(_, t)| t),
                             palette.on_primary_container,
                             0.08,
                             is_dark,
                         );
+                        // The decor helper emits at most one clipped mesh. Move it into the
+                        // reserved slot now that the frame's final bounds are known.
+                        ui.ctx().graphics_mut(|g| {
+                            let list = g.entry(layer);
+                            let mut decor = None;
+                            list.mutate_shape(decor_index, |entry| {
+                                decor = Some((
+                                    entry.clip_rect,
+                                    std::mem::replace(&mut entry.shape, egui::Shape::Noop),
+                                ));
+                            });
+                            if let Some((clip_rect, shape)) = decor {
+                                list.set(decor_slot, clip_rect, shape);
+                            }
+                        });
                     }
                     let mut body_rect = card.response.rect;
                     body_rect.max.x = play.rect.left() - 8.0;
@@ -14227,6 +14262,102 @@ mod tests {
             3,
             "all 3 right-wing buttons (Mini, Queue, Back-to-Vibe) must fit unclipped at 700px"
         );
+    }
+
+    #[test]
+    fn search_block_decor_morph_repaints_with_or_without_the_playbar() {
+        // The short viewport clips the floating Playbar to an empty rectangle.
+        for (height, playbar_visible) in [(800.0, true), (3.0, false)] {
+            let mut h = TestShellHarness::new(M3eDestination::Search);
+            h.classic.appearance.anim_speed = 0.0;
+            h.classic.appearance.m3e.player_bar_style = M3ePlayerBarStyle::FloatingPill;
+            h.classic.appearance.m3e.block_decor_seed = 41;
+            h.search_state.results.top_track = Some(sample_track(808, "Top Hit Anthem"));
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, height));
+
+            for frame in 1..=40 {
+                h.step(&ctx, screen, 0.02 * f64::from(frame), Vec::new(), false);
+            }
+            assert_eq!(h.shell.last_mini_dock_rect.is_some(), playbar_visible);
+            assert_eq!(h.shell.decor_prev_seed, None);
+            assert!(!h.shell.needs_repaint());
+
+            h.classic.appearance.m3e.block_decor_seed = 42;
+            h.step(&ctx, screen, 0.82, Vec::new(), false);
+            assert_eq!(h.shell.decor_prev_seed, Some(41));
+            assert_eq!(h.shell.decor_curr_seed, Some(42));
+            let morph_t = h.shell.decor_morph_spring.value;
+            assert!(0.0 < morph_t && morph_t < 1.0);
+            assert!(h.shell.needs_repaint());
+
+            for frame in 42..=80 {
+                h.step(&ctx, screen, 0.02 * f64::from(frame), Vec::new(), false);
+            }
+            assert_eq!(h.shell.destination, M3eDestination::Search);
+            assert_eq!(h.shell.last_mini_dock_rect.is_some(), playbar_visible);
+            assert_eq!(h.shell.decor_prev_seed, None);
+            assert!(h.shell.decor_morph_spring.is_settled());
+            assert!(!h.shell.needs_repaint());
+        }
+    }
+
+    #[test]
+    fn search_top_result_decor_paints_between_card_fill_and_play_button() {
+        let mut h = TestShellHarness::new(M3eDestination::Search);
+        h.classic.appearance.anim_speed = 0.0;
+        h.classic.appearance.m3e.block_decor_level = bong::config::M3eBlockDecorLevel::Expressive;
+        h.classic.appearance.m3e.block_decor_seed = 42;
+        h.search_state.results.top_track = Some(sample_track(808, "Top Hit Anthem"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 800.0));
+        let (frame, _) = h.step(&ctx, screen, 0.02, Vec::new(), false);
+        let (play_index, play_rect) = frame
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| match &entry.shape {
+                Shape::Rect(shape)
+                    if shape.rect.size() == vec2(48.0, 48.0)
+                        && shape.corner_radius == CornerRadius::same(24) =>
+                {
+                    Some((index, shape.rect))
+                }
+                _ => None,
+            })
+            .expect("Top Result Play circle");
+        let card_r = card_corner_radius(&h.classic.appearance.m3e);
+        let (fill_index, card_rect) = frame
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| match &entry.shape {
+                Shape::Rect(shape)
+                    if shape.rect.contains_rect(play_rect)
+                        && shape.corner_radius == card_r
+                        && shape.fill != Color32::TRANSPARENT =>
+                {
+                    Some((index, shape.rect))
+                }
+                _ => None,
+            })
+            .expect("Top Result rounded fill");
+        let mut decor_indices = frame
+            .shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.shape {
+                Shape::Mesh(mesh)
+                    if card_rect.contains_rect(mesh.calc_bounds())
+                        && mesh.vertices.iter().any(|vertex| (1..255).contains(&vertex.color.a())) =>
+                {
+                    Some(index)
+                }
+                _ => None,
+            })
+            .peekable();
+        assert!(decor_indices.peek().is_some(), "Top Result decor mesh");
+        assert!(decor_indices.all(|index| fill_index < index && index < play_index));
     }
 
     #[test]
