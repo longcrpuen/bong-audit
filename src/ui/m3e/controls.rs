@@ -1494,7 +1494,7 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
     (chosen, needs_repaint)
 }
 
-/// M3E Connected Button Group (`2 px` gaps, full-pill outer caps, `6 px` inner corners
+/// M3E Connected Button Group (`2 px` gaps, full-pill outer caps, `8 px` inner corners
 /// morphing ONLY the active segment's shape & color with zero width displacement on neighbors
 /// and exact same-frame hit/draw parity).
 #[allow(clippy::too_many_arguments)]
@@ -1533,7 +1533,7 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
     let painter = ui.painter().clone();
     let font = font_medium(ui.ctx(), 12.5);
     let pill_r = h * 0.5;
-    let inner_r = 6.0_f32.min(pill_r);
+    let inner_r = 8.0_f32.min(pill_r);
     let mut now_pressed = vec![false; n];
 
     let mut dx = outer_rect.left();
@@ -1912,8 +1912,20 @@ pub fn upward_tooltip_rect(screen_rect: Rect, anchor_rect: Rect, pill_size: Vec2
     Rect::from_min_size(pos2(x, y), vec2(safe_w, safe_h))
 }
 
-/// Stationary pill tab bar (`Search` / `Library` sub-tabs) with smooth spring selection color
-/// and press corner-morph feedback without shifting neighbor label widths.
+/// Wrapped 32 px filter chips with fixed widths and a selection-driven corner spring.
+pub fn m3e_filter_chips<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: &str,
+    options: &[(T, &str)],
+    active: T,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut DynamicButtonGroupState,
+) -> (Option<T>, bool) {
+    m3e_stationary_selection_group(ui, id_salt, options, active, 32.0, palette, motion, state)
+}
+
+/// Stationary pill tab bar (`Search` / `Library` sub-tabs) with spring selection feedback.
 #[allow(clippy::too_many_arguments)]
 pub fn m3e_stationary_pill_tabs<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -1925,60 +1937,60 @@ pub fn m3e_stationary_pill_tabs<T: Copy + PartialEq>(
     motion: M3eMotionPreset,
     state: &mut DynamicButtonGroupState,
 ) -> (Option<T>, bool) {
-    let n = options.len();
-    if n == 0 {
+    let (clicked, repaint) = m3e_stationary_selection_group(
+        ui, id_salt, options, active, height.clamp(26.0, 48.0), palette, motion, state,
+    );
+    (clicked.filter(|value| *value != active), repaint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn m3e_stationary_selection_group<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: &str,
+    options: &[(T, &str)],
+    active: T,
+    h: f32,
+    palette: &M3ePalette,
+    motion: M3eMotionPreset,
+    state: &mut DynamicButtonGroupState,
+) -> (Option<T>, bool) {
+    if options.is_empty() {
         return (None, false);
     }
-    let h = height.clamp(26.0, 48.0);
     let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
-    state.ensure_synced(&selected, motion);
-    let prev_pressed = state.last_pressed.clone();
     let dt = ui.input(|i| i.stable_dt);
-    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
+    let needs_repaint = state.step(&[], &selected, motion, dt);
 
     let font = font_medium(ui.ctx(), 12.5);
-    let pill_r = h * 0.5;
-    let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
     let mut chosen = None;
-    let mut now_pressed = vec![false; n];
-    let _ = id_salt;
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        for (i, (val, label)) in options.iter().enumerate() {
-            let galley = ui
-                .painter()
-                .layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER);
-            let w = (galley.size().x + 28.0).max(h + 12.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            now_pressed[i] = resp.is_pointer_button_down_on();
-            if resp.clicked() && *val != active {
-                chosen = Some(*val);
-            }
-            if ui.is_rect_visible(rect) {
-                let t_sel = state.select_springs[i].value.clamp(0.0, 1.0);
-                let t_press = state.press_springs[i].value.clamp(0.0, 1.0);
-                let radius = pill_r + (squircle_r - pill_r) * t_press * 0.85;
-                paint_button_group_item(
-                    ui.painter(),
-                    rect,
-                    corner_u8(radius),
-                    t_sel,
-                    &resp,
-                    label,
-                    Some(galley),
-                    &font,
-                    palette,
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for (i, (val, label)) in options.iter().enumerate() {
+                let galley = ui.painter().layout_no_wrap(
+                    (*label).to_owned(), font.clone(), Color32::PLACEHOLDER,
                 );
+                let w = (galley.size().x + 28.0).max(h + 12.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    chosen = Some(*val);
+                }
+                if ui.is_rect_visible(rect) {
+                    let t = state.select_springs[i].value.clamp(0.0, 1.0);
+                    let radius = egui::lerp(12.0..=h * 0.5, t);
+                    let bg = mix_rgb(palette.surface_container_high, palette.secondary_container, t);
+                    let fg = mix_rgb(palette.on_surface, palette.on_secondary_container, t);
+                    ui.painter().rect_filled(
+                        rect, corner_u8(radius), mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
+                    );
+                    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
+                }
             }
-        }
+        });
     });
 
-    if now_pressed != state.last_pressed {
-        state.last_pressed = now_pressed;
-        needs_repaint = true;
-    }
     (chosen, needs_repaint)
 }
 
@@ -2284,18 +2296,18 @@ pub fn m3e_seekbar_with_timestamps(
         palette.on_surface_variant,
     );
     let time_w = shown_g.size().x.max(dur_g.size().x).ceil().max(42.0) + 4.0;
-    const ROW_H: f32 = 22.0;
+    let slot = ui.available_rect_before_wrap();
+    let row_h = slot.height().clamp(18.0, 22.0);
     // The shared playbar places a 44px transport row up to 6px above this row.
     const TRANSPORT_CLEARANCE: f32 = 44.0 + 6.0;
-    let slot = ui.available_rect_before_wrap();
-    let row_top = slot.center().y - ROW_H * 0.5;
+    let row_top = slot.center().y - row_h * 0.5;
     ui.add_space((row_top - slot.top()).max(0.0));
     let above_boundary = ui.cursor().top() - TRANSPORT_CLEARANCE;
 
     let mut needs_repaint = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let (left_r, _) = ui.allocate_exact_size(vec2(time_w, ROW_H), Sense::hover());
+        let (left_r, _) = ui.allocate_exact_size(vec2(time_w, row_h), Sense::hover());
         ui.painter().galley(
             pos2(
                 left_r.right() - shown_g.size().x,
@@ -2307,7 +2319,7 @@ pub fn m3e_seekbar_with_timestamps(
 
         let slider_w = (ui.available_width() - time_w - 10.0).max(56.0);
         ui.allocate_ui_with_layout(
-            vec2(slider_w, ROW_H),
+            vec2(slider_w, row_h),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_width(slider_w);
@@ -2318,7 +2330,7 @@ pub fn m3e_seekbar_with_timestamps(
                     is_playing,
                     palette,
                     motion,
-                    ROW_H,
+                    row_h,
                     Some(above_boundary),
                     seekbar,
                 );
@@ -2337,7 +2349,7 @@ pub fn m3e_seekbar_with_timestamps(
             },
         );
 
-        let (right_r, _) = ui.allocate_exact_size(vec2(time_w, ROW_H), Sense::hover());
+        let (right_r, _) = ui.allocate_exact_size(vec2(time_w, row_h), Sense::hover());
         ui.painter().galley(
             pos2(right_r.left(), right_r.center().y - dur_g.size().y * 0.5),
             dur_g,
@@ -3736,16 +3748,16 @@ mod tests {
             CornerRadius {
                 nw: 18,
                 sw: 18,
-                ne: 6,
-                se: 6
+                ne: 8,
+                se: 8
             }
         );
         assert_eq!(segs[1].1, CornerRadius::same(18));
         assert_eq!(
             segs[2].1,
             CornerRadius {
-                nw: 6,
-                sw: 6,
+                nw: 8,
+                sw: 8,
                 ne: 18,
                 se: 18
             }
@@ -3757,7 +3769,7 @@ mod tests {
             segs.iter().map(|s| s.0.width()).collect::<Vec<_>>()
         );
 
-        // Switch active to 2 -> settles cleanly with segment 2 morphed to full pill and segment 1 back to 6px,
+        // Switch to segment 2 and verify the first selection returns to 8 px,
         // with zero width displacement across all neighbors.
         let mut last_shapes = Vec::new();
         for _ in 0..180 {
@@ -3789,13 +3801,75 @@ mod tests {
         }
         let segs_2 = extract_segments(&last_shapes);
         assert_eq!(segs_2.len(), 3);
-        assert_eq!(segs_2[1].1, CornerRadius::same(6));
+        assert_eq!(segs_2[1].1, CornerRadius::same(8));
         assert_eq!(segs_2[2].1, CornerRadius::same(18));
         assert!(
             (segs_2[2].0.width() - segs[0].0.width()).abs() < 0.1
                 && (segs_2[1].0.width() - segs[1].0.width()).abs() < 0.1,
             "connected button group widths must stay unchanged after active switch"
         );
+    }
+
+    #[test]
+    fn filter_chips_and_stationary_tabs_morph_selection_without_moving_neighbors() {
+        for (chips, height) in [(true, 32.0), (false, 36.0)] {
+            let ctx = egui::Context::default();
+            let palette = test_palette();
+            let mut state = DynamicButtonGroupState::default();
+            let options = [(0, "Pop"), (1, "Rock"), (2, "Electronic")];
+            let mut render = |active| {
+                let mut repaint = false;
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(160.0, 120.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let motion = M3eMotionPreset::Expressive;
+                            let (_, moving) = if chips {
+                                m3e_filter_chips(ui, "test", &options, active, &palette, motion, &mut state)
+                            } else {
+                                m3e_stationary_pill_tabs(
+                                    ui, "test", &options, active, height, &palette, motion, &mut state,
+                                )
+                            };
+                            repaint = moving;
+                        });
+                    },
+                );
+                let buttons: Vec<_> = frame.shapes.into_iter().filter_map(|entry| match entry.shape {
+                    Shape::Rect(r) if r.rect.height() == height => {
+                        assert_eq!(r.fill.a(), 255);
+                        assert!(r.stroke.is_empty());
+                        Some((r.rect, r.corner_radius.nw))
+                    }
+                    _ => None,
+                }).collect();
+                (buttons, repaint)
+            };
+
+            let (initial, moving) = render(0);
+            let full = (height * 0.5) as u8;
+            assert!(!moving);
+            assert_eq!(initial.len(), 3);
+            assert_eq!([initial[0].1, initial[1].1, initial[2].1], [full, 12, 12]);
+            assert_eq!(initial[1].0.left() - initial[0].0.right(), 8.0);
+            assert_eq!(initial[2].0.top() - initial[0].0.bottom(), 8.0);
+            let mut saw_intermediate = false;
+            for _ in 0..120 {
+                let (buttons, moving) = render(1);
+                assert!(buttons.iter().zip(&initial).all(|(current, original)| current.0 == original.0));
+                saw_intermediate |= (13..full).contains(&buttons[1].1);
+                if !moving {
+                    break;
+                }
+            }
+            assert!(saw_intermediate);
+            let (settled, moving) = render(1);
+            assert!(!moving);
+            assert_eq!([settled[0].1, settled[1].1, settled[2].1], [12, full, 12]);
+        }
     }
 
     #[test]

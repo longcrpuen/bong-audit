@@ -120,12 +120,14 @@ pub(crate) fn paint_scroll_edge_fades_rounded(
     can_scroll_down: bool,
     bottom_rounding: egui::CornerRadius,
 ) {
-    const OUTWARD_SEAL: f32 = 0.5;
+    const OUTWARD_SEAL: f32 = 2.0;
+    const INWARD_SOLID_CAP: f32 = 1.5;
     const STOPS: u32 = 6;
     if !clip_rect.is_positive() || card_bg.a() == 0 || fade_h <= 0.0 {
         return;
     }
     let fade_h = fade_h.min(clip_rect.height() * 0.5);
+    let cap_h = INWARD_SOLID_CAP.min(fade_h);
     for (active, edge, direction, cap_rounding) in [
         (can_scroll_up, clip_rect.top(), 1.0, egui::CornerRadius::ZERO),
         (
@@ -145,15 +147,18 @@ pub(crate) fn paint_scroll_edge_fades_rounded(
         }
         let seal = Rect::from_two_pos(
             pos2(clip_rect.left(), edge - OUTWARD_SEAL * direction),
-            pos2(clip_rect.right(), edge),
+            pos2(clip_rect.right(), edge + cap_h * direction),
         );
         painter.add(
             egui::epaint::RectShape::filled(seal, cap_rounding, card_bg).with_round_to_pixels(false),
         );
+        if cap_h >= fade_h {
+            continue;
+        }
         let mut mesh = egui::Mesh::default();
         for stop in 0..STOPS {
             let t = stop as f32 / (STOPS - 1) as f32;
-            let y = edge + fade_h * t * direction;
+            let y = edge + egui::lerp(cap_h..=fade_h, t) * direction;
             let color = lerp_color(card_bg, Color32::TRANSPARENT, smoothstep(t));
             mesh.colored_vertex(pos2(clip_rect.left(), y), color);
             mesh.colored_vertex(pos2(clip_rect.right(), y), color);
@@ -175,7 +180,7 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
     let color = Color32::from_rgb(30, 40, 50);
     let fade_h = 24.0;
     for (up, down) in [(false, true), (true, false), (true, true), (false, false)] {
-        let parent = viewport.expand(1.0);
+        let parent = viewport.expand(2.0);
         let frame = ctx.run(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(parent);
             paint_scroll_edge_fades(&painter, viewport, color, fade_h, up, down);
@@ -192,10 +197,10 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
         }).collect();
         let mut expected = Vec::new();
         if up {
-            expected.push((viewport.top() - 0.5, viewport.top()));
+            expected.push((viewport.top() - 2.0, viewport.top() + 1.5));
         }
         if down {
-            expected.push((viewport.bottom(), viewport.bottom() + 0.5));
+            expected.push((viewport.bottom() - 1.5, viewport.bottom() + 2.0));
         }
         assert_eq!(caps, expected);
         assert_eq!(frame.shapes.len(), 2 * expected.len());
@@ -206,13 +211,33 @@ fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
         });
         for (mesh, (_, edge, direction)) in meshes.zip(edges.into_iter().filter(|e| e.0)) {
             assert_eq!(mesh.vertices.len(), 12);
-            assert_eq!(mesh.vertices[0].pos.y, edge);
+            assert_eq!(mesh.vertices[0].pos.y, edge + direction * 1.5);
             assert_eq!(mesh.vertices[0].color, color);
             assert_eq!(mesh.vertices[10].pos.y, edge + direction * fade_h);
             assert_eq!(mesh.vertices[10].color, Color32::TRANSPARENT);
             assert!(mesh.vertices.iter().step_by(2).map(|v| v.color.a()).is_sorted_by(|a, b| a > b));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rounded_bottom_seal_retains_corner_radii_when_the_fade_is_short() {
+    let ctx = egui::Context::default();
+    let viewport = Rect::from_min_size(pos2(30.0, 30.25), vec2(120.0, 100.0));
+    let color = Color32::from_rgb(30, 40, 50);
+    let corners = egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 6 };
+    let frame = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        paint_scroll_edge_fades_rounded(&painter, viewport, color, 1.0, false, true, corners);
+    });
+    assert_eq!(frame.shapes.len(), 1);
+    assert!(matches!(
+        &frame.shapes[0].shape,
+        Shape::Rect(cap) if cap.corner_radius == corners && cap.fill == color
+            && cap.rect.top() == viewport.bottom() - 1.0
+            && cap.rect.bottom() == viewport.bottom() + 2.0
+    ));
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -58,6 +58,7 @@ const INSPECTOR_WIDTH_PX: f32 = 310.0;
 const DRAWER_OUTER_RADIUS_PX: f32 = 30.0;
 const DRAWER_SCROLL_SIDE_PAD_PX: f32 = 8.0;
 const SETTINGS_EDGE_FADE_H: f32 = 24.0;
+const STUDIO_EDGE_FADE_H: f32 = 6.0;
 const DRAWER_CORNER_CLEARANCE: i8 = 8;
 const RAIL_BOTTOM_SPACE: i8 = 28;
 const DRAWER_SCROLLBAR_GUTTER_PX: f32 = 14.0;
@@ -719,7 +720,7 @@ pub fn render_m3e_settings_drawer(
                         ui.painter(),
                         scroll.inner_rect,
                         input.palette.surface_container_low,
-                        SETTINGS_EDGE_FADE_H,
+                        STUDIO_EDGE_FADE_H,
                         can_up,
                         can_down,
                     );
@@ -3269,60 +3270,36 @@ fn render_settings_equalizer_tab(
         }
 
         let active_preset = eq::preset_name(&appearance.audio_dsp.eq_gains);
-        let selected_eq: Vec<bool> = eq::PRESETS
+        let preset_options: Vec<_> = eq::PRESETS
             .iter()
-            .map(|&(name, _)| active_preset == Some(name))
+            .enumerate()
+            .map(|(index, &(name, _))| (Some(index), name))
             .collect();
-        let prev_pressed = drawer_state.eq_preset_group.last_pressed.clone();
-        let dt = ui.input(|i| i.stable_dt);
-        out.needs_repaint |= drawer_state
-            .eq_preset_group
-            .step(&prev_pressed, &selected_eq, motion, dt);
-        let mut now_pressed = vec![false; eq::PRESETS.len()];
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (idx, &(name, preset_gains)) in eq::PRESETS.iter().enumerate() {
-                let t_sel = drawer_state.eq_preset_group.select_springs[idx]
-                    .value
-                    .clamp(0.0, 1.0);
-                let t_press = drawer_state.eq_preset_group.press_springs[idx]
-                    .value
-                    .clamp(0.0, 1.0);
-                let w = (ui
-                    .painter()
-                    .layout_no_wrap(name.to_string(), font_medium(ui.ctx(), 11.5), p.on_surface)
-                    .size()
-                    .x
-                    + 22.0)
-                    .max(54.0);
-                let (clicked, pressed) =
-                    animated_tonal_pill_button(ui, name, p, t_sel, t_press, vec2(w, 30.0));
-                now_pressed[idx] = pressed;
-                if clicked {
-                    appearance.audio_dsp.eq_gains = preset_gains;
-                    if preset_gains.iter().any(|&g| g != 0.0) {
-                        appearance.audio_dsp.eq_enabled = true;
-                    }
-                    out.needs_repaint = true;
-                    mark_dsp_dirty();
-                }
+        let active_index = eq::PRESETS.iter().position(|&(name, _)| active_preset == Some(name));
+        let (picked, repaint) = controls::m3e_filter_chips(
+            ui, "m3e_eq_presets", &preset_options, active_index, p, motion, &mut drawer_state.eq_preset_group,
+        );
+        out.needs_repaint |= repaint;
+        if let Some(index) = picked.flatten() {
+            let (_, preset_gains) = eq::PRESETS[index];
+            appearance.audio_dsp.eq_gains = preset_gains;
+            if preset_gains.iter().any(|&g| g != 0.0) {
+                appearance.audio_dsp.eq_enabled = true;
             }
-            let is_flat = appearance.audio_dsp.eq_gains == [0.0; 10];
-            if tonal_pill_button(
-                ui,
-                "Reset",
-                !is_flat,
-                p.secondary_container,
-                p.on_secondary_container,
-                vec2(64.0, 30.0),
-            ) {
-                appearance.audio_dsp.eq_gains = [0.0; 10];
-                mark_dsp_dirty();
-            }
-        });
-        if now_pressed != drawer_state.eq_preset_group.last_pressed {
-            drawer_state.eq_preset_group.last_pressed = now_pressed;
             out.needs_repaint = true;
+            mark_dsp_dirty();
+        }
+        let is_flat = appearance.audio_dsp.eq_gains == [0.0; 10];
+        if tonal_pill_button(
+            ui,
+            "Reset",
+            !is_flat,
+            p.secondary_container,
+            p.on_secondary_container,
+            vec2(64.0, 32.0),
+        ) {
+            appearance.audio_dsp.eq_gains = [0.0; 10];
+            mark_dsp_dirty();
         }
 
         render_m3e_eq_response_curve(
@@ -6129,7 +6106,7 @@ mod tests {
                 if mesh.vertices.len() == 12
                     && mesh.vertices[0].color == bg
                     && mesh.vertices[10].color == Color32::TRANSPARENT
-                    && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y - 24.0).abs() < 0.01
+                    && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y + 1.5 - 24.0).abs() < 0.01
             )), "missing bottom fade for {bg:?}");
         }
     }
@@ -6197,7 +6174,8 @@ mod tests {
             })
             .expect("overflowing Studio drawer paints a bottom fade");
         let (edge, end) = bottom_edge;
-        assert!((edge.y - end.y - SETTINGS_EDGE_FADE_H).abs() < 0.01);
+        let edge = edge + vec2(0.0, 1.5);
+        assert!((edge.y - end.y - STUDIO_EDGE_FADE_H).abs() < 0.01);
         let corner_center = drawer_rect.left_bottom() + vec2(26.0, -26.0);
         assert!(edge.distance(corner_center) < 26.0, "bottom fade enters the rounded corner");
         assert!(drawer_rect.bottom() - edge.y <= f32::from(DRAWER_CORNER_CLEARANCE) + 0.5);

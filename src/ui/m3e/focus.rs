@@ -65,12 +65,19 @@ pub struct FocusViewState {
     backdrop_cache: super::backdrop_cache::M3eBackdropCache,
 }
 
-fn focus_tab_body(tab: FocusPanelTab, tab_t: f32, bounds: Rect) -> (Rect, f32) {
+fn focus_tab_body(
+    tab: FocusPanelTab,
+    active_tab: FocusPanelTab,
+    tab_t: f32,
+    bounds: Rect,
+) -> (Rect, f32) {
     let opacity = match tab {
         FocusPanelTab::UpNext => 1.0 - 2.0 * tab_t,
         FocusPanelTab::Related => 2.0 * tab_t - 1.0,
     };
-    (bounds, opacity.clamp(0.0, 1.0))
+    let opacity = opacity.clamp(0.0, 1.0);
+    let offset = if tab == active_tab { 10.0 } else { -6.0 };
+    (bounds.translate(vec2(0.0, offset * (1.0 - opacity))), opacity)
 }
 
 fn focus_subheader(ui: &mut Ui) -> Rect {
@@ -80,6 +87,17 @@ fn focus_subheader(ui: &mut Ui) -> Rect {
     ui.spacing_mut().item_spacing.y = item_spacing;
     ui.add_space(FOCUS_SUBHEADER_GAP);
     rect
+}
+
+fn focus_tab_content(ui: &mut Ui, offset_y: f32) -> Ui {
+    let viewport = ui.available_rect_before_wrap();
+    let mut content = ui.new_child(
+        UiBuilder::new()
+            .id_salt("focus_tab_content")
+            .max_rect(viewport.translate(vec2(0.0, offset_y))),
+    );
+    content.set_clip_rect(viewport.intersect(ui.clip_rect()));
+    content
 }
 
 fn focus_backdrop_zoom(open_progress: f32) -> f32 {
@@ -224,6 +242,7 @@ pub(super) fn render_m3e_queue_panel_body(
     outer_pad: f32,
     bottom_inset: f32,
     panel_alpha: f32,
+    content_offset_y: f32,
     interactive: bool,
     classic: &ClassicShell,
     input: &mut ClassicFrameInput<'_>,
@@ -263,6 +282,8 @@ pub(super) fn render_m3e_queue_panel_body(
         pal.on_surface_variant,
     );
 
+    let mut content = focus_tab_content(ui, content_offset_y);
+    let ui = &mut content;
     // 2) Bounded scrollable Up Next list strictly clipped inside remaining vertical space.
     if input.state.queue.is_empty() {
         let box_rect = Frame::new()
@@ -462,6 +483,7 @@ fn render_m3e_related_panel_body(
     outer_pad: f32,
     bottom_inset: f32,
     panel_alpha: f32,
+    content_offset_y: f32,
     interactive: bool,
     active_track: Option<&Track>,
     input: &mut ClassicFrameInput<'_>,
@@ -493,6 +515,8 @@ fn render_m3e_related_panel_body(
         pal.on_surface_variant,
     );
 
+    let mut content = focus_tab_content(ui, content_offset_y);
+    let ui = &mut content;
     if input.np_related_loading && related_tracks.is_empty() && artist_tracks.is_empty() {
         let w = ui.available_width().max(100.0);
         ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
@@ -1488,14 +1512,15 @@ fn render_focus_stage(
                                     FocusPanelTab::UpNext
                                 };
                                 for tab in [inactive_tab, active_tab] {
-                                    let (bounds, alpha) = focus_tab_body(tab, tab_t, body_rect);
+                                    let (bounds, alpha) = focus_tab_body(tab, active_tab, tab_t, body_rect);
                                     let body_alpha = panel_alpha * alpha;
                                     if body_alpha <= 0.0 {
                                         continue;
                                     }
                                     let builder = UiBuilder::new()
                                         .id_salt(("m3e_focus_tab_body", tab == FocusPanelTab::Related))
-                                        .max_rect(bounds);
+                                        .max_rect(body_rect);
+                                    let content_offset_y = bounds.top() - body_rect.top();
                                     let interactive = tab == active_tab && panel_interactive;
                                     let mut body = ui.new_child(builder);
                                     body.set_clip_rect(body_rect.intersect(ui.clip_rect()));
@@ -1515,6 +1540,7 @@ fn render_focus_stage(
                                                     14.0,
                                                     4.0,
                                                     body_alpha,
+                                                    content_offset_y,
                                                     interactive,
                                                     classic,
                                                     input,
@@ -1533,6 +1559,7 @@ fn render_focus_stage(
                                                     14.0,
                                                     4.0,
                                                     body_alpha,
+                                                    content_offset_y,
                                                     interactive,
                                                     track,
                                                     input,
@@ -1555,30 +1582,39 @@ fn render_focus_stage(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn focus_tabs_fade_sequentially_at_a_fixed_position() {
+    fn focus_tabs_float_out_and_in_with_no_settled_shift() {
         use super::*;
 
         let body = Rect::from_min_size(pos2(30.0, 80.0), vec2(310.0, 380.0));
-        for (t, up_next, related) in [
-            (0.0, 1.0, 0.0),
-            (0.25, 0.5, 0.0),
-            (0.5, 0.0, 0.0),
-            (0.75, 0.0, 0.5),
-            (1.0, 0.0, 1.0),
-        ] {
-            assert_eq!(focus_tab_body(FocusPanelTab::UpNext, t, body), (body, up_next));
-            assert_eq!(focus_tab_body(FocusPanelTab::Related, t, body), (body, related));
-        }
-
         let mut spring = FocusViewState::default().panel_tab_t;
         assert_eq!(spring.spec, PANEL_SLIDE);
-        for target in [1.0, 0.0] {
+        for (outgoing, incoming, target) in [
+            (FocusPanelTab::UpNext, FocusPanelTab::Related, 1.0),
+            (FocusPanelTab::Related, FocusPanelTab::UpNext, 0.0),
+        ] {
+            for (progress, exit_y, exit_alpha, entry_y, entry_alpha) in [
+                (0.0, 0.0, 1.0, 10.0, 0.0),
+                (0.25, -3.0, 0.5, 10.0, 0.0),
+                (0.5, -6.0, 0.0, 10.0, 0.0),
+                (0.75, -6.0, 0.0, 5.0, 0.5),
+                (1.0, -6.0, 0.0, 0.0, 1.0),
+            ] {
+                let t = if target == 1.0 { progress } else { 1.0 - progress };
+                assert_eq!(
+                    focus_tab_body(outgoing, incoming, t, body),
+                    (body.translate(vec2(0.0, exit_y)), exit_alpha),
+                );
+                assert_eq!(
+                    focus_tab_body(incoming, incoming, t, body),
+                    (body.translate(vec2(0.0, entry_y)), entry_alpha),
+                );
+            }
             spring.set_target(target);
             for _ in 0..144 {
                 spring.step(1.0 / 144.0);
-                let (_, up_next) = focus_tab_body(FocusPanelTab::UpNext, spring.value, body);
-                let (_, related) = focus_tab_body(FocusPanelTab::Related, spring.value, body);
-                assert_eq!(up_next * related, 0.0);
+                let (_, exit_alpha) = focus_tab_body(outgoing, incoming, spring.value, body);
+                let (_, entry_alpha) = focus_tab_body(incoming, incoming, spring.value, body);
+                assert_eq!(exit_alpha * entry_alpha, 0.0);
             }
             assert!(!spring.step(1.0 / 144.0));
         }
@@ -1591,16 +1627,20 @@ mod tests {
         let ctx = egui::Context::default();
         let body = Rect::from_min_size(pos2(30.0, 80.0), vec2(310.0, 380.0));
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            for tab in [FocusPanelTab::UpNext, FocusPanelTab::Related] {
+            for (i, offset) in [-6.0, 0.0, 10.0].into_iter().enumerate() {
                 let mut ui = Ui::new(
                     ctx.clone(),
-                    Id::new(("test_focus_subheader", tab == FocusPanelTab::Related)),
+                    Id::new(("test_focus_subheader", i)),
                     UiBuilder::new().max_rect(body),
                 );
                 let header = focus_subheader(&mut ui);
                 assert_eq!(header.top(), body.top());
                 assert_eq!(header.height(), 32.0);
-                assert_eq!(ui.available_rect_before_wrap().top(), body.top() + 38.0);
+                let viewport = ui.available_rect_before_wrap();
+                assert_eq!(viewport.top(), body.top() + 38.0);
+                let content = focus_tab_content(&mut ui, offset);
+                assert_eq!(content.available_rect_before_wrap().top(), viewport.top() + offset);
+                assert_eq!(content.clip_rect(), viewport);
             }
         });
     }
@@ -2069,6 +2109,7 @@ mod tests {
                             14.0,
                             4.0,
                             panel_alpha,
+                            0.0,
                             true,
                             &classic,
                             &mut input,

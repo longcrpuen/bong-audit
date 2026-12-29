@@ -50,7 +50,7 @@ use crate::ui::m3e::controls::{
     corner_u8, font_mono_bold, m3e_connected_button_group, m3e_morph_play_button,
     m3e_nav_pill_tab_label, m3e_nav_pill_tab_width, m3e_pill_action_button,
     m3e_pill_volume_slider_fit, m3e_seekbar_with_timestamps, m3e_squircle_icon_button,
-    m3e_standard_button_group, m3e_state_layer_alpha, m3e_stationary_pill_tabs,
+    m3e_filter_chips, m3e_state_layer_alpha, m3e_stationary_pill_tabs,
     m3e_vertical_scroll,
 };
 use crate::ui::m3e::focus::{
@@ -134,11 +134,10 @@ pub(super) fn compute_floating_playbar_rect(avail_rect: Rect, style: M3ePlayerBa
 }
 
 fn playbar_center_rows(bar_rect: Rect, center_rect: Rect, style: M3ePlayerBarStyle) -> (Rect, Rect) {
-    let transport_h = 44.0;
-    let (seek_gap, seek_h) = if style == M3ePlayerBarStyle::SculptedWave {
-        (6.0, 24.0)
+    let (transport_h, seek_gap, seek_h) = if style == M3ePlayerBarStyle::SculptedWave {
+        (40.0, 2.0, 18.0)
     } else {
-        (4.0, 22.0)
+        (44.0, 4.0, 22.0)
     };
     let stack_h = transport_h + seek_gap + seek_h;
     let transport_rect = Rect::from_min_size(
@@ -1736,14 +1735,18 @@ impl M3eShellState {
         // A popover action or an outside press can change the target after this frame's step.
         let popover_closed = self.account_popover_spring.target > 0.0 && !input.account.popover_open;
 
-        let toast_theme = m3e_drag_theme(&classic.theme, &palette, is_dark);
         out.toast_undo = crate::ui::classic::toast::render_m3e_toast(
             ctx,
-            &toast_theme,
+            &classic.theme,
             &mut classic.toast,
             playbar_bottom_inset,
             now,
-            palette.surface_container_high,
+            crate::ui::classic::toast::M3eToastStyle {
+                inverse_surface: palette.inverse_surface,
+                inverse_on_surface: palette.inverse_on_surface,
+                inverse_primary: palette.inverse_primary,
+                layer: M3eLayer::Toast,
+            },
         );
 
         self.apply_settings_drawer_output(
@@ -3169,6 +3172,11 @@ impl M3eShellState {
         let narrow_right_w = if show_back_to_vibe { 144.0 } else { 96.0 };
         let (left_rect, center_rect, right_rect) =
             playbar_wings(bar_rect, pad_x, narrow_right_w, split_t);
+        let wave = (bar_style == M3ePlayerBarStyle::SculptedWave).then(|| {
+            shapes::SculptedPlaybarCacheKey::new(
+                bar_rect.size(), input.state.is_playing, self.shared_player_bar.wave_breath_phase,
+            )
+        });
         let islands = if split_t > 0.0 {
             let seam = left_rect.right() + pad_x * split_t;
             let (track, transport, track_r, transport_r) =
@@ -3181,14 +3189,8 @@ impl M3eShellState {
             }
             Some((track, transport, track_r, transport_r))
         } else {
-            if bar_style == M3ePlayerBarStyle::SculptedWave {
-                shapes::paint_sculpted_wave_playbar(
-                    ui.painter(),
-                    bar_rect,
-                    bar_fill,
-                    input.state.is_playing,
-                    self.shared_player_bar.wave_breath_phase,
-                );
+            if let Some(wave) = wave {
+                shapes::paint_sculpted_wave_playbar(ui.painter(), bar_rect, bar_fill, wave);
             } else {
                 ui.painter().rect_filled(bar_rect, bar_corner_r, bar_fill);
             }
@@ -3257,6 +3259,17 @@ impl M3eShellState {
                 };
                 paint_one(track, track_r, 0);
                 paint_one(transport, transport_r, 1);
+            } else if let Some(wave) = wave {
+                super::decor_system::paint_sculpted_playbar_decor(
+                    ui.painter(),
+                    bar_rect,
+                    wave,
+                    decor_prev,
+                    decor_seed,
+                    decor_t,
+                    palette.primary,
+                    decor_alpha,
+                );
             } else {
                 super::decor_system::paint_playbar_decor_morphed(
                     ui.painter(),
@@ -3507,8 +3520,7 @@ impl M3eShellState {
                 );
 
                 // Center zone (mathematically centered on bar_rect.center().x):
-                // Top row (44 px): Shuffle (40) · 10 · Prev (40) · 10 · Play (44) · 10 · Next (40) · 10 · Repeat (40)
-                // Bottom row (22–24 px): `m3e_seekbar_with_timestamps`, optically centered inside the ribbon swell.
+                // Sculpted Wave uses a compact transport and timestamped seek stack.
                 ui.scope_builder(
                     UiBuilder::new()
                         .id_salt("m3e_shared_bar_center")
@@ -3521,7 +3533,8 @@ impl M3eShellState {
                                 .id_salt("m3e_shared_bar_transport_row")
                                 .max_rect(top_row_rect),
                             |ui| {
-                                let row_w = 244.0_f32.min(top_row_rect.width());
+                                let play_size = top_row_rect.height();
+                                let row_w = (200.0 + play_size).min(top_row_rect.width());
                                 let side_pad = ((top_row_rect.width() - row_w) * 0.5).max(0.0);
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -3580,7 +3593,7 @@ impl M3eShellState {
                                         controls::m3e_pill_play_button(
                                             ui,
                                             input.state.is_playing,
-                                            vec2(44.0, 44.0),
+                                            vec2(play_size, play_size),
                                             palette,
                                             motion,
                                             &mut self.shared_player_bar.play_btn,
@@ -4446,11 +4459,11 @@ fn render_global_queue_body(
 
     let drag_theme = m3e_drag_theme(&classic.theme, palette, is_dark);
     let window_active = input.window_visible && !input.window_minimized;
-    queue_scroll_area(
+    let scroll = queue_scroll_area(
         ui,
         "m3e_global_queue_scroll",
         palette.surface_container_low,
-        1.0,
+        0.0,
         QUEUE_LIST_TOP_PAD,
         true,
         |ui, row_w| {
@@ -4529,6 +4542,14 @@ fn render_global_queue_body(
                 actions.insert_queue_at = Some((gap, track));
             }
         },
+    );
+    paint_scroll_edge_fades(
+        ui.painter(),
+        scroll.inner_rect,
+        palette.surface_container_low,
+        6.0,
+        scroll.state.offset.y > 1.0,
+        scroll.state.offset.y + scroll.inner_rect.height() < scroll.content_size.y - 1.0,
     );
     needs_repaint
 }
@@ -6280,18 +6301,17 @@ fn render_explore_tab(
                         .iter()
                         .map(|g| (g.id, i18n::explore_genre_label(lang, g)))
                         .collect();
-                    let (picked_genre, genre_rep) = m3e_standard_button_group(
+                    let (picked_genre, genre_rep) = m3e_filter_chips(
                         ui,
                         "m3e_explore_genre_group",
                         &genre_opts,
                         input.explore_state.selected_genre_id,
-                        32.0,
                         palette,
                         motion,
                         genre_group,
                     );
                     needs_repaint |= genre_rep;
-                    if let Some(genre_id) = picked_genre {
+                    if let Some(genre_id) = picked_genre.filter(|id| *id != input.explore_state.selected_genre_id) {
                         actions.select_explore_genre = Some(genre_id);
                     }
                 });
@@ -10774,6 +10794,28 @@ mod tests {
     }
 
     #[test]
+    fn sculpted_wave_compact_transport_and_seek_are_inside_the_envelope() {
+        let style = M3ePlayerBarStyle::SculptedWave;
+        for width in [600.0, 760.0, 960.0, 1120.0, 1440.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0));
+            let bar = compute_floating_playbar_rect(screen, style);
+            let (_, center, _) = playbar_wings(bar, 22.0, 144.0, 0.0);
+            let (transport, seek) = playbar_center_rows(bar, center, style);
+            assert_eq!(transport.height(), 40.0);
+            assert_eq!(seek.top() - transport.bottom(), 2.0);
+            assert_eq!(seek.height(), 18.0);
+            assert_eq!(bar.center().y - transport.top(), 30.0);
+            assert_eq!(seek.bottom() - bar.center().y, 30.0);
+            for x in 0..=center.width().ceil() as u32 {
+                let local_x = center.left() - bar.left() + (x as f32).min(center.width());
+                let (top, bottom) = shapes::sculpted_wave_bounds_at(bar.width(), bar.height(), local_x);
+                assert!(transport.top() > bar.top() + top);
+                assert!(seek.bottom() < bar.top() + bottom);
+            }
+        }
+    }
+
+    #[test]
     fn top_nav_and_search_pills_are_opaque_and_concentric_with_equal_gaps() {
         let mut h = TestShellHarness::new(M3eDestination::Home);
         let ctx = egui::Context::default();
@@ -13321,7 +13363,7 @@ mod tests {
                     && mesh.vertices[10].color == Color32::TRANSPARENT =>
                 {
                     let dy = mesh.vertices[10].pos.y - mesh.vertices[0].pos.y;
-                    assert_eq!(dy.abs(), 24.0);
+                    assert_eq!(dy.abs() + 1.5, 6.0);
                     Some(dy > 0.0)
                 }
                 _ => None,
@@ -13709,8 +13751,9 @@ mod tests {
             let [(edge, end)] = bottom_fades.as_slice() else {
                 panic!("{style:?}: expected one bottom fade in the queue drawer");
             };
+            let edge = edge + 1.5;
             assert!((drawer.bottom() - edge - 12.0).abs() < 0.5, "{style:?}");
-            assert!((edge - end - 22.0).abs() < 0.01, "{style:?}");
+            assert!((edge - end - 6.0).abs() < 0.01, "{style:?}");
         }
     }
 
@@ -13758,7 +13801,7 @@ mod tests {
             _ => None,
         }).collect();
         let [fade] = fades.as_slice() else { panic!("expected one bottom gradient for CleanDocked") };
-        assert!((fade.vertices[0].pos.y - bottom).abs() < 0.01);
+        assert!((fade.vertices[0].pos.y - (bottom - 1.5)).abs() < 0.01);
         assert!((fade.vertices[10].pos.y - (bottom - 30.0)).abs() < 0.01);
         assert_eq!(fade.vertices[0].color, Color32::BLACK);
         assert_eq!(fade.vertices[10].color, Color32::TRANSPARENT);

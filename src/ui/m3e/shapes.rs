@@ -2142,7 +2142,7 @@ pub fn paint_m3e_backdrop(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SculptedPlaybarCacheKey {
+pub(super) struct SculptedPlaybarCacheKey {
     w_q: i32,
     h_q: i32,
     breath_q: i32,
@@ -2199,90 +2199,154 @@ pub fn sculpted_wave_bounds_at(w: f32, h: f32, x: f32) -> (f32, f32) {
     (inset, (h - inset).max(inset + 1.0))
 }
 
-/// Paints the 4th M3E player bar silhouette (`Sculpted Wave`):
-/// a symmetric top-and-bottom **Infinity Ribbon** with continuous cubic Bézier contours that
-/// gently pinch between Left Track | Center Transport | Right Seek/Vol zones and swell broadly
-/// around the entire 5-button center transport cluster, with a `1.25px` AA feather ring.
-pub fn paint_sculpted_wave_playbar(
+impl SculptedPlaybarCacheKey {
+    pub(super) fn new(size: Vec2, is_playing: bool, breath_phase: f32) -> Self {
+        let breath_q = if is_playing && breath_phase.is_finite() {
+            ((breath_phase.sin() * 0.5 + 0.5) * 8.0).round() as i32
+        } else {
+            0
+        };
+        Self {
+            w_q: (size.x * 2.0).floor() as i32,
+            h_q: (size.y * 2.0).floor() as i32,
+            breath_q,
+        }
+    }
+
+    pub(super) fn size(self) -> Vec2 {
+        vec2(self.w_q as f32 * 0.5, self.h_q as f32 * 0.5)
+    }
+
+    pub(super) fn visible(self) -> bool {
+        let size = self.size();
+        size.x >= 120.0 && size.y >= 44.0
+    }
+
+    pub(super) fn top_edge(self) -> Vec<Pos2> {
+        const BODY_SEGS: usize = 72;
+        const HALF_CAP_SEGS: usize = 9;
+        let Vec2 { x: w, y: h } = self.size();
+        let mid_y = h * 0.5;
+        let wing_inset = (h * 0.068).clamp(4.5, 7.0);
+        let cap_ry = (mid_y - wing_inset).max(16.0);
+        let cap_rx = cap_ry.min(38.0);
+        let right_x = w - cap_rx;
+        let breath = self.breath_q as f32 * 0.25;
+        let mut edge = Vec::with_capacity(BODY_SEGS + 2 * HALF_CAP_SEGS + 1);
+        let cap = |s: usize| {
+            let a = FRAC_PI_2 * s as f32 / HALF_CAP_SEGS as f32;
+            vec2(cap_rx * a.sin(), cap_ry * a.cos())
+        };
+        for s in (1..=HALF_CAP_SEGS).rev() {
+            let d = cap(s);
+            edge.push(pos2(cap_rx - d.x, mid_y - d.y));
+        }
+        for s in 0..=BODY_SEGS {
+            let x = egui::lerp(cap_rx..=right_x, s as f32 / BODY_SEGS as f32);
+            edge.push(pos2(x, infinity_ribbon_inset(w, h, x, breath)));
+        }
+        for s in 1..=HALF_CAP_SEGS {
+            let d = cap(s);
+            edge.push(pos2(right_x + d.x, mid_y - d.y));
+        }
+        edge
+    }
+}
+
+/// Paints the symmetric Infinity Ribbon with a feathered edge.
+pub(super) fn paint_sculpted_wave_playbar(
     painter: &Painter,
     bar_rect: Rect,
     fill: Color32,
-    is_playing: bool,
-    breath_phase: f32,
+    key: SculptedPlaybarCacheKey,
 ) {
-    if bar_rect.width() < 120.0 || bar_rect.height() < 44.0 {
+    if !key.visible() {
         return;
     }
-    let w = bar_rect.width();
-    let h = bar_rect.height();
-    let breath = if is_playing && breath_phase.is_finite() {
-        (breath_phase.sin() * 0.5 + 0.5) * 2.0
-    } else {
-        0.0
-    };
-    let breath_q = if is_playing {
-        (breath * 4.0).round() as i32
-    } else {
-        0
-    };
-    let key = SculptedPlaybarCacheKey {
-        w_q: (w * 2.0).round() as i32,
-        h_q: (h * 2.0).round() as i32,
-        breath_q,
-    };
-    let quant_breath = (breath_q as f32) * 0.25;
-
     SCULPTED_PLAYBAR_LRU.with(|cell| {
         let mut lru = cell.borrow_mut();
         let cached = lru.get_or_build(key, || {
-            let local_rect = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
-            let cx = local_rect.center().x;
-            let wing_inset = (h * 0.068).clamp(4.5, 7.0);
-            let wing_h = (h - 2.0 * wing_inset).max(32.0);
-            let end_r = (wing_h * 0.5).min(38.0);
-            let left_x = end_r;
-            let right_x = w - end_r;
-
-            let body_segs = 72usize;
-            let cap_segs = 18usize;
-            let mut boundary: Vec<Pos2> = Vec::with_capacity(body_segs * 2 + cap_segs * 2 + 4);
-
-            // Top contour: left wing -> left pinch -> broad center swell -> right pinch -> right wing.
-            for s in 0..=body_segs {
-                let u = s as f32 / body_segs as f32;
-                let x = left_x + (right_x - left_x) * u;
-                let top_y = infinity_ribbon_inset(w, h, x, quant_breath);
-                boundary.push(pos2(x, top_y));
-            }
-
-            // Right semicircular cap centered on mid_y.
-            let mid_y = h * 0.5;
-            let cap_rx = end_r;
-            let cap_ry = wing_h * 0.5;
-            for s in 1..cap_segs {
-                let a = -FRAC_PI_2 + PI * (s as f32 / cap_segs as f32);
-                boundary.push(pos2(right_x + cap_rx * a.cos(), mid_y + cap_ry * a.sin()));
-            }
-
-            // Bottom contour: exact mirror of top contour right-to-left.
-            for s in 0..=body_segs {
-                let u = 1.0 - (s as f32 / body_segs as f32);
-                let x = left_x + (right_x - left_x) * u;
-                let bot_y = h - infinity_ribbon_inset(w, h, x, quant_breath);
-                boundary.push(pos2(x, bot_y));
-            }
-
-            // Left semicircular cap centered on mid_y.
-            for s in 1..cap_segs {
-                let a = FRAC_PI_2 + PI * (s as f32 / cap_segs as f32);
-                boundary.push(pos2(left_x + cap_rx * a.cos(), mid_y + cap_ry * a.sin()));
-            }
-
-            let center = pos2(cx, mid_y);
-            finalize_clipped_boundary(local_rect, CornerRadius::same(0), center, &boundary)
+            let rect = Rect::from_min_size(Pos2::ZERO, key.size());
+            let mut boundary = key.top_edge();
+            let bottom: Vec<_> = boundary[1..boundary.len() - 1]
+                .iter()
+                .rev()
+                .map(|p| pos2(p.x, rect.height() - p.y))
+                .collect();
+            boundary.extend(bottom);
+            finalize_clipped_boundary(rect, CornerRadius::ZERO, rect.center(), &boundary)
         });
         emit_cached_clipped_mesh(painter, bar_rect.min, cached, fill);
     });
+}
+
+/// Masks the solid and antialiased triangles against the same piecewise-linear ribbon as the fill.
+pub(super) fn clip_sculpted_wave_decor(
+    shape_rect: Rect,
+    poly: &ShapePolygon,
+    rotation: f32,
+    top_edge: &[Pos2],
+    height: f32,
+) -> Mesh {
+    let center = shape_rect.center();
+    let half = shape_rect.size() * 0.5;
+    let (sin, cos) = rotation.sin_cos();
+    let stride = (SHAPE_POINTS / polygon_lod_points(half.max_elem() * 2.0)).max(1);
+    let boundary = poly.points.iter().step_by(stride).map(|&[x, y]| {
+        center + vec2(x * cos - y * sin, x * sin + y * cos) * half
+    }).collect();
+    let source = super::art_geometry::Polygon::new(boundary).mesh(|p| p, &[], Color32::WHITE);
+    let mut clipped = Mesh::default();
+    let mut visible = Vec::with_capacity(8);
+    let mut scratch = Vec::with_capacity(8);
+
+    for [a, b, c] in source.triangles() {
+        let triangle = [a, b, c].map(|i| source.vertices[i as usize]);
+        let left = triangle.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+        let right = triangle.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max);
+        let start = top_edge.partition_point(|p| p.x < left).saturating_sub(1);
+
+        for edge in top_edge[start..].windows(2).take_while(|edge| edge[0].x < right) {
+            // Leave an interior margin for the ribbon's feather and fractional pixel positions.
+            let inset = |p: Pos2| pos2(p.x, (p.y + 0.6).min(height * 0.5));
+            let (tl, tr) = (inset(edge[0]), inset(edge[1]));
+            let bl = pos2(tl.x, height - tl.y);
+            let br = pos2(tr.x, height - tr.y);
+            visible.clear();
+            visible.extend(triangle.iter().map(|v| (v.pos, f32::from(v.color.a()) / 255.0)));
+            for (from, to) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
+                if visible.is_empty() {
+                    break;
+                }
+                scratch.clear();
+                let distance = |p| cross2d(from, to, p);
+                let (mut previous, mut previous_alpha) = *visible.last().unwrap();
+                let mut dp = distance(previous);
+                for &(point, alpha) in &visible {
+                    let d = distance(point);
+                    if (d >= 0.0) != (dp >= 0.0) {
+                        let t = dp / (dp - d);
+                        scratch.push((previous.lerp(point, t), egui::lerp(previous_alpha..=alpha, t)));
+                    }
+                    if d >= 0.0 {
+                        scratch.push((point, alpha));
+                    }
+                    (previous, previous_alpha, dp) = (point, alpha, d);
+                }
+                std::mem::swap(&mut visible, &mut scratch);
+            }
+            if visible.len() >= 3 {
+                let first = clipped.vertices.len() as u32;
+                for &(pos, alpha) in &visible {
+                    clipped.colored_vertex(pos, unorm_tint(Color32::WHITE, alpha));
+                }
+                for i in 1..visible.len() as u32 - 1 {
+                    clipped.add_triangle(first, first + i, first + i + 1);
+                }
+            }
+        }
+    }
+    clipped
 }
 
 /// Persistent spring state for a hover-morphing tile (`Squircle` at rest -> `target` on hover).
@@ -2680,20 +2744,20 @@ struct CachedMesh<T> {
     last_tick: u64,
 }
 
-struct BoundedMeshLru<K, const MAX: usize, T = ClippedMeshParts> {
+pub(super) struct BoundedMeshLru<K, const MAX: usize, T = ClippedMeshParts> {
     entries: HashMap<K, CachedMesh<T>>,
     tick: u64,
 }
 
 impl<K: Copy + Eq + std::hash::Hash, const MAX: usize, T> BoundedMeshLru<K, MAX, T> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(MAX),
             tick: 0,
         }
     }
 
-    fn get_or_build(&mut self, key: K, build: impl FnOnce() -> T) -> &T {
+    pub(super) fn get_or_build(&mut self, key: K, build: impl FnOnce() -> T) -> &T {
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
         if self.entries.contains_key(&key) {

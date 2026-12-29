@@ -6,10 +6,10 @@
 //! - Pure-tonal `AlbumArtTonal` backdrop painter shared by Focus View & Mini Player
 //!   (zero blur shaders, strict D3D11 UNORM colors).
 
-use std::sync::OnceLock;
+use std::{cell::RefCell, sync::OnceLock};
 
 use bong::config::{AppLanguage, BlockDecorMode, M3eConfig, PlayerSurfaceBgMode};
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Vec2, pos2, vec2};
 
 use crate::ui::artwork::{ArtworkCache, oklch_to_color, rgb_to_oklch};
 use crate::ui::color::{mix_rgb, unorm_tint};
@@ -17,6 +17,7 @@ use crate::ui::i18n::tr;
 use crate::ui::m3e::art_geometry::{AA_FEATHER_PX, PathSegment, Polygon, rounded_rect, sample_path};
 use crate::ui::m3e::color::{M3ePalette, contrast_ratio, extract_dominant_seed};
 use crate::ui::m3e::shapes::{
+    BoundedMeshLru, SculptedPlaybarCacheKey, clip_sculpted_wave_decor,
     paint_opaque_hct_backdrop, paint_rounded_clipped_polygon_rotated,
     paint_rounded_clipped_shape_rotated, M3eShapeKind, OFFICIAL_M3E_SHAPES, SHAPE_POINTS,
     ShapePolygon, polygon_lod_points,
@@ -252,6 +253,83 @@ pub fn paint_playbar_decor_morphed(
             paint_resolved_block_decor(painter, bar_rect, bar_r, d, ink, base_alpha);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SculptedDecorKey {
+    wave: SculptedPlaybarCacheKey,
+    seed: u64,
+    prev_seed: Option<u64>,
+    morph_q: u8,
+}
+
+impl SculptedDecorKey {
+    fn new(wave: SculptedPlaybarCacheKey, seed: u64, prev_seed: Option<u64>, t: f32) -> Self {
+        let morph_q = (t.clamp(0.0, 1.0) * 64.0).round() as u8;
+        let prev_seed = prev_seed.filter(|&prev| prev != seed && morph_q < 64);
+        Self { wave, seed, prev_seed, morph_q: if prev_seed.is_some() { morph_q } else { 64 } }
+    }
+
+    fn build(self) -> [Mesh; 2] {
+        let size = self.wave.size();
+        let rect = Rect::from_min_size(Pos2::ZERO, size);
+        let edge = self.wave.top_edge();
+        // Start at the first full strip inside the rounded tips.
+        let top_edge = &edge[1..edge.len() - 1];
+        let current = resolve_playbar_decor(rect, self.seed);
+        let previous = self.prev_seed.map(|seed| resolve_playbar_decor(rect, seed));
+        let t = f32::from(self.morph_q) / 64.0;
+        std::array::from_fn(|i| {
+            let to = current[i];
+            let Some(from) = previous.map(|decor| decor[i]) else {
+                return clip_sculpted_wave_decor(
+                    to.rect, to.shape.polygon(), to.rotation_rad, top_edge, size.y,
+                );
+            };
+            let shape = ShapePolygon::lerp(from.shape, to.shape, t);
+            let rect = Rect::from_center_size(
+                from.rect.center().lerp(to.rect.center(), t),
+                egui::lerp(from.rect.size()..=to.rect.size(), t),
+            );
+            let rotation = egui::lerp(from.rotation_rad..=to.rotation_rad, t);
+            clip_sculpted_wave_decor(rect, &shape, rotation, top_edge, size.y)
+        })
+    }
+}
+
+thread_local! {
+    static SCULPTED_DECOR_LRU: RefCell<BoundedMeshLru<SculptedDecorKey, 16, [Mesh; 2]>> =
+        RefCell::new(BoundedMeshLru::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_sculpted_playbar_decor(
+    painter: &Painter,
+    rect: Rect,
+    wave: SculptedPlaybarCacheKey,
+    prev_seed: Option<u64>,
+    seed: u64,
+    t: f32,
+    ink: Color32,
+    alpha: f32,
+) {
+    if !wave.visible() {
+        return;
+    }
+    let key = SculptedDecorKey::new(wave, seed, prev_seed, t);
+    SCULPTED_DECOR_LRU.with(|cache| {
+        for mesh in cache.borrow_mut().get_or_build(key, || key.build()) {
+            if mesh.is_empty() {
+                continue;
+            }
+            let mut mesh = mesh.clone();
+            mesh.translate(rect.min.to_vec2());
+            for vertex in &mut mesh.vertices {
+                vertex.color = unorm_tint(ink, alpha * f32::from(vertex.color.a()) / 255.0);
+            }
+            painter.add(Shape::mesh(mesh));
+        }
+    });
 }
 
 /// Morphs a block decor shape, position, size, and rotation from `from` to `to` using `ShapePolygon::lerp`.
@@ -625,6 +703,33 @@ pub fn bg_mode_short_label(lang: AppLanguage, mode: PlayerSurfaceBgMode) -> &'st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sculpted_decor_vertices_stay_inside_the_ribbon_through_morph_and_breath() {
+        use super::*;
+
+        for width in [320.0, 600.25, 800.0, 1120.0] {
+            for (playing, phase) in [(false, 0.0), (true, std::f32::consts::FRAC_PI_2)] {
+                let wave = SculptedPlaybarCacheKey::new(vec2(width, 90.0), playing, phase);
+                let top = wave.top_edge();
+                for seed in 1..=6 {
+                    for t in [0.0, 0.5, 1.0] {
+                        for mesh in SculptedDecorKey::new(wave, seed, Some(seed + 1), t).build() {
+                            assert!(mesh.is_valid() && !mesh.is_empty());
+                            for v in mesh.vertices {
+                                let right = top.partition_point(|p| p.x <= v.pos.x).clamp(1, top.len() - 1);
+                                let (a, b) = (top[right - 1], top[right]);
+                                let frac = ((v.pos.x - a.x) / (b.x - a.x)).clamp(0.0, 1.0);
+                                let upper = egui::lerp(a.y..=b.y, frac);
+                                assert!((0.0..=wave.size().x).contains(&v.pos.x), "{:?}", v.pos);
+                                assert!(v.pos.y > upper && v.pos.y < wave.size().y - upper, "{:?}", v.pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
     use crate::ui::m3e::color::generate_palette;
     use crate::ui::m3e::shapes::rounded_rect_sdf_per_corner;

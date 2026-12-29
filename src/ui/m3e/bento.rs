@@ -1649,6 +1649,7 @@ pub struct BentoState {
     recent_tiles: [HoverMorphTileState; QUICK_PICKS_LIMIT],
     recent_scroll_offset: f32,
     recent_scroll_vel: f32,
+    recent_drag_velocity: Option<f32>,
     recent_scroll_target: Option<f32>,
     recent_scroll_start: f32,
     recent_scroll_elapsed: f32,
@@ -1698,6 +1699,7 @@ impl Default for BentoState {
             recent_tiles: [HoverMorphTileState::default(); QUICK_PICKS_LIMIT],
             recent_scroll_offset: 0.0,
             recent_scroll_vel: 0.0,
+            recent_drag_velocity: None,
             recent_scroll_target: None,
             recent_scroll_start: 0.0,
             recent_scroll_elapsed: 0.0,
@@ -3706,7 +3708,68 @@ fn recent_tile_top(carousel_rect: Rect, row_idx: usize, row_h: f32) -> f32 {
     carousel_rect.top() + RECENT_MORPH_PAD + row_idx as f32 * (row_h + RECENT_ROW_GAP)
 }
 
+fn take_recent_carousel_wheel(input: &mut egui::InputState) -> f32 {
+    if input.smooth_scroll_delta.x.abs() > 0.01 {
+        std::mem::take(&mut input.smooth_scroll_delta.x)
+    } else if input.modifiers.shift && input.smooth_scroll_delta.y.abs() > 0.01 {
+        std::mem::take(&mut input.smooth_scroll_delta.y)
+    } else {
+        0.0
+    }
+}
+
 impl BentoState {
+    fn drag_recent_carousel(&mut self, dx: f32, dt: f32, viewport_w: f32, max_scroll: f32) {
+        self.recent_scroll_target = None;
+        self.recent_scroll_vel = 0.0;
+        let previous = self.recent_scroll_offset;
+        self.recent_scroll_offset = (previous - dx).clamp(0.0, max_scroll);
+        let dt = dt.clamp(0.008, 0.05);
+        let max_speed = viewport_w * 3.0;
+        let sample = ((self.recent_scroll_offset - previous) / dt).clamp(-max_speed, max_speed);
+        let gain = 1.0 - (-dt / 0.035).exp();
+        self.recent_drag_velocity = Some(egui::lerp(
+            self.recent_drag_velocity.unwrap_or(0.0)..=sample,
+            gain,
+        ));
+    }
+
+    fn finish_recent_carousel_drag(&mut self, released: bool) {
+        if let Some(velocity) = self.recent_drag_velocity.take() {
+            self.recent_scroll_vel = if released { velocity } else { 0.0 };
+        }
+    }
+
+    fn wheel_recent_carousel(&mut self, delta: f32, stride: f32, viewport_w: f32, max_scroll: f32) {
+        let notch_step = 0.9 * stride.min(viewport_w);
+        let gain = (notch_step / crate::ui::wheel::NOTCH_PX).clamp(1.0, 1.9);
+        self.page_recent_carousel(-delta * gain, max_scroll);
+    }
+
+    fn step_recent_carousel(&mut self, dt: f32, max_scroll: f32) -> bool {
+        self.recent_scroll_offset = self.recent_scroll_offset.clamp(0.0, max_scroll);
+        if self.recent_drag_velocity.is_some() {
+            return false;
+        }
+        if self.recent_scroll_target.is_some() {
+            return self.step_recent_carousel_page(dt, max_scroll);
+        }
+        if self.recent_scroll_vel.abs() <= 4.0 {
+            self.recent_scroll_vel = 0.0;
+            return false;
+        }
+        let decay = (-dt.clamp(0.0, 0.05) * 13.0).exp();
+        let next = self.recent_scroll_offset + self.recent_scroll_vel * (1.0 - decay) / 13.0;
+        self.recent_scroll_offset = next.clamp(0.0, max_scroll);
+        let velocity = self.recent_scroll_vel * decay;
+        self.recent_scroll_vel = if next > 0.0 && next < max_scroll && velocity.abs() > 4.0 {
+            velocity
+        } else {
+            0.0
+        };
+        self.recent_scroll_vel != 0.0
+    }
+
     fn page_recent_carousel(&mut self, delta: f32, max_scroll: f32) {
         let base = self
             .recent_scroll_target
@@ -3844,6 +3907,7 @@ fn render_recent_recommended_card(
 
             if picks.is_empty() {
                 ui.add_space(12.0);
+                bento.recent_drag_velocity = None;
                 bento.recent_scroll_target = None;
                 bento.recent_scroll_offset = 0.0;
                 bento.recent_scroll_vel = 0.0;
@@ -3889,64 +3953,27 @@ fn render_recent_recommended_card(
                     ui.id().with("m3e_recent_carousel_drag"),
                     Sense::drag(),
                 );
-                if drag_resp.dragged() {
-                    bento.recent_scroll_target = None;
-                    let dx = drag_resp.drag_delta().x;
-                    bento.recent_scroll_offset -= dx;
-                    if dt > 1e-4 {
-                        bento.recent_scroll_vel = (-dx / dt.clamp(0.008, 0.05)).clamp(-1400.0, 1400.0);
-                    }
-                    out.needs_repaint = true;
-                }
-                let hovered_carousel = ui.rect_contains_pointer(carousel_rect);
-                if hovered_carousel {
-                    let (wheel_x, wheel_y, shift) = ui.input(|i| {
-                        (
-                            i.smooth_scroll_delta.x,
-                            i.smooth_scroll_delta.y,
-                            i.modifiers.shift,
-                        )
-                    });
-                    if wheel_x.abs() > 0.5 || wheel_y.abs() > 0.5 {
-                        bento.recent_scroll_target = None;
-                    }
-                    let delta = if wheel_x.abs() > 0.5 {
-                        -wheel_x
-                    } else if shift && wheel_y.abs() > 0.5 {
-                        -wheel_y
-                    } else {
-                        0.0
-                    };
-                    if delta.abs() > 0.5 {
-                        bento.recent_scroll_vel =
-                            (bento.recent_scroll_vel + delta * 1.1).clamp(-900.0, 900.0);
-                        out.needs_repaint = true;
+                if drag_resp.dragged_by(egui::PointerButton::Primary) {
+                    bento.drag_recent_carousel(drag_resp.drag_delta().x, dt, avail_w, max_scroll);
+                } else {
+                    let released = drag_resp.drag_stopped_by(egui::PointerButton::Primary)
+                        && ui.input(|i| i.unstable_dt <= 0.10);
+                    bento.finish_recent_carousel_drag(released);
+                    if ui.rect_contains_pointer(carousel_rect) {
+                        let delta = ui.ctx().input_mut(take_recent_carousel_wheel);
+                        if delta != 0.0 {
+                            bento.wheel_recent_carousel(delta, stride, avail_w, max_scroll);
+                        }
                     }
                 }
-            }
-
-            if bento.step_recent_carousel_page(dt, max_scroll) {
-                out.needs_repaint = true;
-                ui.ctx().request_repaint();
-            }
-            if bento.recent_scroll_vel.abs() > 4.0 {
-                let c_dt = dt.clamp(0.0, 0.05);
-                bento.recent_scroll_offset += bento.recent_scroll_vel * c_dt;
-                bento.recent_scroll_vel *= (-c_dt * 13.0).exp();
-                out.needs_repaint = true;
             } else {
+                bento.finish_recent_carousel_drag(false);
                 bento.recent_scroll_vel = 0.0;
             }
-            bento.recent_scroll_offset = bento.recent_scroll_offset.clamp(0.0, max_scroll);
-            if (bento.recent_scroll_offset <= 0.0 || bento.recent_scroll_offset >= max_scroll)
-                && bento.recent_scroll_vel.abs() > 0.0
-            {
-                if bento.recent_scroll_offset <= 0.0 && bento.recent_scroll_vel < 0.0 {
-                    bento.recent_scroll_vel = 0.0;
-                }
-                if bento.recent_scroll_offset >= max_scroll && bento.recent_scroll_vel > 0.0 {
-                    bento.recent_scroll_vel = 0.0;
-                }
+
+            if bento.step_recent_carousel(dt, max_scroll) {
+                out.needs_repaint = true;
+                ui.ctx().request_repaint();
             }
 
             let offset_x = bento.recent_scroll_offset;
@@ -4595,9 +4622,8 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
-const HEATMAP_FIT_MIN_CELL_PX: f32 = 6.0;
-const HEATMAP_HSCROLL_MIN_CELL_PX: f32 = 13.0;
-const HEATMAP_MAX_CELL_PX: f32 = 56.0;
+const HEATMAP_HSCROLL_MIN_CELL_PX: f32 = 14.0;
+const HEATMAP_MAX_CELL_PX: f32 = 24.0;
 const HEATMAP_RANGES: [(HeatmapRange, &str); 3] = [
     (HeatmapRange::W4, "4W"),
     (HeatmapRange::W8, "8W"),
@@ -4611,16 +4637,12 @@ fn heatmap_grid_metrics(avail_w: f32, avail_h: f32, range: HeatmapRange) -> (Vec
         HeatmapRange::W8 => 8,
         HeatmapRange::W16 => 16,
     };
-    let gap = (avail_h * 0.03).clamp(2.0, 4.0);
+    let gap = (avail_h * 0.025).clamp(3.0, 5.0).min(avail_h / 12.0);
     let vertical_fit = ((avail_h - 6.0 * gap) / 7.0).max(0.0);
-    // Below 54 px, reduce the floor to preserve all seven rows.
-    let max_side_h = vertical_fit.clamp(
-        HEATMAP_FIT_MIN_CELL_PX.min(vertical_fit),
-        HEATMAP_MAX_CELL_PX,
-    );
+    // Preserve all seven rows even when the shortest cards cannot fit the scrolling floor.
     let max_side_w = ((avail_w - (weeks - 1) as f32 * gap) / weeks as f32)
         .clamp(HEATMAP_HSCROLL_MIN_CELL_PX, HEATMAP_MAX_CELL_PX);
-    let mut side = max_side_h.min(max_side_w);
+    let mut side = vertical_fit.min(max_side_w);
     if 7.0 * side + 6.0 * gap > avail_h && side > 0.0 {
         side = side.next_down();
     }
@@ -4651,8 +4673,8 @@ fn paint_heatmap_header(
     );
     let pill_h = badge_g.size().y + 4.0;
     let badge_w = badge_g.size().x + 12.0;
-    let range_gap = 3.0;
-    let range_w = (available - 2.0 * range_gap).clamp(0.0, 102.0);
+    let range_gap = 2.0;
+    let range_w = available.min(106.0);
     let separate_row = (available < 180.0 && ui.available_height() >= 112.0)
         || (available < badge_w + range_w + 80.0 && ui.available_height() >= 164.0);
     let badge_fits = available >= badge_w + 56.0 + if separate_row { 0.0 } else { range_w };
@@ -4703,7 +4725,7 @@ fn paint_heatmap_header(
             palette.on_primary_container,
         );
     }
-    let range_height = 20.0;
+    let range_height = 24.0;
     let range_right = header.right() - edit_inset;
     let range_rect = if separate_row {
         ui.allocate_exact_size(vec2(width, range_height), Sense::hover()).0
@@ -4718,11 +4740,14 @@ fn paint_heatmap_header(
             vec2(option_w, range_height),
         );
         let selected = *range == value;
-        let response = ui.interact(
+        let mut response = ui.interact(
             rect,
             ui.id().with(("heatmap_range", index)),
             if edit_inset > 0.0 { Sense::hover() } else { Sense::click() },
         );
+        if edit_inset == 0.0 {
+            response = response.on_hover_cursor(CursorIcon::PointingHand);
+        }
         let (bg, fg) = if selected {
             (palette.secondary_container, palette.on_secondary_container)
         } else {
@@ -4730,62 +4755,18 @@ fn paint_heatmap_header(
         };
         let fill = mix_rgb(bg, fg, super::controls::m3e_state_layer_alpha(&response));
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 10.0, fill);
+        let cap = (range_height * 0.5) as u8;
+        let left = if selected || index == 0 { cap } else { 6 };
+        let right = if selected || index + 1 == HEATMAP_RANGES.len() { cap } else { 6 };
+        painter.rect_filled(
+            rect,
+            CornerRadius { nw: left, sw: left, ne: right, se: right },
+            fill,
+        );
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font_mono_bold(ui.ctx(), 10.5), fg);
         if response.clicked() {
             *range = value;
         }
-    }
-}
-
-fn paint_heatmap_insights<'a>(
-    ui: &Ui,
-    rect: Rect,
-    radius: f32,
-    palette: &M3ePalette,
-    lang: AppLanguage,
-    window: impl Iterator<Item = &'a DailyListeningStat>,
-) {
-    let mut total_seconds = 0_u64;
-    let mut active_days = 0;
-    let mut peak: Option<&DailyListeningStat> = None;
-    for day in window.filter(|day| day.play_seconds > 0) {
-        total_seconds = total_seconds.saturating_add(day.play_seconds);
-        active_days += 1;
-        if peak.is_none_or(|previous| {
-            (day.play_seconds, &day.date_ymd) > (previous.play_seconds, &previous.date_ymd)
-        }) {
-            peak = Some(day);
-        }
-    }
-    let elapsed = format_stat_duration_parts(total_seconds, lang)
-        .into_iter()
-        .map(|(number, unit)| format!("{number}{unit}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let peak_day = peak
-        .and_then(|day| day.date_ymd.get(5..))
-        .unwrap_or("—")
-        .to_owned();
-    let metrics = [
-        (crate::ui::i18n::tr(lang, "Đã nghe", "Listened"), elapsed),
-        (crate::ui::i18n::tr(lang, "Ngày nghe", "Active days"), active_days.to_string()),
-        (crate::ui::i18n::tr(lang, "Cao nhất", "Peak day"), peak_day),
-    ];
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let rounding = super::controls::concentric_corner_radius(radius, optical_safe_pad_x(radius));
-    painter.rect_filled(rect, rounding, palette.surface_container_high);
-    let content = rect.shrink2(vec2(8.0, 3.0));
-    let row_h = (content.height() / 3.0).min(24.0);
-    for (index, (label, value)) in metrics.into_iter().enumerate() {
-        let y = content.center().y + (index as f32 - 1.0) * row_h;
-        let value = painter.layout_no_wrap(value, font_semibold(ui.ctx(), 11.0), palette.on_surface);
-        let label = painter.layout_job(single_line_job(
-            label, font_medium(ui.ctx(), 10.5), palette.on_surface_variant,
-            (content.width() - value.size().x - 4.0).max(1.0),
-        ));
-        painter.galley(pos2(content.left(), y - label.size().y * 0.5), label, palette.on_surface_variant);
-        painter.galley(pos2(content.right() - value.size().x, y - value.size().y * 0.5), value, palette.on_surface);
     }
 }
 
@@ -4890,9 +4871,11 @@ fn render_heatmap_widget(
             let content_h = 7.0 * cell_size.y + 6.0 * cell_gap;
 
             let grid_top = avail_rect.top() + (avail_rect.height() - content_h).max(0.0) * 0.5;
-            let mut grid_left = avail_rect.left();
             let spare_w = avail_rect.width() - content_w;
-            if cell_size.y >= 10.0 && spare_w >= 24.0 {
+            let show_day_labels = cell_size.y >= 10.0 && spare_w >= 24.0;
+            let label_w = if show_day_labels { 20.0 } else { 0.0 };
+            let grid_left = avail_rect.left() + (spare_w - label_w).max(0.0) * 0.5 + label_w;
+            if show_day_labels {
                 let labels = match input.lang {
                     AppLanguage::Vi => ["CN", "T2", "T3", "T4", "T5", "T6", "T7"],
                     AppLanguage::En => ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"],
@@ -4900,31 +4883,13 @@ fn render_heatmap_widget(
                 for (row, label) in labels.into_iter().enumerate() {
                     let y = grid_top + row as f32 * (cell_size.y + cell_gap) + cell_size.y * 0.5;
                     ui.painter().text(
-                        pos2(grid_left + 8.0, y), egui::Align2::CENTER_CENTER,
+                        pos2(grid_left - 12.0, y), egui::Align2::CENTER_CENTER,
                         label, font_medium(ui.ctx(), 10.0), card_fg,
                     );
                 }
-                grid_left += 20.0;
             }
 
             let grid_right = (grid_left + content_w).min(avail_rect.right());
-            let insight_left = grid_right + 8.0;
-            let insight_w = avail_rect.right() - insight_left;
-            if insight_w >= 124.0 {
-                let first_date = offset_ymd(&today_str, -(today_idx as i64)).unwrap_or_else(|| today_str.clone());
-                let window = input.listening_stats.days.iter().filter(|day| {
-                    first_date <= day.date_ymd && day.date_ymd <= today_str
-                });
-                paint_heatmap_insights(
-                    ui,
-                    Rect::from_min_size(pos2(insight_left, grid_top), vec2(insight_w.min(208.0), content_h)),
-                    radius,
-                    palette,
-                    input.lang,
-                    window,
-                );
-            }
-
             let viewport = Rect::from_min_max(
                 pos2(grid_left, grid_top), pos2(grid_right, grid_top + content_h),
             );
@@ -4934,7 +4899,7 @@ fn render_heatmap_widget(
             grid_ui.set_clip_rect(viewport.intersect(ui.clip_rect()));
             grid_ui.spacing_mut().scroll.floating = true;
             egui::ScrollArea::horizontal()
-                .id_salt("bento_heatmap_hscroll")
+                .id_salt(("bento_heatmap_hscroll", weeks))
                 .stick_to_right(true)
                 .auto_shrink([false, false])
                 .max_width(viewport.width())
@@ -9141,6 +9106,49 @@ mod tests {
     }
 
     #[test]
+    fn recent_carousel_drag_is_one_to_one_and_only_flings_after_release() {
+        let mut bento = BentoState::default();
+        let dt = 1.0 / 60.0;
+        let max = 400.0;
+        for expected in [23.0, 46.0, 69.0] {
+            bento.drag_recent_carousel(-23.0, dt, 330.0, max);
+            assert!(!bento.step_recent_carousel(dt, max));
+            assert_eq!(bento.recent_scroll_offset, expected);
+            assert_eq!(bento.recent_scroll_vel, 0.0);
+        }
+        bento.finish_recent_carousel_drag(true);
+        assert!(bento.step_recent_carousel(dt, max));
+        assert!(bento.recent_scroll_offset > 69.0);
+        while bento.step_recent_carousel(dt, max) {}
+        let settled = bento.recent_scroll_offset;
+        assert!(!bento.step_recent_carousel(dt, max));
+        assert_eq!(bento.recent_scroll_offset, settled);
+        assert_eq!(bento.recent_scroll_vel, 0.0);
+    }
+
+    #[test]
+    fn recent_carousel_shift_wheel_and_horizontal_notches_ease_to_one_stride() {
+        let stride = 126.0;
+        let dt = 1.0 / 60.0;
+        let notch = -crate::ui::wheel::NOTCH_PX;
+        for (shift, scroll) in [(true, vec2(0.0, notch)), (false, vec2(notch, 0.0))] {
+            let mut bento = BentoState::default();
+            let mut input = egui::InputState::default();
+            input.modifiers.shift = shift;
+            input.smooth_scroll_delta = scroll;
+            let delta = take_recent_carousel_wheel(&mut input);
+            assert_eq!(input.smooth_scroll_delta, Vec2::ZERO);
+            bento.wheel_recent_carousel(delta, stride, 420.0, 500.0);
+            assert_eq!(bento.recent_scroll_offset, 0.0);
+            assert!(bento.step_recent_carousel(dt, 500.0));
+            assert!((0.0..60.0).contains(&bento.recent_scroll_offset));
+            while bento.step_recent_carousel(dt, 500.0) {}
+            assert!((0.8 * stride..=stride).contains(&bento.recent_scroll_offset));
+            assert!(!bento.step_recent_carousel(dt, 500.0));
+        }
+    }
+
+    #[test]
     fn recent_carousel_deduplicates_with_diversity_and_handles_scroll_settle() {
         let mut feed = HomeFeedState::default();
         for i in 0..24u64 {
@@ -9710,13 +9718,15 @@ mod tests {
                     Shape::Rect(rect) if rect.fill == Color32::WHITE && rect.rect.height() == QUEUE_ROW_H
                 )));
                 let caps: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
-                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 0.5 => Some(rect.rect),
+                    Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 3.5 => Some(rect.rect),
                     _ => None,
                 }).collect();
                 assert_eq!(caps.len(), if offset == 0.0 { 1 } else { 2 }, "{id}");
-                assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 0.5);
+                assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 2.0);
+                assert_eq!(caps.last().unwrap().top(), clip.bottom() - 1.5);
                 if offset > 0.0 {
-                    assert_eq!(caps[0].top(), clip.top() - 0.5);
+                    assert_eq!(caps[0].top(), clip.top() - 2.0);
+                    assert_eq!(caps[0].bottom(), clip.top() + 1.5);
                 }
             }
         }
@@ -10555,9 +10565,10 @@ mod tests {
         assert_eq!((bounds.min_w, bounds.min_h), (2, 2));
         for (range, expected_weeks) in [(HeatmapRange::W4, 4), (HeatmapRange::W8, 8), (HeatmapRange::W16, 16)] {
             let (cell, gap, weeks) = heatmap_grid_metrics(30.0, 54.0, range);
-            assert_eq!(cell, Vec2::splat(HEATMAP_FIT_MIN_CELL_PX));
+            assert!((5.0..=6.0).contains(&cell.x));
+            assert_eq!(cell.x, cell.y);
             assert_eq!(weeks, expected_weeks);
-            assert_eq!(7.0 * cell.y + 6.0 * gap, 54.0);
+            assert!((7.0 * cell.y + 6.0 * gap - 54.0).abs() < 0.001);
 
             let config = M3eConfig { heatmap_range: range, ..Default::default() };
             let saved = serde_json::to_string(&config).unwrap();
@@ -10568,6 +10579,50 @@ mod tests {
         let (cell, gap, weeks) = heatmap_grid_metrics(140.0, 180.0, HeatmapRange::W16);
         assert_eq!(cell, Vec2::splat(HEATMAP_HSCROLL_MIN_CELL_PX));
         assert!(weeks as f32 * cell.x + (weeks - 1) as f32 * gap > 140.0);
+        for (range, _) in HEATMAP_RANGES {
+            let (cell, gap, _) = heatmap_grid_metrics(900.0, 360.0, range);
+            assert_eq!(cell, Vec2::splat(24.0));
+            assert!((3.0..=5.0).contains(&gap));
+        }
+    }
+
+    #[test]
+    fn heatmap_connected_ranges_switch_without_moving_the_header() {
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, true,
+        );
+        let mut range = HeatmapRange::W16;
+        let mut frame = |events| {
+            let out = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_heatmap_header(
+                        ui, 440.0, 0.0, AppLanguage::En, 5, palette.on_surface, &palette, &mut range,
+                    );
+                });
+            });
+            let rects: Vec<_> = out.shapes.into_iter().filter_map(|entry| match entry.shape {
+                Shape::Rect(r) if r.rect.height() == 24.0 => Some((r.rect, r.corner_radius)),
+                _ => None,
+            }).collect();
+            (rects, range, out.platform_output.cursor_icon)
+        };
+        let (initial, _, _) = frame(Vec::new());
+        assert_eq!(initial.len(), 3);
+        assert!((initial[1].0.left() - initial[0].0.right() - 2.0).abs() < 0.001);
+        for (i, (expected, _)) in HEATMAP_RANGES.into_iter().enumerate() {
+            let pos = initial[i].0.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let (_, _, cursor) = frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert_eq!(cursor, CursorIcon::PointingHand);
+            let (_, selected, _) = frame(vec![button(false)]);
+            assert_eq!(selected, expected);
+            let (after, _, _) = frame(Vec::new());
+            assert!(after.iter().zip(&initial).all(|(now, initial)| now.0 == initial.0));
+            assert_eq!(after[i].1, CornerRadius::same(12));
+        }
     }
 
     #[test]
@@ -10811,7 +10866,7 @@ mod tests {
             M3eContrast::Standard,
             true,
         );
-        let mut cfg = M3eConfig::default();
+        let mut cfg = M3eConfig { heatmap_range: HeatmapRange::W4, ..Default::default() };
         let audio = sample_audio(false, false);
         let dsp = AudioDspConfig::default();
         let liked_ids = HashSet::new();
@@ -10870,6 +10925,10 @@ mod tests {
         };
 
         let idle_frame = run(None);
+        assert!(!idle_frame.shapes.iter().any(|entry| {
+            matches!(&entry.shape, Shape::Text(text)
+                if matches!(text.galley.job.text.as_str(), "Listened" | "Active days" | "Peak day"))
+        }));
         let (cell_rect, idle_fill) = idle_frame
             .shapes
             .iter()
@@ -10885,6 +10944,19 @@ mod tests {
                 _ => None,
             })
             .expect("heatmap cell rect");
+        // A wide card centers the cells and the weekday label column as a block.
+        let right = idle_frame.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Rect(r)
+                if zone.contains_rect(r.rect) && (r.rect.size() - cell_rect.size()).length() < 0.01 =>
+            {
+                Some(r.rect.right())
+            }
+            _ => None,
+        }).fold(cell_rect.right(), f32::max);
+        assert!(
+            ((cell_rect.left() - 20.0 + right) * 0.5 - zone.center().x).abs() < 0.5,
+            "cells from {} to {right} in {zone:?}", cell_rect.left(),
+        );
 
         let hover_frame = run(Some(cell_rect.center()));
         let mut saw_cell = false;
