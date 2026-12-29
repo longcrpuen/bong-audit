@@ -1042,6 +1042,17 @@ impl M3eShellState {
         ]
     }
 
+    fn sync_decor_morph_seed(&mut self, decor_seed: u64) -> bool {
+        let previous = self.decor_curr_seed.replace(decor_seed);
+        if let Some(previous) = previous.filter(|&seed| seed != decor_seed) {
+            self.decor_prev_seed = Some(previous);
+            self.decor_morph_spring.snap(0.0);
+            self.decor_morph_spring.set_target(1.0);
+            return true;
+        }
+        false
+    }
+
     pub fn render_frame(
         &mut self,
         ctx: &egui::Context,
@@ -1054,21 +1065,13 @@ impl M3eShellState {
         let now = Instant::now();
         self.last_frame_at = now;
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
-        let decor_seed = classic.appearance.m3e.block_decor_seed;
-        if self.decor_curr_seed != Some(decor_seed) {
-            if let Some(prev) = self.decor_curr_seed {
-                self.decor_prev_seed = Some(prev);
-                self.decor_morph_spring.snap(0.0);
-                self.decor_morph_spring.set_target(1.0);
-            }
-            self.decor_curr_seed = Some(decor_seed);
-        }
-        let decor_stepping = if ctx.output(|o| o.num_completed_passes == 0) {
+        self.sync_decor_morph_seed(classic.appearance.m3e.block_decor_seed);
+        let mut decor_repaint = if ctx.output(|o| o.num_completed_passes == 0) {
             self.decor_morph_spring.step(dt)
         } else {
             !self.decor_morph_spring.is_settled()
         };
-        if !decor_stepping && self.decor_morph_spring.value >= 0.999 {
+        if !decor_repaint && self.decor_morph_spring.value >= 0.999 {
             self.decor_prev_seed = None;
         }
 
@@ -1333,6 +1336,8 @@ impl M3eShellState {
             &mut config_changed,
             &mut out,
         );
+        // A Top Bar reroll starts at the old pose in this pass.
+        decor_repaint |= self.sync_decor_morph_seed(classic.appearance.m3e.block_decor_seed);
 
         // 5) Reserve space for the Playbar below the main content.
         // All 4 styles render ONCE after `FocusSheet` in `M3eLayer::Playbar`.
@@ -1586,6 +1591,8 @@ impl M3eShellState {
             focus_sheet_repaint = focus_out.needs_repaint;
             if let Some(updated_cfg) = focus_out.updated_m3e_config {
                 classic.appearance.m3e = updated_cfg;
+                decor_repaint |=
+                    self.sync_decor_morph_seed(classic.appearance.m3e.block_decor_seed);
                 config_changed = true;
             }
             if in_focus && self.focus_state.up_next_open != prev_focus_up_next {
@@ -1614,6 +1621,9 @@ impl M3eShellState {
             }
         }
 
+        if full_settings_out.is_some() {
+            decor_repaint |= self.sync_decor_morph_seed(classic.appearance.m3e.block_decor_seed);
+        }
         // Single unified Player Bar (`CleanDocked`, `ExpressiveDock`, `FloatingPill`, `SculptedWave`)
         // rendered strictly on `M3eLayer::Playbar` above `FocusSheet` across both Normal & Focus modes.
         let render_playbar = show_persistent_dock || vibe_attached_bar;
@@ -1811,7 +1821,9 @@ impl M3eShellState {
         classic.shelf_scroll_active = crate::ui::classic::shelf::is_active(ctx);
         classic.row_drag_active = crate::ui::row_drag::is_dragging(input.row_drag);
 
-        let decor_repaint = decor_stepping || decor_seed != classic.appearance.m3e.block_decor_seed;
+        // Studio's side drawer runs after both content and the Playbar have painted.
+        // Start its morph at the next pass, before either surface reads the new seed.
+        decor_repaint |= self.decor_curr_seed != Some(classic.appearance.m3e.block_decor_seed);
         if decor_repaint {
             ctx.request_repaint();
         }
@@ -14262,6 +14274,31 @@ mod tests {
             3,
             "all 3 right-wing buttons (Mini, Queue, Back-to-Vibe) must fit unclipped at 700px"
         );
+    }
+
+    #[test]
+    fn search_top_bar_randomize_starts_decor_morph_in_the_click_frame() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Search);
+        h.classic.appearance.m3e.sync_decor_random = true;
+        h.classic.appearance.m3e.block_decor_seed = 41;
+        h.classic.appearance.m3e.block_decor_level = bong::config::M3eBlockDecorLevel::Expressive;
+        h.search_state.results.top_track = Some(sample_track(808, "Top Hit Anthem"));
+        h.step(&ctx, screen, 0.02, Vec::new(), false);
+        let randomize = h.shell.last_randomize_btn_rect.unwrap().center();
+
+        h.click(&ctx, screen, randomize, 0.04);
+        assert_eq!(h.shell.destination, M3eDestination::Search);
+        assert_eq!(h.classic.appearance.m3e.block_decor_seed, 42);
+        assert_eq!(h.shell.decor_prev_seed, Some(41));
+        assert_eq!(h.shell.decor_curr_seed, Some(42));
+        assert_eq!(h.shell.decor_morph_spring.value, 0.0);
+        assert!(h.shell.needs_repaint());
+
+        h.step(&ctx, screen, 0.072, Vec::new(), false);
+        let morph_t = h.shell.decor_morph_spring.value;
+        assert!(0.0 < morph_t && morph_t < 1.0);
     }
 
     #[test]

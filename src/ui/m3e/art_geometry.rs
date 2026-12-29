@@ -147,7 +147,27 @@ fn clip_half_plane_tagged(
     }
 }
 
-fn emit_edge_skirt(mesh: &mut Mesh, a: Pos2, b: Pos2, fill: Color32, feather_width: f32) {
+/// Shorten an outward feather along its extrusion ray at the first clip edge it hits.
+fn clip_feather_point(inner: Pos2, outer: Pos2, clip_edges: &[(Pos2, Pos2)]) -> Pos2 {
+    let mut fraction = 1.0_f32;
+    for &(a, b) in clip_edges {
+        let end = cross(a, b, outer);
+        if end < 0.0 {
+            let start = cross(a, b, inner).max(0.0);
+            fraction = fraction.min(start / (start - end));
+        }
+    }
+    inner + (outer - inner) * fraction
+}
+
+fn emit_edge_skirt(
+    mesh: &mut Mesh,
+    a: Pos2,
+    b: Pos2,
+    fill: Color32,
+    feather_width: f32,
+    clip_edges: &[(Pos2, Pos2)],
+) {
     let edge = b - a;
     let len = edge.length();
     if !len.is_finite() || len <= 1e-4 {
@@ -158,19 +178,20 @@ fn emit_edge_skirt(mesh: &mut Mesh, a: Pos2, b: Pos2, fill: Color32, feather_wid
     let transparent = Color32::from_rgba_premultiplied(0, 0, 0, 0);
     let base = mesh.vertices.len() as u32;
     mesh.colored_vertex(a, fill);
-    mesh.colored_vertex(a + normal, transparent);
-    mesh.colored_vertex(b + normal, transparent);
+    mesh.colored_vertex(clip_feather_point(a, a + normal, clip_edges), transparent);
+    mesh.colored_vertex(clip_feather_point(b, b + normal, clip_edges), transparent);
     mesh.colored_vertex(b, fill);
     mesh.add_triangle(base, base + 1, base + 2);
     mesh.add_triangle(base, base + 2, base + 3);
 }
 
 /// Appends an outward miter-clamped anti-aliasing feathering skirt around a closed contour ring.
-pub(super) fn add_aa_fringe(
+fn add_aa_fringe(
     mesh: &mut Mesh,
     contour: &[Pos2],
     fill: Color32,
     feather_width: f32,
+    clip_edges: &[(Pos2, Pos2)],
 ) {
     if feather_width <= 0.0 || fill == Color32::TRANSPARENT || contour.len() < 3 {
         return;
@@ -217,7 +238,7 @@ pub(super) fn add_aa_fringe(
             let denom = dir.dot(n_next).max(0.5);
             dir * (feather_width / denom)
         };
-        outer.push(curr + offset);
+        outer.push(clip_feather_point(curr, curr + offset, clip_edges));
     }
 
     let transparent = Color32::from_rgba_premultiplied(0, 0, 0, 0);
@@ -238,7 +259,7 @@ pub(super) fn add_aa_fringe(
             mesh.add_triangle(vi, vi + 1, vj + 1);
             mesh.add_triangle(vi, vj + 1, vj);
         } else {
-            emit_edge_skirt(mesh, a_in, b_in, fill, feather_width);
+            emit_edge_skirt(mesh, a_in, b_in, fill, feather_width, clip_edges);
         }
     }
 }
@@ -387,7 +408,7 @@ impl Polygon {
             mesh.indices
                 .extend(self.triangles.iter().flatten().copied());
             let contour: Vec<Pos2> = self.contour.iter().map(|&i| points[i as usize]).collect();
-            add_aa_fringe(&mut mesh, &contour, fill, AA_FEATHER_PX);
+            add_aa_fringe(&mut mesh, &contour, fill, AA_FEATHER_PX, &[]);
             return mesh;
         }
 
@@ -435,10 +456,10 @@ impl Polygon {
         }
         let (rings, open) = chain_boundary_segments(&boundary_segments);
         for ring in rings {
-            add_aa_fringe(&mut mesh, &ring, fill, AA_FEATHER_PX);
+            add_aa_fringe(&mut mesh, &ring, fill, AA_FEATHER_PX, &edges);
         }
         for (a, b) in open {
-            emit_edge_skirt(&mut mesh, a, b, fill, AA_FEATHER_PX);
+            emit_edge_skirt(&mut mesh, a, b, fill, AA_FEATHER_PX, &edges);
         }
         mesh
     }

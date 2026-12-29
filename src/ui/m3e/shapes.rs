@@ -2731,8 +2731,8 @@ struct ClippedShapeCacheKey {
     off_y_q: i32,
     shape_w_q: i32,
     shape_h_q: i32,
-    card_w_q: i32,
-    card_h_q: i32,
+    clip_width_bits: u32,
+    clip_height_bits: u32,
     corners: [u8; 4],
     rot_q: i32,
 }
@@ -2794,7 +2794,6 @@ fn finalize_clipped_boundary(
     boundary: &[Pos2],
 ) -> ClippedMeshParts {
     let origin = clip_rect.min;
-    let feather_bounds = clip_rect.expand(0.5);
     let n = boundary.len();
     let star_shaped = n >= 3
         && (0..n).all(|i| {
@@ -2824,7 +2823,7 @@ fn finalize_clipped_boundary(
             out_n = norm_or_zero(p_curr - center);
         }
         let fp = clamp_inside_rounded_rect_per_corner(
-            feather_bounds,
+            clip_rect,
             corner_radius,
             p_curr + out_n * FEATHER_PX,
         );
@@ -2925,18 +2924,8 @@ fn build_clipped_mesh_geometry_from_polygon(
         [corner_radius.nw, corner_radius.ne, corner_radius.se, corner_radius.sw].map(f32::from),
     );
 
-    // Intersect solid triangles with the card, preserving concave and disconnected silhouettes.
-    let mut mesh = Polygon::new(boundary).mesh(|point| point, &clip, Color32::WHITE);
-    for vertex in &mut mesh.vertices {
-        if vertex.color == Color32::TRANSPARENT {
-            vertex.pos = clamp_inside_rounded_rect_per_corner(
-                local_clip.expand(0.5),
-                corner_radius,
-                vertex.pos,
-            );
-        }
-    }
-    mesh
+    // Clip the fill and fringe together, preserving concave and disconnected silhouettes.
+    Polygon::new(boundary).mesh(|point| point, &clip, Color32::WHITE)
 }
 
 fn build_clipped_mesh_geometry(
@@ -3024,8 +3013,9 @@ pub fn paint_rounded_clipped_shape_rotated(
         off_y_q: q_half(shape_rect.center().y - clip_rect.top()),
         shape_w_q: q_half(shape_rect.width()),
         shape_h_q: q_half(shape_rect.height()),
-        card_w_q: q_half(clip_rect.width()),
-        card_h_q: q_half(clip_rect.height()),
+        // A cache hit must use the same clip boundary, even after a fractional resize.
+        clip_width_bits: clip_rect.width().to_bits(),
+        clip_height_bits: clip_rect.height().to_bits(),
         corners: [
             corner_radius.nw,
             corner_radius.ne,
@@ -4477,6 +4467,57 @@ mod tests {
                 (sum_area - expected).abs() < 1e-3,
                 "{kind:?} triangulated area {sum_area} != polygon area {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn rotated_block_decor_fill_and_feather_stay_inside_rounded_clip() {
+        let ctx = egui::Context::default();
+        let rounding = CornerRadius {
+            nw: 12,
+            ne: 20,
+            se: 28,
+            sw: 16,
+        };
+        let kind = M3eShapeKind::Heart;
+        let shape = Rect::from_center_size(pos2(206.0, 110.0), Vec2::splat(80.0));
+
+        for trim in [0.0, 0.2] {
+            let card = Rect::from_min_size(pos2(40.0, 30.0), vec2(180.0 - trim, 90.0 - trim));
+            let clip = card.shrink(0.5);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                paint_rounded_clipped_shape_rotated(
+                    &painter,
+                    shape,
+                    kind,
+                    0.35,
+                    card,
+                    rounding,
+                    Color32::WHITE,
+                );
+                paint_rounded_clipped_polygon_rotated(
+                    &painter,
+                    shape,
+                    kind.polygon(),
+                    0.35,
+                    card,
+                    rounding,
+                    Color32::WHITE,
+                );
+            });
+            assert_eq!(out.shapes.len(), 2);
+            for entry in &out.shapes {
+                let Shape::Mesh(mesh) = &entry.shape else {
+                    panic!("expected a clipped decor mesh");
+                };
+                assert!(mesh.is_valid() && !mesh.indices.is_empty());
+                assert!(mesh.vertices.iter().any(|v| v.color == Color32::TRANSPARENT));
+                for v in &mesh.vertices {
+                    let sdf = rounded_rect_sdf_per_corner(clip, rounding, v.pos);
+                    assert!(sdf <= 1e-3, "decor vertex outside rounded clip: {v:?}, {sdf}");
+                }
+            }
         }
     }
 

@@ -858,15 +858,16 @@ mod tests {
                 panic!("expected Mesh for {kind:?}");
             };
             assert!(mesh.is_valid() && !mesh.indices.is_empty());
+            assert!(mesh.vertices.iter().any(|v| v.color == Color32::TRANSPARENT));
             let mut right_bleed = false;
             let mut bottom_bleed = false;
             for v in &mesh.vertices {
                 assert!(v.pos.is_finite());
                 assert!(v.pos.y >= tile.top() + tile.height() * 0.18);
                 assert!(v.pos.x >= tile.left() + tile.width() * 0.56);
+                let sdf = rounded_rect_sdf_per_corner(tile, tile_r, v.pos);
+                assert!(sdf <= 1e-3, "{kind:?} vertex outside rounded rect: {sdf}");
                 if v.color != Color32::TRANSPARENT {
-                    let sdf = rounded_rect_sdf_per_corner(tile, tile_r, v.pos);
-                    assert!(sdf <= 0.1, "{kind:?} vertex outside rounded rect: {sdf}");
                     right_bleed |= (v.pos.x - tile.right()).abs() < 0.05;
                     bottom_bleed |= (v.pos.y - tile.bottom()).abs() < 0.05;
                 }
