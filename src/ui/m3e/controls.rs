@@ -1958,8 +1958,11 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
         return (None, false);
     }
     let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
+    state.ensure_synced(&selected, motion);
+    let prev_pressed = state.last_pressed.clone();
     let dt = ui.input(|i| i.stable_dt);
-    let needs_repaint = state.step(&[], &selected, motion, dt);
+    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
+    let mut now_pressed = vec![false; options.len()];
 
     let font = font_medium(ui.ctx(), 12.5);
     let mut chosen = None;
@@ -1997,23 +2000,22 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
                 let w = widths[i];
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                now_pressed[i] = resp.is_pointer_button_down_on();
                 if resp.clicked() {
                     chosen = Some(*val);
                 }
                 if ui.is_rect_visible(rect) {
                     let t = state.select_springs[i].value.clamp(0.0, 1.0);
-                    let inner = corner_u8(egui::lerp(INNER_R..=h * 0.5, t)).nw;
+                    let t_press = state.press_springs[i].value.clamp(0.0, 1.0);
+                    let inner = corner_u8(egui::lerp(INNER_R..=h * 0.5, t.max(t_press * 0.72))).nw;
                     let full = corner_u8(h * 0.5).nw;
                     let (left, right) = (
                         if i == row.start { full } else { inner },
                         if i + 1 == row.end { full } else { inner },
                     );
                     let radius = CornerRadius { nw: left, sw: left, ne: right, se: right };
-                    let (bg, fg) = if selected[i] {
-                        (palette.primary, palette.on_primary)
-                    } else {
-                        (palette.surface_container_high, palette.on_surface)
-                    };
+                    let bg = mix_rgb(palette.surface_container_high, palette.primary, t);
+                    let fg = mix_rgb(palette.on_surface, palette.on_primary, t);
                     ui.painter().rect_filled(
                         rect, radius, mix_rgb(bg, fg, m3e_state_layer_alpha(&resp)),
                     );
@@ -2024,6 +2026,10 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
         }
     });
 
+    if now_pressed != state.last_pressed {
+        state.last_pressed = now_pressed;
+        needs_repaint = true;
+    }
     (chosen, needs_repaint)
 }
 
@@ -2405,17 +2411,14 @@ pub struct VolumeSliderLayout {
 pub fn compute_volume_slider_layout(avail_w: f32, _max_pct_w: f32) -> Option<VolumeSliderLayout> {
     const SPEAKER_W: f32 = 36.0;
     const GAP: f32 = 6.0;
-    const MIN_BAR_NO_PCT: f32 = 36.0;
-    // Fixed track width: toggling the Queue drawer never stretches the bar.
-    const MAX_BAR: f32 = 80.0;
+    // Strict constant track width: Queue drawer animation never changes the bar.
+    const BAR: f32 = 64.0;
 
     let avail = avail_w.max(0.0);
-    let overhead_no_pct = SPEAKER_W + GAP;
-    if avail >= overhead_no_pct + MIN_BAR_NO_PCT {
-        let bar_w = (avail - overhead_no_pct).clamp(MIN_BAR_NO_PCT, MAX_BAR);
+    if avail >= SPEAKER_W + GAP + BAR {
         return Some(VolumeSliderLayout {
-            total_w: overhead_no_pct + bar_w,
-            bar_w,
+            total_w: SPEAKER_W + GAP + BAR,
+            bar_w: BAR,
             show_pct: false,
         });
     }
@@ -2498,6 +2501,7 @@ fn render_volume_slider_inner(
         .layout_no_wrap(pct_text.clone(), pct_font, palette.on_surface_variant);
     let gap = 6.0;
     let mut full_rect = Rect::NOTHING;
+    let mut tip_anchor = Rect::NOTHING;
     let mut hovered_or_dragged = false;
 
     let inner = ui.allocate_ui_with_layout(
@@ -2558,6 +2562,11 @@ fn render_volume_slider_inner(
                         Rect::from_center_size(track_hit.center(), vec2(track_hit.width(), 7.0));
                     let hx = (bar_rect.left() + bar_rect.width() * vol)
                         .clamp(bar_rect.left() + HANDLE_W * 0.5, bar_rect.right() - HANDLE_W * 0.5);
+                    // Tooltip sits centered over the thumb, not the speaker+track union.
+                    tip_anchor = Rect::from_center_size(
+                        pos2(hx, track_hit.center().y),
+                        vec2(HANDLE_W, HANDLE_H),
+                    );
                     let cut = HANDLE_W * 0.5 + TRACK_GAP;
                     let (cy0, cy1) = (bar_rect.top(), bar_rect.bottom());
                     let active = Rect::from_min_max(pos2(bar_rect.left(), cy0), pos2(hx - cut, cy1));
@@ -2620,7 +2629,8 @@ fn render_volume_slider_inner(
     ui.ctx()
         .data_mut(|d| d.insert_temp(badge_id, (vol, wheel_until)));
     if !layout.show_pct && (hovered_or_dragged || now < wheel_until) {
-        m3e_upward_tooltip_styled(ui.ctx(), allocated, &pct_text, palette, true);
+        let anchor = if tip_anchor.is_positive() { tip_anchor } else { allocated };
+        m3e_upward_tooltip_styled(ui.ctx(), anchor, &pct_text, palette, true);
         if now < wheel_until && !hovered_or_dragged {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64((wheel_until - now).max(0.016)));
@@ -3203,7 +3213,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.add_space(200.0);
-                        let (_, rect) = m3e_pill_volume_slider_fit(ui, 0.72, &palette, 92.0, None);
+                        let (_, rect) = m3e_pill_volume_slider_fit(ui, 0.72, &palette, 140.0, None);
                         r = rect;
                     });
                 },
@@ -3216,6 +3226,13 @@ mod tests {
             matches!(&cs.shape, Shape::Text(t) if t.galley.text() == "72%" && t.pos.y < vol_rect.top())
         });
         assert!(has_badge, "hovered volume slider must render 72% floating badge above slider");
+        // Tooltip is centered on the thumb (past the 36+6 speaker), not the speaker+track union.
+        let thumb_x = vol_rect.left() + 42.0 + 64.0 * 0.72;
+        let badge_x = out.shapes.iter().find_map(|cs| match &cs.shape {
+            Shape::Text(t) if t.galley.text() == "72%" => Some(t.pos.x + t.galley.size().x * 0.5),
+            _ => None,
+        }).unwrap();
+        assert!((badge_x - thumb_x).abs() < 3.0, "badge x {badge_x} vs thumb {thumb_x}");
         assert!(
             !first.shapes.iter().any(|cs| matches!(&cs.shape, Shape::Text(t) if t.galley.text() == "72%")),
             "idle volume slider must not paint an inline % readout"
@@ -3234,19 +3251,20 @@ mod tests {
                 );
             }
         }
-        // Tight width shrinks the bar but keeps it unclipped.
+        // Below speaker + 64px bar the track hides; the bar never shrinks.
         let tight = compute_volume_slider_layout(100.0, max_pct_w).unwrap();
         assert!(!tight.show_pct);
-        assert!(tight.bar_w >= 36.0);
+        assert_eq!(tight.bar_w, 0.0);
         // Ultra-tight width collapses to speaker mute toggle only.
         let tiny = compute_volume_slider_layout(40.0, max_pct_w).unwrap();
         assert!(!tiny.show_pct);
         assert_eq!(tiny.bar_w, 0.0);
-        // Any wide width yields the same fixed 80px bar and never an inline `%`.
-        for avail in [140.0, 220.0, 400.0] {
+        // Any width >= 106 (Queue open or closed) yields the same 64px bar.
+        for avail in [106.0, 140.0, 220.0, 400.0] {
             let wide = compute_volume_slider_layout(avail, max_pct_w).unwrap();
             assert!(!wide.show_pct);
-            assert_eq!(wide.bar_w, 80.0);
+            assert_eq!(wide.bar_w, 64.0);
+            assert_eq!(wide.total_w, 106.0);
         }
     }
 
@@ -3912,7 +3930,9 @@ mod tests {
             for _ in 0..120 {
                 let (buttons, moving) = render(1);
                 assert!(buttons.iter().zip(&initial).all(|(current, original)| current.0 == original.0));
-                saw_intermediate |= (6..full).contains(&buttons[1].1);
+                saw_intermediate |= (6..full).contains(&buttons[1].1)
+                    && buttons[1].2 != palette.primary
+                    && buttons[1].2 != palette.surface_container_high;
                 if !moving {
                     break;
                 }

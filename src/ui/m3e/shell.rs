@@ -51,6 +51,7 @@ use crate::ui::m3e::controls::{
     m3e_nav_pill_tab_label, m3e_nav_pill_tab_width, m3e_pill_action_button,
     m3e_pill_volume_slider_fit, m3e_seekbar_with_timestamps, m3e_squircle_icon_button,
     m3e_filter_chips, m3e_state_layer_alpha, m3e_stationary_pill_tabs,
+    m3e_connected_button_group,
     m3e_vertical_scroll,
 };
 use crate::ui::m3e::focus::{
@@ -6276,12 +6277,12 @@ fn render_explore_tab(
                             i18n::chart_kind_label(lang, ChartKind::Trending),
                         ),
                     ];
-                    let (picked_kind, kind_rep) = m3e_stationary_pill_tabs(
+                    let (picked_kind, kind_rep) = m3e_connected_button_group(
                         ui,
                         "m3e_explore_kind_group",
                         &kind_opts,
                         input.explore_state.kind,
-                        36.0,
+                        40.0,
                         palette,
                         motion,
                         kind_group,

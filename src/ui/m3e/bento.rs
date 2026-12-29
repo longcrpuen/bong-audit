@@ -4627,9 +4627,9 @@ fn format_stat_duration_parts(secs: u64, lang: AppLanguage) -> Vec<(String, &'st
     }
 }
 
-const HEATMAP_FIXED_CELL_PX: f32 = 11.0;
-const HEATMAP_FIXED_GAP_PX: f32 = 3.0;
-const HEATMAP_FIXED_RADIUS: u8 = 3;
+const HEATMAP_FIXED_CELL_PX: f32 = 16.0;
+const HEATMAP_FIXED_GAP_PX: f32 = 4.0;
+const HEATMAP_FIXED_RADIUS: u8 = 4;
 const HEATMAP_WEEKS: usize = 10;
 const HEATMAP_DAYS_PER_WEEK: usize = 7;
 
@@ -10465,16 +10465,24 @@ mod tests {
             let cells: Vec<_> = heatmap_cells(avail).collect();
             assert_eq!(cells.len(), 70);
             let grid = cells[0].union(cells[69]);
-            assert_eq!(grid.size(), vec2(137.0, 95.0));
+            assert_eq!(grid.size(), vec2(196.0, 136.0));
             assert_eq!(grid.center(), avail.center());
             for (index, cell) in cells.iter().enumerate() {
-                assert_eq!(cell.size(), vec2(11.0, 11.0));
+                assert_eq!(cell.size(), vec2(16.0, 16.0));
                 assert_eq!(
                     cell.min - grid.min,
-                    vec2((index / 7) as f32 * 14.0, (index % 7) as f32 * 14.0),
+                    vec2((index / 7) as f32 * 20.0, (index % 7) as f32 * 20.0),
                 );
             }
         }
+    }
+
+    #[test]
+    fn heatmap_widget_is_at_least_two_rows_and_saved_one_row_layouts_clamp_up() {
+        assert!(widget_bounds(WIDGET_HEATMAP).min_h >= 2);
+        assert_eq!(default_widget_size(WIDGET_HEATMAP).1, 2);
+        let clamped = clamp_placement(&placement(WIDGET_HEATMAP, 0, 0, 6, 1));
+        assert_eq!(clamped.h, 2);
     }
 
     #[test]
@@ -10776,8 +10784,8 @@ mod tests {
             .filter_map(|cs| match &cs.shape {
                 Shape::Rect(rs)
                     if zone.contains_rect(rs.rect)
-                        && rs.rect.size() == vec2(11.0, 11.0)
-                        && rs.corner_radius == CornerRadius::same(3) =>
+                        && rs.rect.size() == vec2(16.0, 16.0)
+                        && rs.corner_radius == CornerRadius::same(4) =>
                 {
                     Some((rs.rect, rs.fill))
                 }
@@ -10787,7 +10795,7 @@ mod tests {
         assert_eq!(cells.len(), 70);
         let (cell_rect, idle_fill) = cells[0];
         let grid = cell_rect.union(cells[69].0);
-        assert_eq!(grid.size(), vec2(137.0, 95.0));
+        assert_eq!(grid.size(), vec2(196.0, 136.0));
         assert_eq!(grid.center().x, zone.center().x);
 
         let hover_frame = run(Some(cell_rect.center()));
