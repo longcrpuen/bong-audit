@@ -13466,11 +13466,11 @@ mod tests {
         let pal = *h.shell.palette_cache.current();
         let fades = |frame: &egui::FullOutput| {
             frame.shapes.iter().filter_map(|entry| match &entry.shape {
-                Shape::Mesh(mesh) if mesh.vertices.len() == 12
+                Shape::Mesh(mesh) if mesh.vertices.len() == 14
                     && mesh.vertices[0].color == pal.surface_container_low
-                    && mesh.vertices[10].color == Color32::TRANSPARENT =>
+                    && mesh.vertices[12].color == Color32::TRANSPARENT =>
                 {
-                    let dy = mesh.vertices[10].pos.y - mesh.vertices[0].pos.y;
+                    let dy = mesh.vertices[12].pos.y - mesh.vertices[2].pos.y;
                     assert_eq!(dy.abs() + 4.0, STUDIO_EDGE_FADE_H);
                     Some(dy > 0.0)
                 }
@@ -13840,13 +13840,13 @@ mod tests {
             assert_eq!(bar.center().x, screen.center().x);
             let background = h.shell.palette_cache.current().surface_container_low;
             let bottom_fades: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
-                Shape::Mesh(mesh) if mesh.vertices.len() == 12
+                Shape::Mesh(mesh) if mesh.vertices.len() == 14
                     && mesh.vertices[0].color == background
-                    && mesh.vertices[10].color == Color32::TRANSPARENT
+                    && mesh.vertices[12].color == Color32::TRANSPARENT
                     && drawer.contains_rect(mesh.calc_bounds())
-                    && mesh.vertices[0].pos.y > mesh.vertices[10].pos.y =>
+                    && mesh.vertices[2].pos.y > mesh.vertices[12].pos.y =>
                 {
-                    Some((mesh.vertices[0].pos.y, mesh.vertices[10].pos.y))
+                    Some((mesh.vertices[2].pos.y, mesh.vertices[12].pos.y))
                 }
                 _ => None,
             }).collect();
@@ -13899,14 +13899,14 @@ mod tests {
         assert_eq!(paints.len(), 6);
         assert_eq!(paints, [255; 6]);
         let fades: Vec<_> = frame.shapes.iter().filter_map(|entry| match &entry.shape {
-            Shape::Mesh(mesh) if mesh.vertices.len() == 12 => Some(mesh),
+            Shape::Mesh(mesh) if mesh.vertices.len() == 14 => Some(mesh),
             _ => None,
         }).collect();
         let [fade] = fades.as_slice() else { panic!("expected one bottom gradient for CleanDocked") };
-        assert!((fade.vertices[0].pos.y - (bottom - 4.0)).abs() < 0.01);
-        assert!((fade.vertices[10].pos.y - (bottom - 30.0)).abs() < 0.01);
+        assert!((fade.vertices[2].pos.y - (bottom - 4.0)).abs() < 0.01);
+        assert!((fade.vertices[12].pos.y - (bottom - 30.0)).abs() < 0.01);
         assert_eq!(fade.vertices[0].color, Color32::BLACK);
-        assert_eq!(fade.vertices[10].color, Color32::TRANSPARENT);
+        assert_eq!(fade.vertices[12].color, Color32::TRANSPARENT);
 
         // Floating styles run full-bleed with ZERO bottom opaque fade mesh.
         let floating = M3ePlayerBarStyle::FloatingPill;
@@ -13920,7 +13920,7 @@ mod tests {
             });
         });
         let float_fades = float_frame.shapes.iter().filter(|entry| matches!(
-            &entry.shape, Shape::Mesh(mesh) if mesh.vertices.len() == 12
+            &entry.shape, Shape::Mesh(mesh) if mesh.vertices.len() == 14
         )).count();
         assert_eq!(float_fades, 0, "floating playbar must emit zero bottom fade strip");
     }

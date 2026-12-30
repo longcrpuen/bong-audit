@@ -2118,7 +2118,7 @@ mod tests {
         let expected_fade = unorm_tint(palette.surface_container_low, panel_alpha);
         let fade_mesh = out.shapes.iter().rev().find_map(|cs| match &cs.shape {
             egui::Shape::Mesh(m)
-                if m.vertices.len() == 12 && m.vertices[10].color == Color32::TRANSPARENT =>
+                if m.vertices.len() == 14 && m.vertices[12].color == Color32::TRANSPARENT =>
             {
                 Some(m)
             }
@@ -2126,7 +2126,7 @@ mod tests {
         });
         let mesh = fade_mesh.expect("Focus queue must paint edge fade when 0 < panel_alpha < 1");
         assert_eq!(mesh.vertices[0].color, expected_fade);
-        assert_eq!(mesh.vertices[10].color, Color32::TRANSPARENT);
+        assert_eq!(mesh.vertices[12].color, Color32::TRANSPARENT);
     }
 
     #[test]

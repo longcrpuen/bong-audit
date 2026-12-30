@@ -5980,10 +5980,10 @@ mod tests {
             );
 
             assert!(!frame.shapes.iter().any(|entry| matches!(&entry.shape,
-                Shape::Mesh(mesh) if mesh.vertices.len() == 12 && mesh.indices.len() == 30
+                Shape::Mesh(mesh) if mesh.vertices.len() == 14 && mesh.indices.len() == 36
                     && mesh.vertices[0].color == palette.surface_container_low
-                    && mesh.vertices[10].color == Color32::TRANSPARENT
-                    && mesh.vertices[10].pos.y > mesh.vertices[0].pos.y
+                    && mesh.vertices[12].color == Color32::TRANSPARENT
+                    && mesh.vertices[12].pos.y > mesh.vertices[2].pos.y
             )), "Studio must have no top fade at the initial scroll position");
             let strategy_title = tr(lang, "Chiến lược màu Bento", "Bento Color Strategy");
             let strategy_top = frame.shapes.iter().find_map(|entry| match &entry.shape {
@@ -6093,9 +6093,9 @@ mod tests {
             });
         });
         let fades = frame.shapes.iter().filter(|entry| matches!(&entry.shape, Shape::Mesh(mesh)
-                if mesh.vertices.len() == 12
-                    && mesh.vertices[10].color == Color32::TRANSPARENT
-                    && (mesh.vertices[0].pos.y - mesh.vertices[10].pos.y + 4.0 - 24.0).abs() < 0.01
+                if mesh.vertices.len() == 14
+                    && mesh.vertices[12].color == Color32::TRANSPARENT
+                    && (mesh.vertices[2].pos.y - mesh.vertices[12].pos.y + 4.0 - 24.0).abs() < 0.01
         )).collect::<Vec<_>>();
         // Only the nav rail fade remains; the content pane paints none (Studio drawer is separate).
         assert_eq!(fades.len(), 1);
@@ -6158,12 +6158,12 @@ mod tests {
             .iter()
             .find_map(|cs| match &cs.shape {
                 Shape::Mesh(mesh)
-                    if mesh.vertices.len() == 12
+                    if mesh.vertices.len() == 14
                         && mesh.vertices[0].color == palette.surface_container_low
-                        && mesh.vertices[10].color == Color32::TRANSPARENT
-                        && mesh.vertices[0].pos.y > mesh.vertices[10].pos.y =>
+                        && mesh.vertices[12].color == Color32::TRANSPARENT
+                        && mesh.vertices[2].pos.y > mesh.vertices[12].pos.y =>
                 {
-                    Some((mesh.vertices[0].pos, mesh.vertices[10].pos))
+                    Some((mesh.vertices[2].pos, mesh.vertices[12].pos))
                 }
                 _ => None,
             })

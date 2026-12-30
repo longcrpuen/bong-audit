@@ -9582,7 +9582,7 @@ mod tests {
         );
         let has_edge_fade_mesh = out.shapes.iter().any(|cs| match &cs.shape {
             egui::Shape::Mesh(m) => {
-                m.vertices.len() == 12
+                m.vertices.len() == 14
                     && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT)
                     && m.vertices.iter().any(|v| v.color.a() == 255)
             }
@@ -9661,13 +9661,17 @@ mod tests {
                     Shape::Rect(rect) if rect.fill == card_fill && rect.rect.height() == 6.0 => Some(rect.rect),
                     _ => None,
                 }).collect();
-                assert_eq!(caps.len(), if offset == 0.0 { 1 } else { 2 }, "{id}");
-                assert_eq!(caps.last().unwrap().bottom(), clip.bottom() + 2.0);
-                assert_eq!(caps.last().unwrap().top(), clip.bottom() - 4.0);
-                if offset > 0.0 {
-                    assert_eq!(caps[0].top(), clip.top() - 2.0);
-                    assert_eq!(caps[0].bottom(), clip.top() + 4.0);
-                }
+                assert_eq!(caps.len(), 1, "{id}");
+                assert_eq!(caps[0].bottom(), clip.bottom() + 2.0);
+                assert_eq!(caps[0].top(), clip.bottom() - 4.0);
+                let has_top_fade = frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::Mesh(mesh) if mesh.vertices.len() == 14
+                        && mesh.vertices[0].color == card_fill
+                        && mesh.vertices[0].pos.y == clip.top() - 2.0
+                        && mesh.vertices[2].pos.y == clip.top() + 4.0
+                        && mesh.vertices[12].color == Color32::TRANSPARENT
+                ));
+                assert_eq!(has_top_fade, offset > 0.0, "{id}");
             }
         }
     }
