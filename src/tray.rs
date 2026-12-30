@@ -160,6 +160,79 @@ pub fn build_tray_menu_labels(state: &TrayState) -> TrayMenuLabels {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayRegistrationState {
+    /// Initial `NIM_ADD` failed or Explorer restarted; subclass stays active waiting for `TaskbarCreated`.
+    AwaitingTaskbar,
+    /// Icon is currently registered with the Windows Shell notification area.
+    Registered,
+    /// Permanently torn down (`WM_NCDESTROY` or `Drop`).
+    Destroyed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayTooltipOp {
+    /// Icon is registered; issue `NIM_MODIFY` (with one `NIM_ADD` fallback if Shell dropped it).
+    Modify,
+    /// Icon is unregistered or torn down; only cache the latest tooltip for future `TaskbarCreated`.
+    CacheOnly,
+}
+
+impl TrayRegistrationState {
+    pub(crate) fn from_initial_add(add_succeeded: bool) -> Self {
+        if add_succeeded {
+            Self::Registered
+        } else {
+            Self::AwaitingTaskbar
+        }
+    }
+
+    pub(crate) fn should_keep_subclass(self) -> bool {
+        !matches!(self, Self::Destroyed)
+    }
+
+    pub(crate) fn on_taskbar_created(self, readd_succeeded: bool) -> Self {
+        if matches!(self, Self::Destroyed) {
+            return Self::Destroyed;
+        }
+        if readd_succeeded {
+            Self::Registered
+        } else {
+            Self::AwaitingTaskbar
+        }
+    }
+
+    pub(crate) fn tooltip_op(self) -> TrayTooltipOp {
+        match self {
+            Self::Registered => TrayTooltipOp::Modify,
+            Self::AwaitingTaskbar | Self::Destroyed => TrayTooltipOp::CacheOnly,
+        }
+    }
+
+    pub(crate) fn on_modify_result(
+        self,
+        modify_succeeded: bool,
+        fallback_add_succeeded: bool,
+    ) -> Self {
+        if matches!(self, Self::Destroyed) {
+            return Self::Destroyed;
+        }
+        if modify_succeeded || fallback_add_succeeded {
+            Self::Registered
+        } else {
+            Self::AwaitingTaskbar
+        }
+    }
+
+    pub(crate) fn needs_delete_on_teardown(self) -> bool {
+        matches!(self, Self::Registered)
+    }
+
+    pub(crate) fn on_destroy(self) -> Self {
+        Self::Destroyed
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::{Cell, RefCell};
@@ -187,13 +260,13 @@ mod imp {
 
     use super::{
         CMD_NEXT, CMD_PLAY_PAUSE, CMD_PREV, CMD_QUIT, CMD_TOGGLE_MINI, CMD_TOGGLE_SHOW, TrayCmd,
-        TrayState, build_tray_menu_labels, encode_tray_tip_utf16, format_tray_tooltip,
-        map_menu_cmd_id,
+        TrayRegistrationState, TrayState, TrayTooltipOp, build_tray_menu_labels,
+        encode_tray_tip_utf16, format_tray_tooltip, map_menu_cmd_id,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 0x42;
     const TRAY_UID: u32 = 1;
-    /// Distinct from `ThumbBarHandle` (`0x626F_7462`).
+    /// Distinct from `ThumbBarHandle` (`0x626F_7462`) and `FramelessWindowHandle` (`0x626F_7766`).
     const TRAY_SUBCLASS_ID: usize = 0x626F_7472;
 
     struct Hook {
@@ -202,7 +275,7 @@ mod imp {
         hicon: HICON,
         state: Rc<RefCell<TrayState>>,
         last_tip: Rc<RefCell<String>>,
-        removed: Rc<Cell<bool>>,
+        reg_state: Rc<Cell<TrayRegistrationState>>,
         detached: Rc<Cell<bool>>,
     }
 
@@ -211,7 +284,7 @@ mod imp {
         hicon: HICON,
         state: Rc<RefCell<TrayState>>,
         last_tip: Rc<RefCell<String>>,
-        removed: Rc<Cell<bool>>,
+        reg_state: Rc<Cell<TrayRegistrationState>>,
         detached: Rc<Cell<bool>>,
         hook_ptr: *mut Hook,
     }
@@ -229,21 +302,21 @@ mod imp {
         }
     }
 
-    fn delete_tray_icon(hwnd: HWND, removed: &Cell<bool>) {
-        if removed.get() {
-            return;
+    fn delete_tray_icon(hwnd: HWND, reg_state: &Cell<TrayRegistrationState>) {
+        let cur = reg_state.get();
+        if cur.needs_delete_on_teardown() {
+            let nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                ..Default::default()
+            };
+            // SAFETY: `nid` identifies our registered tray icon on `hwnd`.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
         }
-        let nid = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: TRAY_UID,
-            ..Default::default()
-        };
-        // SAFETY: `nid` identifies our registered tray icon on `hwnd`.
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
-        removed.set(true);
+        reg_state.set(cur.on_destroy());
     }
 
     fn utf16_nul(s: &str) -> Vec<u16> {
@@ -333,7 +406,7 @@ mod imp {
     ) -> LRESULT {
         let hook = unsafe { &*(data as *const Hook) };
         if msg == WM_NCDESTROY {
-            delete_tray_icon(hwnd, &hook.removed);
+            delete_tray_icon(hwnd, &hook.reg_state);
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(tray_subclass), TRAY_SUBCLASS_ID) };
             hook.detached.set(true);
             return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
@@ -346,9 +419,13 @@ mod imp {
                 .map(|s| s.clone())
                 .unwrap_or_else(|_| "Bông".to_string());
             let nid = make_nid(hwnd, hook.hicon, &tip);
-            // SAFETY: Explorer restarted and broadcast `TaskbarCreated`; re-register our icon.
-            if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
-                hook.removed.set(false);
+            // SAFETY: Explorer restarted (or became ready after startup) and broadcast `TaskbarCreated`.
+            let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+            let prev = hook.reg_state.get();
+            let next = prev.on_taskbar_created(added);
+            hook.reg_state.set(next);
+            if !added {
+                tracing::warn!("Shell_NotifyIconW(NIM_ADD) on TaskbarCreated failed; awaiting next broadcast");
             }
             return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
         }
@@ -399,10 +476,12 @@ mod imp {
                     initial.track_artist.as_deref(),
                 );
                 let nid = make_nid(hwnd, hicon, &tip);
-                if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                    tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed");
-                    let _ = DestroyIcon(hicon);
-                    return None;
+                let initial_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                let initial_reg = TrayRegistrationState::from_initial_add(initial_added);
+                if !initial_added {
+                    tracing::warn!(
+                        "Shell_NotifyIconW(NIM_ADD) failed; keeping TaskbarCreated subclass active for automatic recovery"
+                    );
                 }
 
                 let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -417,7 +496,7 @@ mod imp {
 
                 let state = Rc::new(RefCell::new(initial));
                 let last_tip = Rc::new(RefCell::new(tip));
-                let removed = Rc::new(Cell::new(false));
+                let reg_state = Rc::new(Cell::new(initial_reg));
                 let detached = Rc::new(Cell::new(false));
                 let hook_ptr = Box::into_raw(Box::new(Hook {
                     on_cmd,
@@ -425,15 +504,21 @@ mod imp {
                     hicon,
                     state: Rc::clone(&state),
                     last_tip: Rc::clone(&last_tip),
-                    removed: Rc::clone(&removed),
+                    reg_state: Rc::clone(&reg_state),
                     detached: Rc::clone(&detached),
                 }));
 
-                if !SetWindowSubclass(hwnd, Some(tray_subclass), TRAY_SUBCLASS_ID, hook_ptr as usize)
+                if !initial_reg.should_keep_subclass()
+                    || !SetWindowSubclass(
+                        hwnd,
+                        Some(tray_subclass),
+                        TRAY_SUBCLASS_ID,
+                        hook_ptr as usize,
+                    )
                     .as_bool()
                 {
                     tracing::warn!("SetWindowSubclass for system tray failed");
-                    delete_tray_icon(hwnd, &removed);
+                    delete_tray_icon(hwnd, &reg_state);
                     let _ = Box::from_raw(hook_ptr);
                     let _ = DestroyIcon(hicon);
                     return None;
@@ -444,7 +529,7 @@ mod imp {
                     hicon,
                     state,
                     last_tip,
-                    removed,
+                    reg_state,
                     detached,
                     hook_ptr,
                 })
@@ -468,12 +553,18 @@ mod imp {
                 if let Ok(mut guard) = self.last_tip.try_borrow_mut() {
                     *guard = new_tip.clone();
                 }
-                if !self.removed.get() {
+                let cur = self.reg_state.get();
+                if cur.tooltip_op() == TrayTooltipOp::Modify {
                     let nid = make_nid(self.hwnd, self.hicon, &new_tip);
                     // SAFETY: `self.hwnd` and `self.hicon` are alive while `TrayHandle` exists.
-                    unsafe {
-                        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-                    }
+                    let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+                    let fallback_added = if modified {
+                        false
+                    } else {
+                        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+                    };
+                    self.reg_state
+                        .set(cur.on_modify_result(modified, fallback_added));
                 }
             }
         }
@@ -481,7 +572,7 @@ mod imp {
 
     impl Drop for TrayHandle {
         fn drop(&mut self) {
-            delete_tray_icon(self.hwnd, &self.removed);
+            delete_tray_icon(self.hwnd, &self.reg_state);
             if !self.detached.get() {
                 // SAFETY: Detaches our subclass while `self.hwnd` is still alive, before freeing `hook_ptr`.
                 unsafe {
@@ -590,5 +681,53 @@ mod tests {
         assert_eq!(map_menu_cmd_id(CMD_QUIT), Some(TrayCmd::Quit));
         assert_eq!(map_menu_cmd_id(0), None);
         assert_eq!(map_menu_cmd_id(999), None);
+    }
+
+    #[test]
+    fn tray_registration_keeps_subclass_on_initial_nim_add_failure_and_recovers_on_taskbar_created() {
+        // Initial NIM_ADD fails (e.g., Explorer restarting at startup): subclass MUST stay active.
+        let mut reg = TrayRegistrationState::from_initial_add(false);
+        assert_eq!(reg, TrayRegistrationState::AwaitingTaskbar);
+        assert!(reg.should_keep_subclass());
+        assert_eq!(reg.tooltip_op(), TrayTooltipOp::CacheOnly);
+        assert!(!reg.needs_delete_on_teardown());
+
+        // First TaskbarCreated arrives too early and NIM_ADD fails -> remain awaiting.
+        reg = reg.on_taskbar_created(false);
+        assert_eq!(reg, TrayRegistrationState::AwaitingTaskbar);
+        assert!(reg.should_keep_subclass());
+
+        // Explorer finishes restarting and TaskbarCreated succeeds -> Registered.
+        reg = reg.on_taskbar_created(true);
+        assert_eq!(reg, TrayRegistrationState::Registered);
+        assert_eq!(reg.tooltip_op(), TrayTooltipOp::Modify);
+        assert!(reg.needs_delete_on_teardown());
+
+        // Live tooltip update: NIM_MODIFY fails, fallback NIM_ADD succeeds -> stays Registered.
+        reg = reg.on_modify_result(false, true);
+        assert_eq!(reg, TrayRegistrationState::Registered);
+
+        // Explorer crashes: both NIM_MODIFY and fallback NIM_ADD fail -> AwaitingTaskbar.
+        reg = reg.on_modify_result(false, false);
+        assert_eq!(reg, TrayRegistrationState::AwaitingTaskbar);
+        assert!(reg.should_keep_subclass());
+        assert_eq!(reg.tooltip_op(), TrayTooltipOp::CacheOnly);
+
+        // Subsequent TaskbarCreated restores the icon again.
+        reg = reg.on_taskbar_created(true);
+        assert_eq!(reg, TrayRegistrationState::Registered);
+
+        // Explorer restart while Registered where re-add fails drops back to AwaitingTaskbar.
+        reg = reg.on_taskbar_created(false);
+        assert_eq!(reg, TrayRegistrationState::AwaitingTaskbar);
+
+        // Teardown is terminal: TaskbarCreated cannot revive a destroyed handle.
+        reg = reg.on_destroy();
+        assert_eq!(reg, TrayRegistrationState::Destroyed);
+        assert!(!reg.should_keep_subclass());
+        assert!(!reg.needs_delete_on_teardown());
+        assert_eq!(reg.tooltip_op(), TrayTooltipOp::CacheOnly);
+        assert_eq!(reg.on_taskbar_created(true), TrayRegistrationState::Destroyed);
+        assert_eq!(reg.on_modify_result(true, true), TrayRegistrationState::Destroyed);
     }
 }

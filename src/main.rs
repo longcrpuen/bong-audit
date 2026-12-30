@@ -116,11 +116,29 @@ const FULL_WINDOW_DEFAULT_H: f64 = 740.0;
 const FULL_WINDOW_MIN_W: f64 = 860.0;
 const FULL_WINDOW_MIN_H: f64 = 560.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FullWindowGeometry {
-    outer_pos: Option<(i32, i32)>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NormalWindowSnapshot {
+    outer_pos: (i32, i32),
     inner_size: (u32, u32),
+    scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FullWindowGeometry {
+    normal_outer_pos: Option<(i32, i32)>,
+    normal_inner_size: (u32, u32),
+    scale_factor: f64,
+    monitor_work_area: WorkAreaRect,
     maximized: bool,
+    fullscreen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FullWindowRestorePlan {
+    normal_pos: (i32, i32),
+    normal_size: (u32, u32),
+    maximized: bool,
+    fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +147,181 @@ struct WorkAreaRect {
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+impl WorkAreaRect {
+    fn width(self) -> u32 {
+        (self.right - self.left).max(1) as u32
+    }
+
+    fn height(self) -> u32 {
+        (self.bottom - self.top).max(1) as u32
+    }
+}
+
+fn scale_physical_size(size: (u32, u32), from_scale: f64, to_scale: f64) -> (u32, u32) {
+    let from = from_scale.max(0.5);
+    let to = to_scale.max(0.5);
+    if (from - to).abs() < 1e-4 {
+        return (size.0.max(1), size.1.max(1));
+    }
+    let ratio = to / from;
+    let w = (f64::from(size.0.max(1)) * ratio).round().max(1.0) as u32;
+    let h = (f64::from(size.1.max(1)) * ratio).round().max(1.0) as u32;
+    (w, h)
+}
+
+fn snapshot_full_window_geometry(
+    maximized: bool,
+    fullscreen: bool,
+    live_outer_pos: Option<(i32, i32)>,
+    live_inner_size: (u32, u32),
+    live_scale: f64,
+    monitor_work_area: WorkAreaRect,
+    cached_normal: Option<NormalWindowSnapshot>,
+) -> FullWindowGeometry {
+    let live_scale = live_scale.max(0.5);
+    if !maximized && !fullscreen {
+        return FullWindowGeometry {
+            normal_outer_pos: live_outer_pos,
+            normal_inner_size: (live_inner_size.0.max(1), live_inner_size.1.max(1)),
+            scale_factor: live_scale,
+            monitor_work_area,
+            maximized: false,
+            fullscreen: false,
+        };
+    }
+
+    if let Some(normal) = cached_normal {
+        return FullWindowGeometry {
+            normal_outer_pos: Some(normal.outer_pos),
+            normal_inner_size: (normal.inner_size.0.max(1), normal.inner_size.1.max(1)),
+            scale_factor: normal.scale_factor.max(0.5),
+            monitor_work_area,
+            maximized,
+            fullscreen,
+        };
+    }
+
+    let default_w = (FULL_WINDOW_DEFAULT_W * live_scale).round().max(1.0) as u32;
+    let default_h = (FULL_WINDOW_DEFAULT_H * live_scale).round().max(1.0) as u32;
+    FullWindowGeometry {
+        normal_outer_pos: None,
+        normal_inner_size: (default_w, default_h),
+        scale_factor: live_scale,
+        monitor_work_area,
+        maximized,
+        fullscreen,
+    }
+}
+
+fn plan_full_window_restore(
+    geom: FullWindowGeometry,
+    target_work: WorkAreaRect,
+    target_scale: f64,
+) -> FullWindowRestorePlan {
+    let target_scale = target_scale.max(0.5);
+    let scaled = scale_physical_size(geom.normal_inner_size, geom.scale_factor, target_scale);
+    let min_w = (FULL_WINDOW_MIN_W * target_scale).round().max(1.0) as u32;
+    let min_h = (FULL_WINDOW_MIN_H * target_scale).round().max(1.0) as u32;
+    let work_w = target_work.width();
+    let work_h = target_work.height();
+    let clamped_size = (
+        scaled.0.max(min_w.min(work_w)).min(work_w),
+        scaled.1.max(min_h.min(work_h)).min(work_h),
+    );
+    let raw_pos = geom.normal_outer_pos.unwrap_or_else(|| {
+        let x = target_work.left + ((work_w as i32 - clamped_size.0 as i32) / 2).max(0);
+        let y = target_work.top + ((work_h as i32 - clamped_size.1 as i32) / 2).max(0);
+        (x, y)
+    });
+    let normal_pos = clamp_window_pos_to_work_area(raw_pos, clamped_size, target_work);
+    FullWindowRestorePlan {
+        normal_pos,
+        normal_size: clamped_size,
+        maximized: geom.maximized,
+        fullscreen: geom.fullscreen,
+    }
+}
+
+const D3D11_RECOVERY_MAX_ATTEMPTS: u32 = 8;
+const D3D11_RECOVERY_BASE_MS: u64 = 250;
+const D3D11_RECOVERY_MAX_BACKOFF_MS: u64 = 2000;
+
+/// Bounded exponential-backoff scheduler for D3D11 device-loss recovery when playback is Paused
+/// (0 FPS idle), preventing a permanently black/frozen window until manual input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct D3d11RecoveryRetry {
+    attempts: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl D3d11RecoveryRetry {
+    fn backoff_for_attempt(attempt_index: u32) -> Duration {
+        let shift = attempt_index.min(3);
+        let ms = (D3D11_RECOVERY_BASE_MS << shift).min(D3D11_RECOVERY_MAX_BACKOFF_MS);
+        Duration::from_millis(ms)
+    }
+
+    fn on_failure(&mut self, now: Instant, is_hidden: bool) -> Option<Instant> {
+        if is_hidden || self.attempts >= D3D11_RECOVERY_MAX_ATTEMPTS {
+            self.next_retry_at = None;
+            return None;
+        }
+        let delay = Self::backoff_for_attempt(self.attempts);
+        self.attempts += 1;
+        let deadline = now + delay;
+        self.next_retry_at = Some(deadline);
+        Some(deadline)
+    }
+
+    fn on_success(&mut self) {
+        self.attempts = 0;
+        self.next_retry_at = None;
+    }
+
+    fn on_hidden(&mut self) {
+        self.next_retry_at = None;
+    }
+
+    fn reset_for_manual_wake(&mut self) {
+        self.attempts = 0;
+        self.next_retry_at = None;
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.attempts >= D3D11_RECOVERY_MAX_ATTEMPTS
+    }
+
+    fn is_cooling_down(&self, now: Instant) -> bool {
+        self.next_retry_at.is_some_and(|deadline| now < deadline)
+    }
+
+    fn take_due(&mut self, now: Instant, is_hidden: bool) -> bool {
+        if is_hidden {
+            self.next_retry_at = None;
+            return false;
+        }
+        if self.next_retry_at.is_some_and(|deadline| now >= deadline) {
+            self.next_retry_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn next_deadline(&self, is_hidden: bool) -> Option<Instant> {
+        if is_hidden { None } else { self.next_retry_at }
+    }
+}
+
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 fn clamp_window_pos_to_work_area(
@@ -222,6 +415,129 @@ fn monitor_work_area_for_hwnd(_hwnd_raw: isize) -> Option<WorkAreaRect> {
 }
 
 #[cfg(windows)]
+fn monitor_work_area_for_rect(rect: WorkAreaRect) -> Option<WorkAreaRect> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+    };
+
+    let rc = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    // SAFETY: `MonitorFromRect` with `MONITOR_DEFAULTTONULL` returns null if the saved monitor
+    // was disconnected; `MONITORINFO.cbSize` is initialized before calling `GetMonitorInfoW`.
+    unsafe {
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        Some(WorkAreaRect {
+            left: info.rcWork.left,
+            top: info.rcWork.top,
+            right: info.rcWork.right,
+            bottom: info.rcWork.bottom,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn monitor_work_area_for_rect(_rect: WorkAreaRect) -> Option<WorkAreaRect> {
+    None
+}
+
+#[cfg(windows)]
+fn normal_window_rect_for_hwnd(hwnd_raw: isize) -> Option<((i32, i32), (u32, u32))> {
+    use core::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    // SAFETY: `hwnd` is our live top-level Win32 window; struct size fields are initialized.
+    unsafe {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_err() {
+            return None;
+        }
+        let rc = wp.rcNormalPosition;
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        // `rcNormalPosition` uses workspace coordinates offset by `rcWork - rcMonitor`.
+        let (dx, dy) = {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut info).as_bool() {
+                (
+                    info.rcWork.left - info.rcMonitor.left,
+                    info.rcWork.top - info.rcMonitor.top,
+                )
+            } else {
+                (0, 0)
+            }
+        };
+        Some(((rc.left + dx, rc.top + dy), (w as u32, h as u32)))
+    }
+}
+
+#[cfg(not(windows))]
+fn normal_window_rect_for_hwnd(_hwnd_raw: isize) -> Option<((i32, i32), (u32, u32))> {
+    None
+}
+
+#[cfg(windows)]
+fn dpi_scale_for_hwnd(hwnd_raw: isize) -> Option<f64> {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    // SAFETY: `hwnd` is our live top-level Win32 window.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    (dpi >= 48).then(|| f64::from(dpi) / 96.0)
+}
+
+#[cfg(not(windows))]
+fn dpi_scale_for_hwnd(_hwnd_raw: isize) -> Option<f64> {
+    None
+}
+
+fn find_monitor_matching_work_area(
+    window: &Window,
+    work: WorkAreaRect,
+) -> Option<winit::monitor::MonitorHandle> {
+    let cx = work.left + (work.right - work.left) / 2;
+    let cy = work.top + (work.bottom - work.top) / 2;
+    window.available_monitors().find(|m| {
+        let p = m.position();
+        let s = m.size();
+        cx >= p.x && cx < p.x + s.width as i32 && cy >= p.y && cy < p.y + s.height as i32
+    })
+}
+
+#[cfg(windows)]
 fn restore_and_focus_hwnd(hwnd_raw: isize) {
     use core::ffi::c_void;
     use windows::Win32::Foundation::HWND;
@@ -245,8 +561,10 @@ fn restore_and_focus_hwnd(hwnd_raw: isize) {
 fn restore_and_focus_hwnd(_hwnd_raw: isize) {}
 
 struct ShellRuntime {
-    // Declared before `window` so TrayHandle / ThumbBarHandle subclass detach, `D3d11Renderer`
-    // SwapChain release, and `BongApp` SMTC worker join all complete while `HWND` is still alive.
+    // Declared before `window` so Win32 subclass detaches (frameless / tray / thumbbar),
+    // `D3d11Renderer` SwapChain release, and `BongApp` SMTC worker join complete while `HWND` lives.
+    #[cfg(windows)]
+    frameless: Option<ui::window_frame::FramelessWindowHandle>,
     #[cfg(windows)]
     tray: Option<tray::TrayHandle>,
     #[cfg(windows)]
@@ -662,10 +980,12 @@ struct BongShellApp {
     pending_pointer_reset: bool,
     mini_player: bool,
     full_window_geom: Option<FullWindowGeometry>,
+    last_normal_geom: Option<NormalWindowSnapshot>,
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
     high_res_timer: HighResTimer,
+    d3d11_retry: D3d11RecoveryRetry,
 }
 
 fn reset_pointer_input(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -871,6 +1191,37 @@ impl BongShellApp {
         self.sync_tray();
     }
 
+    fn record_normal_window_geometry(&mut self) {
+        if self.mini_player {
+            return;
+        }
+        let Some(ref rt) = self.runtime else {
+            return;
+        };
+        if rt.window.is_maximized()
+            || rt.window.fullscreen().is_some()
+            || rt.window.is_minimized().unwrap_or(false)
+        {
+            return;
+        }
+        let inner = rt.window.inner_size();
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let Ok(outer) = rt.window.outer_position() else {
+            return;
+        };
+        #[cfg(windows)]
+        let scale = dpi_scale_for_hwnd(rt.hwnd_raw).unwrap_or_else(|| rt.window.scale_factor());
+        #[cfg(not(windows))]
+        let scale = rt.window.scale_factor();
+        self.last_normal_geom = Some(NormalWindowSnapshot {
+            outer_pos: (outer.x, outer.y),
+            inner_size: (inner.width, inner.height),
+            scale_factor: scale.max(0.5),
+        });
+    }
+
     fn enter_mini_player(&mut self) {
         if self.mini_player {
             return;
@@ -883,24 +1234,53 @@ impl BongShellApp {
         let maximized = rt.window.is_maximized();
         let fullscreen = rt.window.fullscreen().is_some();
         let inner = rt.window.inner_size();
-        let outer_pos = (!maximized && !fullscreen)
+        let live_outer_pos = (!maximized && !fullscreen)
             .then(|| rt.window.outer_position().ok())
             .flatten()
             .map(|p| (p.x, p.y));
-        self.full_window_geom = Some(FullWindowGeometry {
-            outer_pos,
-            inner_size: (inner.width.max(1), inner.height.max(1)),
-            maximized,
+        #[cfg(windows)]
+        let live_scale =
+            dpi_scale_for_hwnd(rt.hwnd_raw).unwrap_or_else(|| rt.window.scale_factor());
+        #[cfg(not(windows))]
+        let live_scale = rt.window.scale_factor();
+        #[cfg(windows)]
+        let cached_normal = self.last_normal_geom.or_else(|| {
+            (maximized || fullscreen)
+                .then(|| normal_window_rect_for_hwnd(rt.hwnd_raw))
+                .flatten()
+                .map(|(outer_pos, inner_size)| NormalWindowSnapshot {
+                    outer_pos,
+                    inner_size,
+                    scale_factor: live_scale.max(0.5),
+                })
         });
+        #[cfg(not(windows))]
+        let cached_normal = self.last_normal_geom;
+
+        self.full_window_geom = Some(snapshot_full_window_geometry(
+            maximized,
+            fullscreen,
+            live_outer_pos,
+            (inner.width.max(1), inner.height.max(1)),
+            live_scale,
+            work,
+            cached_normal,
+        ));
+
+        #[cfg(windows)]
+        if let Some(ref frameless) = rt.frameless {
+            frameless.set_state(true, false);
+        }
 
         if fullscreen {
             rt.window.set_fullscreen(None);
+            rt.app.set_window_fullscreen(false);
         }
         if maximized {
             rt.window.set_maximized(false);
         }
 
-        let scale = rt.window.scale_factor().max(0.5);
+        let scale = live_scale.max(0.5);
         let mini_logical = LogicalSize::new(MINI_PLAYER_LOGICAL_W, MINI_PLAYER_LOGICAL_H);
         let mini_phys: PhysicalSize<u32> = mini_logical.to_physical(scale);
         let margin_px = (MINI_PLAYER_MARGIN_LOGICAL * scale).round() as i32;
@@ -954,7 +1334,7 @@ impl BongShellApp {
             return;
         }
         self.save_mini_player_pos();
-        let work = self.current_work_area();
+        let fallback_work = self.current_work_area();
         let Some(ref mut rt) = self.runtime else {
             return;
         };
@@ -965,26 +1345,67 @@ impl BongShellApp {
             .set_min_inner_size(Some(LogicalSize::new(FULL_WINDOW_MIN_W, FULL_WINDOW_MIN_H)));
 
         let geom = self.full_window_geom.take().unwrap_or_else(|| {
+            #[cfg(windows)]
+            let scale =
+                dpi_scale_for_hwnd(rt.hwnd_raw).unwrap_or_else(|| rt.window.scale_factor()).max(0.5);
+            #[cfg(not(windows))]
             let scale = rt.window.scale_factor().max(0.5);
             let default_phys: PhysicalSize<u32> =
                 LogicalSize::new(FULL_WINDOW_DEFAULT_W, FULL_WINDOW_DEFAULT_H).to_physical(scale);
             FullWindowGeometry {
-                outer_pos: None,
-                inner_size: (default_phys.width, default_phys.height),
+                normal_outer_pos: None,
+                normal_inner_size: (default_phys.width, default_phys.height),
+                scale_factor: scale,
+                monitor_work_area: fallback_work,
                 maximized: false,
+                fullscreen: false,
             }
         });
-        let _ = rt.window.request_inner_size(PhysicalSize::new(
-            geom.inner_size.0.max(1),
-            geom.inner_size.1.max(1),
-        ));
-        if let Some((x, y)) = geom.outer_pos {
-            let clamped = clamp_window_pos_to_work_area((x, y), geom.inner_size, work);
-            rt.window
-                .set_outer_position(PhysicalPosition::new(clamped.0, clamped.1));
+
+        #[cfg(windows)]
+        if let Some(ref frameless) = rt.frameless {
+            frameless.set_state(false, geom.fullscreen);
         }
-        if geom.maximized {
+
+        // Return to the saved monitor if still connected; only fall back to the Mini Player's
+        // current monitor when the previous monitor was disconnected.
+        let target_work =
+            monitor_work_area_for_rect(geom.monitor_work_area).unwrap_or(fallback_work);
+
+        // Move to the target monitor FIRST so Windows switches the window's DPI before sizing.
+        let initial_plan = plan_full_window_restore(geom, target_work, geom.scale_factor);
+        rt.window.set_outer_position(PhysicalPosition::new(
+            initial_plan.normal_pos.0,
+            initial_plan.normal_pos.1,
+        ));
+
+        #[cfg(windows)]
+        let target_scale =
+            dpi_scale_for_hwnd(rt.hwnd_raw).unwrap_or_else(|| rt.window.scale_factor()).max(0.5);
+        #[cfg(not(windows))]
+        let target_scale = rt.window.scale_factor().max(0.5);
+
+        let plan = plan_full_window_restore(geom, target_work, target_scale);
+        let _ = rt.window.request_inner_size(PhysicalSize::new(
+            plan.normal_size.0.max(1),
+            plan.normal_size.1.max(1),
+        ));
+        rt.window
+            .set_outer_position(PhysicalPosition::new(plan.normal_pos.0, plan.normal_pos.1));
+        self.last_normal_geom = Some(NormalWindowSnapshot {
+            outer_pos: plan.normal_pos,
+            inner_size: plan.normal_size,
+            scale_factor: target_scale,
+        });
+
+        if plan.maximized {
             rt.window.set_maximized(true);
+        }
+        if plan.fullscreen {
+            let target_mon = find_monitor_matching_work_area(&rt.window, target_work);
+            rt.window
+                .set_fullscreen(Some(winit::window::Fullscreen::Borderless(target_mon)));
+            rt.app.set_window_fullscreen(true);
         }
         apply_win11_dwm_attributes(&rt.window, false);
 
@@ -1095,6 +1516,7 @@ impl BongShellApp {
     fn enter_hidden(&mut self, force_trim: bool) {
         self.hidden_flag.store(true, Ordering::Release);
         self.next_repaint_at = None;
+        self.d3d11_retry.on_hidden();
         self.force_immediate_redraw = false;
         self.pacer.mode = PaceMode::Paused;
         self.pacer.pending_input_frame = false;
@@ -1146,6 +1568,7 @@ impl BongShellApp {
         rt.renderer = None;
         let size = rt.window.inner_size();
         if size.width == 0 || size.height == 0 {
+            self.d3d11_retry.on_hidden();
             return;
         }
         match renderer::d3d11::D3d11Renderer::new(rt.hwnd_raw, size.width, size.height) {
@@ -1156,13 +1579,26 @@ impl BongShellApp {
                     size.width,
                     size.height
                 );
+                self.d3d11_retry.on_success();
                 rt.renderer = Some(fresh);
                 rt.app.on_gpu_device_reset(&rt.egui_ctx);
                 self.force_immediate_redraw = true;
                 rt.window.request_redraw();
             }
             Err(err) => {
-                tracing::warn!("D3D11 device recovery failed (will retry on next redraw): {err}");
+                let now = Instant::now();
+                if let Some(deadline) = self.d3d11_retry.on_failure(now, self.vis_gate.is_hidden) {
+                    tracing::warn!(
+                        "D3D11 device recovery failed (attempt {}/{}, retrying in {} ms): {err}",
+                        self.d3d11_retry.attempts,
+                        D3D11_RECOVERY_MAX_ATTEMPTS,
+                        deadline.saturating_duration_since(now).as_millis()
+                    );
+                } else {
+                    tracing::warn!(
+                        "D3D11 device recovery failed (retries exhausted or hidden; will retry on restore/input): {err}"
+                    );
+                }
             }
         }
     }
@@ -1170,6 +1606,7 @@ impl BongShellApp {
     fn exit_hidden(&mut self) {
         self.hidden_flag.store(false, Ordering::Release);
         self.ws_trimmer.reset();
+        self.d3d11_retry.reset_for_manual_wake();
         #[cfg(windows)]
         let mut device_lost = false;
         if let Some(ref mut rt) = self.runtime {
@@ -1478,6 +1915,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         };
 
         #[cfg(windows)]
+        let frameless =
+            ui::window_frame::FramelessWindowHandle::install(hwnd_raw as *mut core::ffi::c_void);
+
+        #[cfg(windows)]
         let tray = {
             let proxy_tray = deps.proxy.clone();
             let initial_tray = app.tray_state(true);
@@ -1498,6 +1939,8 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         window.request_redraw();
 
         self.runtime = Some(ShellRuntime {
+            #[cfg(windows)]
+            frameless,
             #[cfg(windows)]
             tray,
             #[cfg(windows)]
@@ -1740,6 +2183,13 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
         if let Some(kind) = DirectInputKind::from_window_event(&event) {
             let now = Instant::now();
+            #[cfg(windows)]
+            if kind == DirectInputKind::Discrete
+                && rt.renderer.is_none()
+                && self.d3d11_retry.is_exhausted()
+            {
+                self.d3d11_retry.reset_for_manual_wake();
+            }
             self.pacer.refresh_from_window(&rt.window, now);
             if Self::apply_direct_input(
                 &mut self.pacer,
@@ -1756,23 +2206,30 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         match event {
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.record_normal_window_geometry();
+            }
             WindowEvent::Resized(_) => {
+                self.record_normal_window_geometry();
                 if let Some((w, h)) = self.pending_resize.take() {
                     #[cfg(windows)]
                     let mut device_lost = false;
                     #[cfg(windows)]
-                    if let Some(ref mut renderer) = rt.renderer {
-                        if let Err(err) = renderer.resize(w, h) {
-                            tracing::warn!("D3D11 resize failed: {err}");
-                            if err.is_device_lost() {
-                                device_lost = true;
+                    if let Some(ref mut rt) = self.runtime {
+                        if let Some(ref mut renderer) = rt.renderer {
+                            if let Err(err) = renderer.resize(w, h) {
+                                tracing::warn!("D3D11 resize failed: {err}");
+                                if err.is_device_lost() {
+                                    device_lost = true;
+                                }
                             }
+                        } else if w > 0 && h > 0 {
+                            device_lost = true;
                         }
-                    } else if w > 0 && h > 0 {
-                        device_lost = true;
                     }
                     #[cfg(windows)]
                     if device_lost {
+                        self.d3d11_retry.reset_for_manual_wake();
                         self.recover_d3d11_device();
                     }
                 }
@@ -1886,12 +2343,46 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     let next_fs = if is_fullscreen {
                         None
                     } else {
+                        if !is_maximized {
+                            if let Ok(outer) = rt.window.outer_position() {
+                                #[cfg(windows)]
+                                let scale = dpi_scale_for_hwnd(rt.hwnd_raw)
+                                    .unwrap_or_else(|| rt.window.scale_factor())
+                                    .max(0.5);
+                                #[cfg(not(windows))]
+                                let scale = rt.window.scale_factor().max(0.5);
+                                self.last_normal_geom = Some(NormalWindowSnapshot {
+                                    outer_pos: (outer.x, outer.y),
+                                    inner_size: (size.width, size.height),
+                                    scale_factor: scale,
+                                });
+                            }
+                        }
                         Some(winit::window::Fullscreen::Borderless(None))
                     };
+                    #[cfg(windows)]
+                    if let Some(ref frameless) = rt.frameless {
+                        frameless.set_state(false, next_fs.is_some());
+                    }
                     rt.window.set_fullscreen(next_fs);
                     rt.window.request_redraw();
                 }
                 if win_actions.toggle_maximize && !self.mini_player {
+                    if !is_maximized && !is_fullscreen {
+                        if let Ok(outer) = rt.window.outer_position() {
+                            #[cfg(windows)]
+                            let scale = dpi_scale_for_hwnd(rt.hwnd_raw)
+                                .unwrap_or_else(|| rt.window.scale_factor())
+                                .max(0.5);
+                            #[cfg(not(windows))]
+                            let scale = rt.window.scale_factor().max(0.5);
+                            self.last_normal_geom = Some(NormalWindowSnapshot {
+                                outer_pos: (outer.x, outer.y),
+                                inner_size: (size.width, size.height),
+                                scale_factor: scale,
+                            });
+                        }
+                    }
                     rt.window.set_maximized(!is_maximized);
                 }
                 let toggle_mini_after_frame = win_actions.toggle_mini_player;
@@ -1899,7 +2390,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     let _ = rt.window.drag_window();
                 }
                 if let Some(dir) = win_actions.start_resize {
-                    let _ = rt.window.drag_resize_window(dir);
+                    if !self.mini_player && !is_fullscreen {
+                        let _ = rt.window.drag_resize_window(dir);
+                    }
                 }
 
                 let immediate_ui_repaint = full_output
@@ -1962,7 +2455,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                             renderer.last_frame_had_kawarp(),
                             self.window_focused,
                         );
-                    } else {
+                    } else if !self.d3d11_retry.is_cooling_down(now)
+                        && !self.d3d11_retry.is_exhausted()
+                    {
                         device_lost = true;
                     }
                 }
@@ -2023,6 +2518,16 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
         }
 
         if !self.vis_gate.is_hidden {
+            if self.d3d11_retry.take_due(now, self.vis_gate.is_hidden) {
+                #[cfg(windows)]
+                if self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|rt| rt.renderer.is_none())
+                {
+                    self.recover_d3d11_device();
+                }
+            }
             let Some(ref mut rt) = self.runtime else {
                 return;
             };
@@ -2032,7 +2537,12 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                     rt.window.request_redraw();
                     return;
                 }
-            } else if !self.trimmed_for_idle {
+            } else if self
+                .d3d11_retry
+                .next_deadline(self.vis_gate.is_hidden)
+                .is_none()
+                && !self.trimmed_for_idle
+            {
                 self.high_res_timer.set_active(false);
                 #[cfg(windows)]
                 if let Some(ref mut renderer) = rt.renderer {
@@ -2044,9 +2554,13 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
             self.high_res_timer.set_active(false);
         }
 
+        let visible_deadline = earliest_deadline(
+            self.next_repaint_at,
+            self.d3d11_retry.next_deadline(self.vis_gate.is_hidden),
+        );
         match compute_wait_deadline(
             self.vis_gate.is_hidden,
-            self.next_repaint_at,
+            visible_deadline,
             self.occlusion_watcher.next_deadline(),
             self.ws_trimmer.next_deadline(),
         ) {
@@ -2155,10 +2669,12 @@ fn main() {
         pending_pointer_reset: false,
         mini_player: false,
         full_window_geom: None,
+        last_normal_geom: None,
         pending_resize: None,
         force_immediate_redraw: false,
         pacer: FramePacer::new(Instant::now()),
         high_res_timer: HighResTimer::new(),
+        d3d11_retry: D3d11RecoveryRetry::default(),
     };
 
     if let Err(err) = event_loop.run_app(&mut shell) {
@@ -2314,10 +2830,12 @@ mod tests {
             pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
+            last_normal_geom: None,
             pending_resize: None,
             force_immediate_redraw: true,
             pacer: FramePacer::new(now),
             high_res_timer: HighResTimer::new(),
+            d3d11_retry: D3d11RecoveryRetry::default(),
         };
         shell.enter_hidden(true);
         assert_eq!(shell.pacer.mode, PaceMode::Paused);
@@ -2518,10 +3036,12 @@ mod tests {
             pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
+            last_normal_geom: None,
             pending_resize: None,
             force_immediate_redraw: true,
             pacer,
             high_res_timer: HighResTimer::new(),
+            d3d11_retry: D3d11RecoveryRetry::default(),
         };
         assert_eq!(
             shell.vis_gate.update(false, true, true, false),
@@ -2570,10 +3090,12 @@ mod tests {
                 pending_pointer_reset: false,
                 mini_player: false,
                 full_window_geom: None,
+                last_normal_geom: None,
                 pending_resize: None,
                 force_immediate_redraw: false,
                 pacer,
                 high_res_timer: HighResTimer::new(),
+                d3d11_retry: D3d11RecoveryRetry::default(),
             }
         };
 
@@ -2733,10 +3255,12 @@ mod tests {
             pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
+            last_normal_geom: None,
             pending_resize: None,
             force_immediate_redraw: false,
             pacer: FramePacer::new(t0),
             high_res_timer: HighResTimer::new(),
+            d3d11_retry: D3d11RecoveryRetry::default(),
         };
 
         // Fullscreen occlusion (not minimized): does NOT trim immediately, schedules 2s WaitUntil.
@@ -2851,10 +3375,12 @@ mod tests {
             pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
+            last_normal_geom: None,
             pending_resize: None,
             force_immediate_redraw: true,
             pacer: FramePacer::new(t0),
             high_res_timer: HighResTimer::new(),
+            d3d11_retry: D3d11RecoveryRetry::default(),
         };
 
         assert_eq!(
@@ -2956,5 +3482,168 @@ mod tests {
         assert!(!should_persist_mini_player_pos(true, (364, 116)));
         assert!(!should_persist_mini_player_pos(false, (0, 116)));
         assert!(!should_persist_mini_player_pos(false, (364, 0)));
+    }
+
+    #[test]
+    fn mini_player_roundtrip_preserves_normal_maximized_fullscreen_monitor_and_dpi() {
+        let mon_a = WorkAreaRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let mon_b = WorkAreaRect {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1380,
+        };
+
+        // 1) Normal window on Monitor A (100% DPI): exact rect restored on Monitor A even if
+        // Mini Player was moved to Monitor B.
+        let normal_geom = snapshot_full_window_geometry(
+            false,
+            false,
+            Some((220, 140)),
+            (1160, 740),
+            1.0,
+            mon_a,
+            None,
+        );
+        assert_eq!(normal_geom.monitor_work_area, mon_a);
+        assert!(!normal_geom.maximized);
+        assert!(!normal_geom.fullscreen);
+        let normal_plan = plan_full_window_restore(normal_geom, mon_a, 1.0);
+        assert_eq!(
+            normal_plan,
+            FullWindowRestorePlan {
+                normal_pos: (220, 140),
+                normal_size: (1160, 740),
+                maximized: false,
+                fullscreen: false,
+            }
+        );
+
+        // 2) Maximized window on Monitor A: preserves cached normal restore rect, Monitor A,
+        // and maximized=true instead of overwriting normal size with maximized dimensions.
+        let cached_normal = NormalWindowSnapshot {
+            outer_pos: (180, 110),
+            inner_size: (1100, 700),
+            scale_factor: 1.0,
+        };
+        let max_geom = snapshot_full_window_geometry(
+            true,
+            false,
+            None,
+            (1920, 1032),
+            1.0,
+            mon_a,
+            Some(cached_normal),
+        );
+        assert!(max_geom.maximized);
+        assert!(!max_geom.fullscreen);
+        assert_eq!(max_geom.normal_outer_pos, Some((180, 110)));
+        assert_eq!(max_geom.normal_inner_size, (1100, 700));
+        let max_plan = plan_full_window_restore(max_geom, mon_a, 1.0);
+        assert_eq!(
+            max_plan,
+            FullWindowRestorePlan {
+                normal_pos: (180, 110),
+                normal_size: (1100, 700),
+                maximized: true,
+                fullscreen: false,
+            }
+        );
+
+        // 3) Fullscreen window on Monitor B (150% DPI): preserves fullscreen=true, Monitor B,
+        // and Win32 placement normal rect fallback when no cached normal snapshot exists.
+        let fs_geom = snapshot_full_window_geometry(
+            false,
+            true,
+            None,
+            (2560, 1440),
+            1.5,
+            mon_b,
+            Some(NormalWindowSnapshot {
+                outer_pos: (2100, 180),
+                inner_size: (1740, 1110),
+                scale_factor: 1.5,
+            }),
+        );
+        assert!(fs_geom.fullscreen);
+        assert!(!fs_geom.maximized);
+        assert_eq!(fs_geom.monitor_work_area, mon_b);
+        let fs_plan = plan_full_window_restore(fs_geom, mon_b, 1.5);
+        assert_eq!(
+            fs_plan,
+            FullWindowRestorePlan {
+                normal_pos: (2100, 180),
+                normal_size: (1740, 1110),
+                maximized: false,
+                fullscreen: true,
+            }
+        );
+
+        // 4) Cross-DPI fallback when Monitor B (150% DPI) was disconnected while in Mini Player:
+        // scales logical size cleanly from 1.5x -> 1.0x and clamps inside remaining Monitor A.
+        let fallback_plan = plan_full_window_restore(fs_geom, mon_a, 1.0);
+        assert_eq!(fallback_plan.normal_size, (1160, 740));
+        assert_eq!(fallback_plan.normal_pos, (1920 - 1160, 180));
+        assert!(fallback_plan.fullscreen);
+    }
+
+    #[test]
+    fn d3d11_paused_recovery_retry_schedules_bounded_backoff_and_wakes_event_loop() {
+        let t0 = Instant::now();
+        let mut retry = D3d11RecoveryRetry::default();
+        assert_eq!(retry.next_deadline(false), None);
+        assert!(!retry.is_exhausted());
+
+        // Exponential backoff capped at 2000ms and bounded to D3D11_RECOVERY_MAX_ATTEMPTS.
+        let expected_ms = [250u64, 500, 1000, 2000, 2000, 2000, 2000, 2000];
+        let mut now = t0;
+        for (idx, &ms) in expected_ms.iter().enumerate() {
+            let deadline = retry
+                .on_failure(now, false)
+                .unwrap_or_else(|| panic!("attempt {idx} must schedule retry"));
+            assert_eq!(deadline, now + Duration::from_millis(ms));
+
+            // Even while Paused (next_repaint_at == None), WaitUntil wakes at retry deadline.
+            let visible_deadline = earliest_deadline(None, retry.next_deadline(false));
+            assert_eq!(
+                compute_wait_deadline(false, visible_deadline, None, None),
+                Some(deadline)
+            );
+            // Cooldown prevents spamming recovery before the timer expires.
+            assert!(retry.is_cooling_down(now + Duration::from_millis(1)));
+            assert!(!retry.take_due(now + Duration::from_millis(ms - 1), false));
+
+            // Firing at deadline clears pending timer and requests one recovery attempt.
+            now = deadline;
+            assert!(retry.take_due(now, false));
+            assert_eq!(retry.next_deadline(false), None);
+            assert!(!retry.take_due(now, false));
+        }
+
+        // Beyond max attempts, retry stops scheduling (bounded, no infinite wake loop).
+        assert!(retry.is_exhausted());
+        assert_eq!(retry.on_failure(now, false), None);
+        assert_eq!(retry.next_deadline(false), None);
+
+        // Manual restore/input resets retry budget so user can always recover later.
+        retry.reset_for_manual_wake();
+        assert!(!retry.is_exhausted());
+        let after_reset = retry.on_failure(now, false).expect("fresh budget after reset");
+        assert_eq!(after_reset, now + Duration::from_millis(250));
+
+        // Hidden window suppresses retry timers completely (0 background wakeups).
+        assert_eq!(retry.next_deadline(true), None);
+        assert!(!retry.take_due(after_reset, true));
+        assert_eq!(retry.on_failure(now, true), None);
+
+        // Successful recovery clears attempts and pending deadlines.
+        retry.on_success();
+        assert!(!retry.is_exhausted());
+        assert_eq!(retry.next_deadline(false), None);
     }
 }
