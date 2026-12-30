@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use ringbuf::traits::Consumer;
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -4103,6 +4104,7 @@ impl AudioOutputBackend for CpalAudioBackend {
 
         let try_open = |cfg: &StreamConfig| -> Result<cpal::Stream, String> {
             let mut mixer = take_mixer_from_slot(mixer_slot)?;
+            mixer.prepare_sample_rate(device_rate);
             if mixer.active_voice_count() == 0 && mixer.sample_rate() != device_rate {
                 mixer.reconfigure_sample_rate(device_rate);
             }
@@ -4199,6 +4201,8 @@ impl AudioOutputBackend for CpalAudioBackend {
 fn run_audio_host_loop<B: AudioOutputBackend>(
     mut controller: AudioHostController<B>,
     host_rx: mpsc::Receiver<AudioHostCmd>,
+    mut retired_voices: HeapCons<Box<Voice>>,
+    eq: &eq::EqParams,
 ) {
     loop {
         let timeout = controller.next_timeout();
@@ -4220,6 +4224,8 @@ fn run_audio_host_loop<B: AudioOutputBackend>(
             }
         }
         controller.handle_poll_tick();
+        while retired_voices.try_pop().is_some() {}
+        eq.prepare_requested_rate();
     }
 }
 
@@ -4279,15 +4285,12 @@ fn spawn_persistent_audio_host(
         .name("bong-audio-host".to_string())
         .stack_size(AUDIO_HOST_STACK_BYTES)
         .spawn(move || {
+            let eq = Arc::clone(&dsp.eq);
             let sample_rate = CpalAudioBackend::probe_default_sample_rate();
             active_sample_rate.store(sample_rate.max(1), Ordering::Relaxed);
-            let mixer = MultiVoiceMixer::new_with_dsp(
-                sample_rate,
-                cmd_rx,
-                telemetry,
-                initial_volume,
-                dsp,
-            );
+            let mut mixer =
+                MultiVoiceMixer::new_with_dsp(sample_rate, cmd_rx, telemetry, initial_volume, dsp);
+            let retired_voices = mixer.take_retired_consumer();
             let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
             let _ = init_tx.send(Ok(sample_rate));
 
@@ -4301,7 +4304,7 @@ fn spawn_persistent_audio_host(
                 instant_pause,
                 ui_wakeup,
             );
-            run_audio_host_loop(controller, host_rx);
+            run_audio_host_loop(controller, host_rx, retired_voices, &eq);
         });
 
     if let Err(err) = spawn_res {
@@ -4323,94 +4326,55 @@ fn spawn_persistent_audio_host(
     }
 }
 
+const STREAM_CHUNK_FRAMES: usize = 4096;
+const MIXER_CHUNK_FRAMES: usize = STREAM_CHUNK_FRAMES * 4;
+
 struct StreamResampleState {
-    resampler: Option<StereoResampler>,
+    resampler: StereoResampler,
     last_mixer_rate: u32,
     device_rate: u32,
     mixer_scratch: Vec<f32>,
-    resampled_scratch: Vec<f32>,
-    pending_stereo: Vec<f32>,
 }
 
 impl StreamResampleState {
     fn new(mixer_rate: u32, device_rate: u32) -> Self {
-        let safe_device_rate = device_rate.max(1);
-        let safe_mixer_rate = mixer_rate.max(1);
-        let resampler = (safe_device_rate != safe_mixer_rate)
-            .then(|| StereoResampler::new(safe_mixer_rate, 2, safe_device_rate));
-        let (mixer_scratch, resampled_scratch, pending_stereo) = if resampler.is_some() {
-            let src_cap = ((((4096_u64 * u64::from(safe_mixer_rate)) / u64::from(safe_device_rate))
-                .max(4096) as usize)
-                + 16)
-                .min(16_384)
-                * 2;
-            let out_cap = (4096 + 64) * 2;
-            (
-                vec![0.0_f32; src_cap],
-                Vec::with_capacity(out_cap),
-                Vec::with_capacity(out_cap),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
+        let mut resampler = StereoResampler::new(mixer_rate, 2, device_rate);
+        resampler.reserve_streaming_input(MIXER_CHUNK_FRAMES);
         Self {
             resampler,
-            last_mixer_rate: safe_mixer_rate,
-            device_rate: safe_device_rate,
-            mixer_scratch,
-            resampled_scratch,
-            pending_stereo,
+            last_mixer_rate: mixer_rate.max(1),
+            device_rate: device_rate.max(1),
+            mixer_scratch: vec![0.0; MIXER_CHUNK_FRAMES * 2],
         }
     }
 
-    fn render_stereo(
-        &mut self,
-        mixer: &mut MultiVoiceMixer,
-        needed_samples: usize,
-        stereo_scratch: &mut Vec<f32>,
-    ) {
-        if stereo_scratch.len() < needed_samples {
-            stereo_scratch.resize(needed_samples, 0.0_f32);
+    fn render_stereo(&mut self, mixer: &mut MultiVoiceMixer, mut out: &mut [f32]) {
+        let mixer_rate = mixer.sample_rate();
+        if mixer_rate != self.last_mixer_rate {
+            self.resampler.reconfigure(mixer_rate, 2);
+            self.last_mixer_rate = mixer_rate;
         }
-        mixer.drain_commands();
-        let mixer_rate = mixer.sample_rate().max(1);
         if mixer_rate == self.device_rate {
-            self.resampler = None;
-            self.pending_stereo.clear();
-            self.last_mixer_rate = mixer_rate;
-            mixer.process(&mut stereo_scratch[..needed_samples]);
+            mixer.process_block(out);
             return;
         }
-        if self.resampler.is_none() || self.last_mixer_rate != mixer_rate {
-            self.pending_stereo.clear();
-            self.resampler = Some(StereoResampler::new(mixer_rate, 2, self.device_rate));
-            self.last_mixer_rate = mixer_rate;
-        }
-        let Some(resampler) = self.resampler.as_mut() else {
-            mixer.process(&mut stereo_scratch[..needed_samples]);
-            return;
-        };
-        let ratio_pad = ((mixer_rate / self.device_rate) as usize).max(4) + 4;
-        while self.pending_stereo.len() < needed_samples {
-            let missing_frames = (needed_samples - self.pending_stereo.len()) / 2;
-            let src_frames = ((missing_frames as u64 * u64::from(mixer_rate))
-                / u64::from(self.device_rate))
-            .max(1) as usize
-                + ratio_pad;
-            let src_samples = src_frames * 2;
-            if self.mixer_scratch.len() < src_samples {
-                self.mixer_scratch.resize(src_samples, 0.0_f32);
+
+        while !out.is_empty() {
+            let written = self.resampler.pull_stereo(out);
+            out = &mut out[written..];
+            if out.is_empty() {
+                break;
             }
-            mixer.process(&mut self.mixer_scratch[..src_samples]);
-            resampler.process(
-                &self.mixer_scratch[..src_samples],
-                &mut self.resampled_scratch,
-            );
-            self.pending_stereo
-                .extend_from_slice(&self.resampled_scratch);
+            let ratio_pad = u64::from(mixer_rate / self.device_rate).max(4) + 4;
+            let src_frames = (((out.len() / 2) as u64 * u64::from(mixer_rate)
+                / u64::from(self.device_rate))
+            .max(1)
+                + ratio_pad)
+                .min(MIXER_CHUNK_FRAMES as u64) as usize;
+            let input = &mut self.mixer_scratch[..src_frames * 2];
+            mixer.process_block(input);
+            self.resampler.push_stereo(input);
         }
-        stereo_scratch[..needed_samples].copy_from_slice(&self.pending_stereo[..needed_samples]);
-        self.pending_stereo.drain(..needed_samples);
     }
 }
 
@@ -4430,7 +4394,7 @@ where
         .as_ref()
         .map_or(device_rate, MultiVoiceMixer::sample_rate);
     let mut resample_state = StreamResampleState::new(mixer_rate, device_rate);
-    let mut stereo_scratch = vec![0.0_f32; 4096 * 2];
+    let mut stereo_scratch = vec![0.0_f32; STREAM_CHUNK_FRAMES * 2];
 
     device
         .build_output_stream(
@@ -4440,39 +4404,29 @@ where
                     data.fill(T::EQUILIBRIUM);
                     return;
                 };
-                let frames = data.len() / channels;
-                let needed = frames * 2;
-                resample_state.render_stereo(mixer, needed, &mut stereo_scratch);
+                mixer.drain_commands();
+                for data in data.chunks_mut(STREAM_CHUNK_FRAMES * channels) {
+                    let needed = (data.len() / channels) * 2;
+                    resample_state.render_stereo(mixer, &mut stereo_scratch[..needed]);
 
-                match channels {
-                    2 => {
-                        for (dst, src) in data
-                            .as_chunks_mut::<2>()
-                            .0
-                            .iter_mut()
-                            .zip(stereo_scratch[..needed].as_chunks::<2>().0)
-                        {
-                            dst[0] = T::from_sample(src[0]);
-                            dst[1] = T::from_sample(src[1]);
+                    let stereo = stereo_scratch[..needed].as_chunks::<2>().0;
+                    match channels {
+                        2 => {
+                            for (dst, src) in data.as_chunks_mut::<2>().0.iter_mut().zip(stereo) {
+                                dst[0] = T::from_sample(src[0]);
+                                dst[1] = T::from_sample(src[1]);
+                            }
                         }
-                    }
-                    1 => {
-                        for (dst, src) in data
-                            .iter_mut()
-                            .zip(stereo_scratch[..needed].as_chunks::<2>().0)
-                        {
-                            *dst = T::from_sample((src[0] + src[1]) * 0.5);
+                        1 => {
+                            for (dst, src) in data.iter_mut().zip(stereo) {
+                                *dst = T::from_sample((src[0] + src[1]) * 0.5);
+                            }
                         }
-                    }
-                    ch => {
-                        for (dst, src) in data
-                            .chunks_exact_mut(ch)
-                            .zip(stereo_scratch[..needed].as_chunks::<2>().0)
-                        {
-                            dst[0] = T::from_sample(src[0]);
-                            dst[1] = T::from_sample(src[1]);
-                            for extra in &mut dst[2..] {
-                                *extra = T::EQUILIBRIUM;
+                        ch => {
+                            for (dst, src) in data.chunks_exact_mut(ch).zip(stereo) {
+                                dst[0] = T::from_sample(src[0]);
+                                dst[1] = T::from_sample(src[1]);
+                                dst[2..].fill(T::EQUILIBRIUM);
                             }
                         }
                     }
@@ -6784,20 +6738,34 @@ mod tests {
 
         // Hot-swapped onto a 44.1 kHz output device while mixer runs at 48 kHz.
         let mut resample_state = StreamResampleState::new(48_000, 44_100);
-        let mut stereo_scratch = Vec::new();
+        let mut stereo_scratch = vec![0.0; 441 * 2];
+        mixer.drain_commands();
 
         for _ in 0..10 {
-            resample_state.render_stereo(
-                &mut mixer,
-                441 * 2, // 10 ms at 44.1 kHz
-                &mut stereo_scratch,
-            );
-            assert_eq!(stereo_scratch.len(), 441 * 2);
+            resample_state.render_stereo(&mut mixer, &mut stereo_scratch);
         }
         let rms: f32 = (stereo_scratch.iter().map(|s| s * s).sum::<f32>()
             / (stereo_scratch.len() as f32))
             .sqrt();
         assert!(rms > 0.25 && rms < 0.45, "unexpected resampled RMS: {rms}");
+    }
+
+    #[test]
+    fn burst_render_keeps_scratch_storage_across_rate_changes() {
+        let (_, rx) = HeapRb::new(8).split();
+        let mut mixer = MultiVoiceMixer::new(192_000, rx, Arc::new(MixerTelemetry::new()), 1.0);
+        let mut state = StreamResampleState::new(192_000, 192_000);
+        let scratch_storage = state.mixer_scratch.as_ptr();
+        let mut burst = vec![f32::NAN; STREAM_CHUNK_FRAMES * 2 * 5];
+        for rate in [192_000, 8_000, 44_100, 192_000] {
+            mixer.prepare_sample_rate(rate);
+            mixer.reconfigure_sample_rate(rate);
+            for chunk in burst.chunks_mut(STREAM_CHUNK_FRAMES * 2) {
+                state.render_stereo(&mut mixer, chunk);
+            }
+            assert_eq!(state.mixer_scratch.as_ptr(), scratch_storage);
+            assert!(burst.iter().all(|&sample| sample == 0.0));
+        }
     }
 
     #[test]
@@ -6832,7 +6800,7 @@ mod tests {
         let tel = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(48_000, cmd_rx, tel, 1.0);
         let mut resample_state = StreamResampleState::new(48_000, 44_100);
-        assert!(resample_state.resampler.is_some());
+        assert_ne!(resample_state.last_mixer_rate, resample_state.device_rate);
 
         let rb = HeapRb::<f32>::new(1024);
         let (mut prod, cons) = rb.split();
@@ -6843,12 +6811,10 @@ mod tests {
         );
         assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice, fade_in_ms: 0 }).is_ok());
 
-        let mut scratch = Vec::new();
-        resample_state.render_stereo(&mut mixer, 256, &mut scratch);
-        assert!(
-            resample_state.resampler.is_none(),
-            "native 44.1kHz voice on 44.1kHz device must bypass resampler cleanly"
-        );
+        let mut scratch = [0.0; 256];
+        mixer.drain_commands();
+        resample_state.render_stereo(&mut mixer, &mut scratch);
+        assert_eq!(resample_state.last_mixer_rate, resample_state.device_rate);
         assert_eq!(mixer.sample_rate(), 44_100);
     }
 

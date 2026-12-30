@@ -140,23 +140,39 @@ pub struct DynamicLoudness {
 
 impl DynamicLoudness {
     pub fn new(params: Arc<DynamicLoudnessParams>, sample_rate: u32) -> Self {
-        let rate = sample_rate.max(1) as f64;
-        let block = (rate / 1000.0).round().max(1.0) as u32;
-        let amount = params.target_amount();
-        let low = design_low_shelf(LOW_SHELF_HZ, MAX_LOW_BOOST_DB * f64::from(amount), rate);
-        let high = design_high_shelf(HIGH_SHELF_HZ, MAX_HIGH_BOOST_DB * f64::from(amount), rate);
-        Self {
+        let mut dsp = Self {
             params,
-            rate,
-            block,
+            rate: 0.0,
+            block: 0,
             frame: 0,
-            amount,
-            low,
-            high,
+            amount: 0.0,
+            low: IDENTITY_SHELF,
+            high: IDENTITY_SHELF,
             low_state: [[0.0; 2]; 2],
             high_state: [[0.0; 2]; 2],
-            active: amount > 0.0,
-        }
+            active: false,
+        };
+        dsp.reconfigure_sample_rate(sample_rate);
+        dsp
+    }
+
+    pub fn reconfigure_sample_rate(&mut self, sample_rate: u32) {
+        self.rate = f64::from(sample_rate.max(1));
+        self.block = (self.rate / 1000.0).round().max(1.0) as u32;
+        self.frame = 0;
+        self.amount = self.params.target_amount();
+        self.low = design_low_shelf(
+            LOW_SHELF_HZ,
+            MAX_LOW_BOOST_DB * f64::from(self.amount),
+            self.rate,
+        );
+        self.high = design_high_shelf(
+            HIGH_SHELF_HZ,
+            MAX_HIGH_BOOST_DB * f64::from(self.amount),
+            self.rate,
+        );
+        self.active = self.amount > 0.0;
+        self.reset_state();
     }
 
     /// True while shelf boosts are non-zero so the downstream limiter protects peaks.
@@ -293,23 +309,30 @@ pub struct LateNight {
 
 impl LateNight {
     pub fn new(params: Arc<LateNightParams>, sample_rate: u32) -> Self {
+        let mut dsp = Self {
+            params,
+            attack_coeff: 0.0,
+            release_coeff: 0.0,
+            mix_step: 0.0,
+            mix: 0.0,
+            env: 0.0,
+        };
+        dsp.reconfigure_sample_rate(sample_rate);
+        dsp
+    }
+
+    pub fn reconfigure_sample_rate(&mut self, sample_rate: u32) {
         let rate = f64::from(sample_rate.max(1));
-        let attack_coeff = (1.0 - (-1000.0 / (LATE_NIGHT_ATTACK_MS * rate)).exp()) as f32;
-        let release_coeff = (1.0 - (-1000.0 / (LATE_NIGHT_RELEASE_MS * rate)).exp()) as f32;
+        self.attack_coeff = (1.0 - (-1000.0 / (LATE_NIGHT_ATTACK_MS * rate)).exp()) as f32;
+        self.release_coeff = (1.0 - (-1000.0 / (LATE_NIGHT_RELEASE_MS * rate)).exp()) as f32;
         let mix_frames = (LATE_NIGHT_TOGGLE_RAMP_MS * rate / 1000.0).max(1.0);
-        let initial_mix = if params.enabled.load(Ordering::Relaxed) {
+        self.mix_step = (1.0 / mix_frames) as f32;
+        self.mix = if self.params.enabled.load(Ordering::Relaxed) {
             1.0
         } else {
             0.0
         };
-        Self {
-            params,
-            attack_coeff,
-            release_coeff,
-            mix_step: (1.0 / mix_frames) as f32,
-            mix: initial_mix,
-            env: 0.0,
-        }
+        self.reset_state();
     }
 
     pub fn reset_state(&mut self) {

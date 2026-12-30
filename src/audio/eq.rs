@@ -231,27 +231,178 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     if t >= 1.0 { b } else { a + (b - a) * t }
 }
 
-/// What the UI wants, read by the device's thread.
+#[derive(Clone, Copy, Default)]
+struct EqSettings {
+    sliders: Gains,
+    no_clip: bool,
+}
+
+#[derive(Default)]
+struct RateTargets {
+    rate: AtomicU32,
+    gains: [AtomicU32; 10],
+    preamp: AtomicU32,
+}
+
+fn store_gains(dst: &[AtomicU32; 10], gains: &Gains) {
+    for (slot, gain) in dst.iter().zip(gains) {
+        slot.store(gain.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn load_gains(src: &[AtomicU32; 10]) -> Gains {
+    std::array::from_fn(|i| f32::from_bits(src[i].load(Ordering::Relaxed)))
+}
+
+impl EqSettings {
+    fn solve(self, rate: u32) -> (Gains, f32) {
+        let gains = fit(&self.sliders, f64::from(rate));
+        let preamp = if self.no_clip {
+            headroom_db(&gains, f64::from(rate))
+        } else {
+            0.0
+        };
+        (gains, preamp)
+    }
+}
+
+/// Control-side settings and precomputed targets shared with one output EQ.
 #[derive(Default)]
 pub struct EqParams {
-    on: AtomicBool,
-    /// f32 bits, dB.
-    gains: [AtomicU32; 10],
-    /// Turn everything down by the curve's highest boost.
-    no_clip: AtomicBool,
-    /// Bumped after the rest is written, for the device's thread to notice.
+    settings: std::sync::Mutex<EqSettings>,
+    // The callback makes one attempt per block. Control only holds this gate
+    // when copying fixed-size snapshots, never while solving or sweeping EQ.
+    gate: AtomicBool,
+    preparing: AtomicBool,
+    rates: [RateTargets; 8],
+    active_rate: AtomicU32,
+    requested_rate: AtomicU32,
+    live_gains: [AtomicU32; 10],
+    transition_floor: AtomicU32,
     version: AtomicU32,
 }
 
 impl EqParams {
-    pub fn set(&self, on: bool, gains: &Gains, no_clip: bool) {
-        self.on.store(on, Ordering::Relaxed);
-        for (a, g) in self.gains.iter().zip(gains) {
-            let clean = if g.is_finite() { g.clamp(-MAX_DB, MAX_DB) } else { 0.0 };
-            a.store(clean.to_bits(), Ordering::Relaxed);
+    fn try_enter(&self) -> bool {
+        self.gate
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn enter_control(&self) {
+        while !self.try_enter() {
+            std::thread::yield_now();
         }
-        self.no_clip.store(no_clip, Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn leave(&self) {
+        self.gate.store(false, Ordering::Release);
+    }
+
+    fn targets(&self, rate: u32) -> Option<(Gains, f32)> {
+        self.rates
+            .iter()
+            .find(|slot| slot.rate.load(Ordering::Relaxed) == rate)
+            .map(|slot| {
+                (
+                    load_gains(&slot.gains),
+                    f32::from_bits(slot.preamp.load(Ordering::Relaxed)),
+                )
+            })
+    }
+
+    /// Prepare a device or decoder rate before it reaches the audio callback.
+    pub fn prepare_rate(&self, rate: u32) {
+        let rate = rate.max(1);
+        let settings = self.settings.lock().expect("EQ settings poisoned");
+        if self.targets(rate).is_some() {
+            return;
+        }
+        let (gains, preamp) = settings.solve(rate);
+        self.enter_control();
+        let active = self.active_rate.load(Ordering::Relaxed);
+        let slot = self
+            .rates
+            .iter()
+            .find(|slot| slot.rate.load(Ordering::Relaxed) == 0)
+            .unwrap_or_else(|| {
+                self.rates
+                    .iter()
+                    .rev()
+                    .find(|slot| {
+                        ![active, 44_100, 48_000].contains(&slot.rate.load(Ordering::Relaxed))
+                    })
+                    .expect("EQ rate cache has a replaceable slot")
+            });
+        store_gains(&slot.gains, &gains);
+        slot.preamp.store(preamp.to_bits(), Ordering::Relaxed);
+        slot.rate.store(rate, Ordering::Relaxed);
+        self.leave();
+    }
+
+    pub(super) fn prepare_requested_rate(&self) {
+        let rate = self.requested_rate.swap(0, Ordering::Relaxed);
+        if rate != 0 {
+            self.prepare_rate(rate);
+        }
+    }
+
+    pub fn set(&self, on: bool, gains: &Gains, no_clip: bool) {
+        let mut settings = self.settings.lock().expect("EQ settings poisoned");
+        let sliders = gains.map(|g| {
+            if on && g.is_finite() {
+                g.clamp(-MAX_DB, MAX_DB)
+            } else {
+                0.0
+            }
+        });
+        if settings.sliders == sliders && settings.no_clip == no_clip {
+            return;
+        }
+        *settings = EqSettings { sliders, no_clip };
+        self.enter_control();
+        // Keep processing samples at the current coefficients while the control
+        // thread measures this exact starting curve's transition.
+        self.preparing.store(true, Ordering::Relaxed);
+        let active = self.active_rate.load(Ordering::Relaxed);
+        let from = load_gains(&self.live_gains);
+        self.leave();
+
+        let mut floor = 0.0_f32;
+        let solved = self.rates.each_ref().map(|slot| {
+            let rate = slot.rate.load(Ordering::Relaxed);
+            if rate == 0 {
+                return None;
+            }
+            let (target, preamp) = settings.solve(rate);
+            if rate == active && no_clip {
+                let far = (0..BANDS.len())
+                    .map(|i| (target[i] - from[i]).abs())
+                    .fold(0.0, f32::max);
+                // An intermediate curve can peak higher than either endpoint.
+                let partway = (1..8).map(|step| {
+                    headroom_db(
+                        &std::array::from_fn(|i| lerp(from[i], target[i], step as f32 / 8.0)),
+                        f64::from(rate),
+                    )
+                });
+                floor = partway.fold(preamp, f32::min) - (far * 0.06).min(1.0);
+            }
+            Some((target, preamp))
+        });
+
+        self.enter_control();
+        for (slot, solved) in self.rates.iter().zip(solved) {
+            if let Some((target, preamp)) = solved {
+                store_gains(&slot.gains, &target);
+                slot.preamp.store(preamp.to_bits(), Ordering::Relaxed);
+            }
+        }
+        self.transition_floor
+            .store(floor.to_bits(), Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Relaxed);
+        self.preparing.store(false, Ordering::Relaxed);
+        self.leave();
     }
 }
 
@@ -272,6 +423,7 @@ pub struct Eq {
     /// Frames per block.
     block: u32,
     seen: u32,
+    snap_pending: bool,
     /// A change glides from `from` to `target`, `step` of `steps` blocks along: the level
     /// goes down to `floor` over the first `down`, the filters move over the next `moving`,
     /// then after `SETTLE` the level goes up to `target_pre`.
@@ -302,12 +454,15 @@ pub struct Eq {
 
 impl Eq {
     pub fn new(params: std::sync::Arc<EqParams>, rate: u32, channels: u16) -> Self {
-        let initial_seen = params.version.load(Ordering::Acquire).wrapping_sub(1);
+        params.prepare_rate(44_100);
+        params.prepare_rate(48_000);
+        params.prepare_rate(rate);
         let mut eq = Self {
             params,
             rate: rate.max(1) as f64,
             block: (rate as f64 / BLOCKS_PER_SEC).round().max(1.0) as u32,
-            seen: initial_seen,
+            seen: 0,
+            snap_pending: true,
             from: [0.0; 10],
             from_pre: 0.0,
             target: [0.0; 10],
@@ -347,31 +502,39 @@ impl Eq {
         self.state.fill([[0.0; 2]; 10]);
     }
 
-    /// Snaps immediately to the latest `EqParams` without gliding (skipping the 7x `partway`
-    /// headroom sweep) and zeroes filter delay lines. Call off the real-time callback before
-    /// opening a stream so Frame 0 is strictly O(1) and already settled on the target curve.
+    pub fn reconfigure_sample_rate(&mut self, rate: u32) {
+        self.rate = f64::from(rate.max(1));
+        self.block = (self.rate / BLOCKS_PER_SEC).round().max(1.0) as u32;
+        self.frame = 0;
+        self.coefs = design_all(&self.gains, self.rate);
+        self.snap_to_latest();
+    }
+
+    /// Settles immediately on the published curve, or retries next block if
+    /// publication is in progress. Delay storage is reused across rate changes.
     pub fn snap_to_latest(&mut self) {
-        let version = self.params.version.load(Ordering::Acquire);
-        if version != self.seen {
-            let p = &self.params;
-            self.seen = version;
-            let on = p.on.load(Ordering::Relaxed);
-            let sliders = if on {
-                std::array::from_fn(|i| f32::from_bits(p.gains[i].load(Ordering::Relaxed)))
-            } else {
-                [0.0; 10]
-            };
-            let no_clip = p.no_clip.load(Ordering::Relaxed);
-            self.target = fit(&sliders, self.rate);
-            self.target_pre = if no_clip {
-                headroom_db(&self.target, self.rate)
-            } else {
-                0.0
-            };
-        } else if self.step == self.steps && self.pre_ramp == 0.0 {
-            self.reset_state();
-            return;
+        self.reset_state();
+        self.snap_pending = true;
+        if self.params.try_enter() {
+            if !self.params.preparing.load(Ordering::Relaxed) {
+                self.snap_published();
+            }
+            self.params.leave();
         }
+    }
+
+    fn snap_published(&mut self) {
+        let rate = self.rate as u32;
+        let Some((target, preamp)) = self.params.targets(rate) else {
+            self.params.requested_rate.store(rate, Ordering::Relaxed);
+            return;
+        };
+        self.target = target;
+        self.target_pre = preamp;
+        self.seen = self.params.version.load(Ordering::Relaxed);
+        self.snap_pending = false;
+        self.params.active_rate.store(rate, Ordering::Relaxed);
+        store_gains(&self.params.live_gains, &target);
         self.from = self.target;
         self.from_pre = self.target_pre;
         self.floor = self.target_pre;
@@ -391,42 +554,19 @@ impl Eq {
 
     /// Takes the settings, and starts gliding to them from wherever things are now.
     fn read(&mut self) {
-        let p = &self.params;
-        self.seen = p.version.load(Ordering::Acquire);
-        let on = p.on.load(Ordering::Relaxed);
-        let sliders = if on {
-            std::array::from_fn(|i| f32::from_bits(p.gains[i].load(Ordering::Relaxed)))
-        } else {
-            [0.0; 10]
+        let Some((target, preamp)) = self.params.targets(self.rate as u32) else {
+            return;
         };
-        // Turning it off still glides with room made, back up to flat's 0 dB.
-        let no_clip = p.no_clip.load(Ordering::Relaxed);
-        self.target = fit(&sliders, self.rate);
-        self.target_pre = if no_clip { headroom_db(&self.target, self.rate) } else { 0.0 };
+        self.seen = self.params.version.load(Ordering::Relaxed);
+        self.target = target;
+        self.target_pre = preamp;
         self.from = self.gains;
         self.from_pre = self.pre;
         let far = (0..BANDS.len())
             .map(|i| (self.target[i] - self.from[i]).abs())
             .fold(0.0, f32::max);
-        self.floor = self.from_pre.min(self.target_pre);
-        if no_clip {
-            // Partway, the curve can peak higher than at either end, so the level makes
-            // room for the loudest of a few points along the way (finer found under 0.05 dB
-            // more, inside the margin `headroom_db` leaves), and for how far filters on the
-            // move throw a low tone past it: ~0.55 dB lifting a big cut off sub-bass. Under
-            // 20 Hz, where music hardly goes, a full-scale tone can still go ~0.5 dB over
-            // for a moment; making room for that too would dip the level on every drag.
-            let partway = (1..8).map(|k| {
-                headroom_db(
-                    &std::array::from_fn(|i| lerp(self.from[i], self.target[i], k as f32 / 8.0)),
-                    self.rate,
-                )
-            });
-            let room = partway.fold(self.target_pre, f32::min) - (far * 0.06).min(1.0);
-            // Taken from what's needed, not from where the level is, so a drag restarting
-            // this every few blocks doesn't sink it further each time.
-            self.floor = self.floor.min(room);
-        }
+        let floor = f32::from_bits(self.params.transition_floor.load(Ordering::Relaxed));
+        self.floor = self.from_pre.min(self.target_pre).min(floor);
         let steps = |db: f32| (db / STEP_DB).ceil() as u32;
         (self.down, self.moving) = (steps(self.from_pre - self.floor), (far / MOVE_DB).ceil() as u32);
         self.step = 0;
@@ -440,7 +580,21 @@ impl Eq {
             self.pre_gain = 10f64.powf(self.pre as f64 / 20.0);
             self.pre_ramp = 0.0;
         }
-        if self.params.version.load(Ordering::Acquire) != self.seen {
+        if !self.params.try_enter() {
+            return;
+        }
+        if !self.params.preparing.load(Ordering::Relaxed) {
+            self.update_glide();
+        }
+        self.params.leave();
+    }
+
+    fn update_glide(&mut self) {
+        if self.snap_pending {
+            self.snap_published();
+            return;
+        }
+        if self.params.version.load(Ordering::Relaxed) != self.seen {
             self.read();
         }
         if self.step < self.steps {
@@ -461,6 +615,7 @@ impl Eq {
                     self.coefs[i] = design(i, g, self.rate);
                 }
             }
+            store_gains(&self.params.live_gains, &self.gains);
             // The level is down to the floor before the filters move and stays there until
             // they're done and rung out, so there's room for the curve all the way.
             let pre = if self.step <= self.down {
@@ -801,6 +956,48 @@ mod tests {
             e.process((k as f32 * 0.05).sin(), 0);
             assert_eq!(e.process(0.0, 1), 0.0, "{k}");
         }
+    }
+
+    #[test]
+    fn published_eq_transition_matches_the_reference_during_an_interrupted_glide() {
+        let rate = 48_000;
+        let (mut eq, params) = eq(true, PRESETS[1].1, true, rate);
+        params.set(true, &PRESETS[2].1, true);
+        for _ in 0..125 {
+            eq.update();
+        }
+        let start = eq.gains;
+        let target = fit(&PRESETS[3].1, f64::from(rate));
+        let preamp = headroom_db(&target, f64::from(rate));
+        let far = start
+            .iter()
+            .zip(target)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        let floor = (1..8)
+            .map(|step| {
+                headroom_db(
+                    &std::array::from_fn(|i| lerp(start[i], target[i], step as f32 / 8.0)),
+                    f64::from(rate),
+                )
+            })
+            .fold(preamp, f32::min)
+            - (far * 0.06).min(1.0);
+        let expected_floor = floor.min(eq.pre).min(preamp);
+
+        params.set(true, &PRESETS[3].1, true);
+        eq.update();
+        assert_eq!(eq.from, start);
+        assert_eq!(eq.target, target);
+        assert_eq!(eq.target_pre, preamp);
+        assert_eq!(eq.floor, expected_floor);
+        assert!(eq.step < eq.steps);
+
+        let state = eq.state.as_ptr();
+        params.prepare_rate(96_000);
+        eq.reconfigure_sample_rate(96_000);
+        assert_eq!(eq.state.as_ptr(), state);
+        assert_eq!(eq.gains, fit(&PRESETS[3].1, 96_000.0));
     }
 
     #[test]

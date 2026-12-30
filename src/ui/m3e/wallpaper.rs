@@ -135,7 +135,8 @@ pub fn load_wallpaper(path: &Path, max_dim: u32) -> Result<LoadedWallpaper, Wall
     }
 
     // Decode PNG or JPEG bytes off the UI thread.
-    let img = image::load_from_memory(&bytes).map_err(|e| WallpaperError::Decode(e.to_string()))?;
+    let img = bong::downloads::decode_image_bytes(&bytes, bong::downloads::WALLPAPER_DECODE_BYTES)
+        .map_err(|e| WallpaperError::Decode(e.to_string()))?;
     if img.width() == 0 || img.height() == 0 {
         return Err(WallpaperError::Decode("image has zero dimension".to_string()));
     }

@@ -948,7 +948,8 @@ async fn fetch_and_decode(
 }
 
 fn decode_square(bytes: &[u8]) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img =
+        bong::downloads::decode_image_bytes(bytes, bong::downloads::COVER_DECODE_BYTES).ok()?;
     let rgba = if img.width() == ARTWORK_DIM && img.height() == ARTWORK_DIM {
         img.into_rgba8()
     } else {

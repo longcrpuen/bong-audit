@@ -334,7 +334,7 @@ impl Db {
 
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;",
         )?;
 
         let db = Self {
@@ -1326,6 +1326,10 @@ mod tests {
             .query_row("PRAGMA mmap_size;", [], |r| r.get(0))
             .expect("mmap_size pragma");
 
+        let busy_timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .expect("busy_timeout pragma");
+        assert_eq!(busy_timeout, 5000);
         assert_eq!(journal_mode.to_lowercase(), "wal");
         assert_eq!(foreign_keys, 1);
         assert_eq!(cache_size, -1024);
