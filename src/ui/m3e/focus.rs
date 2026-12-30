@@ -25,7 +25,7 @@ use crate::ui::m3e::controls::{
     m3e_expressive_switch_alpha, m3e_skeleton_rect_alpha, m3e_state_layer_alpha,
 };
 use crate::ui::m3e::layers::M3eLayer;
-use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{FAST_SPATIAL, PANEL_SLIDE, SHEET_SLIDE, Spring1D, SpringSpec};
 use crate::ui::m3e::queue_list::{
     QUEUE_ROW_GAP, QUEUE_ROW_H, QueueScrollFade, paint_queue_track_row, queue_row_responses,
     queue_row_rounding, queue_scroll_area,
@@ -100,8 +100,9 @@ fn focus_tab_content(ui: &mut Ui, offset_y: f32) -> Ui {
     content
 }
 
-fn focus_backdrop_zoom(_open_progress: f32) -> f32 {
-    1.0
+#[inline]
+pub(super) fn focus_backdrop_zoom(open_progress: f32) -> f32 {
+    (1.0 + 0.05 * open_progress.max(0.0)).clamp(1.0, 1.06)
 }
 
 impl Default for FocusViewState {
@@ -110,7 +111,7 @@ impl Default for FocusViewState {
             auto_vibe_switch: ExpressiveSwitchState::default(),
             art_hover_spring: Spring1D::new(0.0, FAST_SPATIAL),
             disc_motion: shapes::ExpressiveDiscMotion::default(),
-            up_next_spring: Spring1D::new(1.0, PANEL_SLIDE),
+            up_next_spring: Spring1D::new(1.0, SHEET_SLIDE),
             up_next_open: true,
             panel_tab: FocusPanelTab::UpNext,
             panel_tab_indicator: NavIndicatorSpring::default(),
@@ -908,8 +909,9 @@ fn render_focus_top_bar_strip(
 }
 
 #[inline]
-pub(super) fn focus_unified_y_offset(screen_h: f32, focus_t: f32) -> f32 {
-    screen_h.max(0.0) * (1.0 - focus_t.clamp(0.0, 1.0))
+pub(super) fn focus_unified_y_offset(screen_h: f32, focus_raw: f32) -> f32 {
+    let t = focus_raw.clamp(0.0, 1.04);
+    screen_h.max(0.0) * (1.0 - t)
 }
 
 /// Single unified 1-layer opaque vertical slide-up / slide-down Focus View sheet starting at `y = 0`
@@ -924,13 +926,13 @@ pub(super) fn render_focus_sheet_overlay(
     is_dark: bool,
     classic: &ClassicShell,
     dt: f32,
-    focus_t: f32,
+    focus_raw: f32,
     bottom_inset: f32,
     focus_state: &mut FocusViewState,
     input: &mut ClassicFrameInput<'_>,
     out: &mut ClassicFrameOutput,
 ) -> FocusViewOutput {
-    let t = focus_t.clamp(0.0, 1.0);
+    let t = focus_raw.clamp(0.0, 1.0);
     if t <= 0.005 {
         focus_state.bg_popover_open = false;
         return FocusViewOutput::default();
@@ -940,10 +942,14 @@ pub(super) fn render_focus_sheet_overlay(
         return FocusViewOutput::default();
     }
     let top = screen.top();
-    let slide_offset = focus_unified_y_offset(screen.height(), t);
+    let slide_offset = focus_unified_y_offset(screen.height(), focus_raw);
+    let bottom_overscan = (-slide_offset).max(0.0);
     let full_sheet_rect = Rect::from_min_size(
         pos2(screen.left(), top + slide_offset),
-        vec2(screen.width().max(320.0), screen.height().max(120.0)),
+        vec2(
+            screen.width().max(320.0),
+            screen.height().max(120.0) + bottom_overscan,
+        ),
     );
     let visible_sheet = full_sheet_rect.intersect(screen);
     if !visible_sheet.is_positive() {
@@ -987,14 +993,14 @@ pub(super) fn render_focus_sheet_overlay(
             focus_out.needs_repaint |= focus_state.backdrop_cache.paint_focus_surface(
                 ctx,
                 &bg_painter,
-                full_sheet_rect,
+                screen,
                 visible_sheet,
                 effective_palette,
                 bg_mode,
                 classic.appearance.m3e.backdrop_preset,
                 classic.appearance.m3e.backdrop_seed,
                 is_dark,
-                focus_backdrop_zoom(t),
+                focus_backdrop_zoom(focus_raw),
                 dt,
             );
             // Block pointer clicks only over the visible portion above the bottom player bar.
@@ -1089,7 +1095,7 @@ fn render_focus_stage(
             let h = stage.height().max(220.0);
             let gap = 24.0;
 
-            focus_state.up_next_spring.set_spec(PANEL_SLIDE);
+            focus_state.up_next_spring.set_spec(SHEET_SLIDE);
             focus_state
                 .up_next_spring
                 .set_target(if focus_state.up_next_open { 1.0 } else { 0.0 });
@@ -1644,9 +1650,22 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_zoom_stays_at_native_scale_through_focus_open() {
-        for i in 0..=100 {
-            assert_eq!(super::focus_backdrop_zoom(i as f32 / 100.0), 1.0);
+    fn focus_backdrop_zoom_curves_monotonically_and_never_shrinks_below_one() {
+        assert_eq!(super::focus_backdrop_zoom(0.0), 1.0);
+        assert!((super::focus_backdrop_zoom(1.0) - 1.05).abs() < 1e-6);
+        let mut prev = super::focus_backdrop_zoom(0.0);
+        for i in 1..=100 {
+            let zoom = super::focus_backdrop_zoom(i as f32 / 100.0);
+            assert!(zoom >= prev, "zoom must be monotonically increasing: {zoom} < {prev}");
+            assert!(zoom >= 1.0);
+            prev = zoom;
+        }
+        assert!((prev - 1.05).abs() < 1e-6);
+        // Gentle overshoot zooms slightly past 1.05 and caps at 1.06; negative undershoot stays >= 1.0.
+        assert!(super::focus_backdrop_zoom(1.015) > 1.05 && super::focus_backdrop_zoom(1.015) < 1.06);
+        assert_eq!(super::focus_backdrop_zoom(2.0), 1.06);
+        for neg in [-0.01, -0.05, -1.0, f32::NAN] {
+            assert_eq!(super::focus_backdrop_zoom(neg), 1.0);
         }
     }
 
@@ -1655,7 +1674,7 @@ mod tests {
     #[test]
     fn focus_view_state_up_next_spring_defaults_and_snaps() {
         let mut state = FocusViewState::default();
-        assert_eq!(state.up_next_spring.spec, PANEL_SLIDE);
+        assert_eq!(state.up_next_spring.spec, SHEET_SLIDE);
         assert!(state.up_next_open);
         assert!((state.up_next_spring.value - 1.0).abs() < 1e-6);
         assert!(!state.up_next_spring.step(1.0 / 60.0));
@@ -1665,6 +1684,26 @@ mod tests {
         assert!((state.up_next_spring.value - 0.0).abs() < 1e-6);
         assert!(!state.up_next_spring.step(1.0 / 60.0));
         assert_eq!(state.panel_tab, FocusPanelTab::UpNext);
+    }
+
+    #[test]
+    fn focus_sheet_covers_full_screen_without_bottom_gap_during_overshoot() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        assert_eq!(focus_unified_y_offset(screen.height(), 0.0), screen.height());
+        assert_eq!(focus_unified_y_offset(screen.height(), 1.0), 0.0);
+        // Upward overshoot clamps at 1.04 and extends bottom_overscan so visible_sheet == screen.
+        for raw in [1.015_f32, 1.04, 1.20] {
+            let slide_offset = focus_unified_y_offset(screen.height(), raw);
+            assert!(slide_offset < 0.0 && slide_offset >= -screen.height() * 0.04 - 1e-3);
+            let bottom_overscan = (-slide_offset).max(0.0);
+            let full_sheet_rect = Rect::from_min_size(
+                pos2(screen.left(), screen.top() + slide_offset),
+                vec2(screen.width(), screen.height() + bottom_overscan),
+            );
+            let visible_sheet = full_sheet_rect.intersect(screen);
+            assert_eq!(visible_sheet, screen, "no bottom gap at raw={raw}");
+            assert!((full_sheet_rect.bottom() - screen.bottom()).abs() < 1e-3);
+        }
     }
 
     #[test]

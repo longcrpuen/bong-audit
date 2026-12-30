@@ -37,10 +37,10 @@ impl SpringSpec {
         }
     }
 
-    /// Critically damped (`zeta = 1.0`, zero overshoot) Focus sheet spring tokens (~500 ms braking tail).
+    /// M3E Expressive slow spatial sheet spring (`k = 140.0, zeta = 0.80`, ~1.5% micro-bounce at settle).
     #[inline]
     pub const fn focus_sheet(_preset: M3eMotionPreset) -> Self {
-        Self::new(190.0, 1.0)
+        SHEET_SLIDE
     }
 }
 
@@ -61,8 +61,10 @@ pub const DEFAULT_EFFECTS: SpringSpec = SpringSpec::new(1600.0, 1.0);
 pub const SLOW_EFFECTS: SpringSpec = SpringSpec::new(800.0, 1.0);
 /// Official M3E 7-shape loading indicator morph spring (subtle ~9.5% overshoot).
 pub const LOADING_MORPH: SpringSpec = SpringSpec::new(200.0, 0.60);
-/// Silky deceleration slide spring (~480–520 ms) for Focus Up Next & side drawers.
+/// Silky deceleration slide spring (~480–520 ms) for Action Island & Settings Accordion.
 pub const PANEL_SLIDE: SpringSpec = SpringSpec::new(180.0, 0.92);
+/// M3E Expressive slow spatial sheet spring (~1.5% micro-bounce at settle) for Focus Sheet & Queue Drawers.
+pub const SHEET_SLIDE: SpringSpec = SpringSpec::new(140.0, 0.80);
 
 /// 1D damped harmonic spring with frame-rate-independent fixed sub-stepping and
 /// deterministic zero-idle settling.
@@ -267,6 +269,7 @@ mod tests {
             ("DEFAULT_EFFECTS", DEFAULT_EFFECTS),
             ("LOADING_MORPH", LOADING_MORPH),
             ("PANEL_SLIDE", PANEL_SLIDE),
+            ("SHEET_SLIDE", SHEET_SLIDE),
         ];
 
         for (name, spec) in specs {
@@ -376,41 +379,47 @@ mod tests {
     }
 
     #[test]
-    fn focus_sheet_spring_is_critically_damped_with_zero_overshoot() {
+    fn focus_sheet_spring_uses_sheet_slide_with_gentle_overshoot_and_zero_idle_settle() {
         for preset in M3eMotionPreset::ALL {
             let spec = SpringSpec::focus_sheet(preset);
-            assert_eq!(spec.damping_ratio, 1.0);
+            assert_eq!(spec, SHEET_SLIDE);
+            assert_eq!(spec.stiffness, 140.0);
+            assert_eq!(spec.damping_ratio, 0.80);
 
             let mut open = Spring1D::new(0.0, spec);
             open.set_target(1.0);
-            for _ in 0..180 {
+            let mut max_open = 0.0_f32;
+            for _ in 0..240 {
                 let moving = open.step(1.0 / 60.0);
-                assert!(
-                    (-1e-4..=1.0 + 1e-4).contains(&open.value),
-                    "{preset:?} focus open overshot bounds: {}",
-                    open.value
-                );
+                max_open = max_open.max(open.value);
                 if !moving {
                     break;
                 }
             }
+            assert!(
+                max_open > 1.0 && max_open < 1.04,
+                "{preset:?} SHEET_SLIDE open must have gentle positive overshoot in (1.0, 1.04), got {max_open}"
+            );
             assert!(open.is_settled());
             assert_eq!(open.value, 1.0);
+            assert!(!open.step(1.0 / 60.0), "settled SHEET_SLIDE must not request repaint");
 
             open.set_target(0.0);
-            for _ in 0..180 {
+            let mut min_close = 1.0_f32;
+            for _ in 0..240 {
                 let moving = open.step(1.0 / 60.0);
-                assert!(
-                    (-1e-4..=1.0 + 1e-4).contains(&open.value),
-                    "{preset:?} focus close overshot bounds: {}",
-                    open.value
-                );
+                min_close = min_close.min(open.value);
                 if !moving {
                     break;
                 }
             }
+            assert!(
+                min_close > -0.04,
+                "{preset:?} SHEET_SLIDE close undershot bounds: {min_close}"
+            );
             assert!(open.is_settled());
             assert_eq!(open.value, 0.0);
+            assert!(!open.step(1.0 / 60.0), "settled SHEET_SLIDE close must not request repaint");
         }
     }
 
@@ -441,13 +450,14 @@ mod tests {
 
         for preset in M3eMotionPreset::ALL {
             let fs_spec = SpringSpec::focus_sheet(preset);
-            assert_eq!(fs_spec, SpringSpec::new(190.0, 1.0));
+            assert_eq!(fs_spec, SHEET_SLIDE);
             let mut fs = Spring1D::new(0.0, fs_spec);
             fs.set_target(1.0);
             let mut fs_steps_99 = 0usize;
-            for step in 1..=180 {
+            let mut peak = 0.0_f32;
+            for step in 1..=240 {
                 let moving = fs.step(dt);
-                assert!(fs.value <= 1.0 + 1e-4, "focus_sheet must have zero overshoot");
+                peak = peak.max(fs.value);
                 if fs_steps_99 == 0 && fs.value >= 0.99 {
                     fs_steps_99 = step;
                 }
@@ -457,9 +467,12 @@ mod tests {
             }
             let fs_ms_99 = fs_steps_99 as f32 * dt * 1000.0;
             assert!(
-                fs_ms_99 > 350.0 && fs_ms_99 < 900.0,
-                "focus_sheet 99% settle time {fs_ms_99:.1}ms out of expected range"
+                fs_ms_99 > 300.0 && fs_ms_99 < 900.0,
+                "focus_sheet 99% arrive time {fs_ms_99:.1}ms out of expected range"
             );
+            assert!(peak > 1.0 && peak < 1.04, "SHEET_SLIDE peak {peak} out of gentle bounce range");
+            assert!(fs.is_settled());
+            assert_eq!(fs.value, 1.0);
             assert!(!fs.step(dt), "settled focus_sheet must not request repaint");
         }
     }

@@ -55,10 +55,13 @@ use crate::ui::m3e::controls::{
     m3e_vertical_scroll,
 };
 use crate::ui::m3e::focus::{
-    FocusViewState, focus_unified_y_offset, m3e_drag_theme, render_focus_sheet_overlay,
+    FocusViewState, focus_backdrop_zoom, focus_unified_y_offset, m3e_drag_theme,
+    render_focus_sheet_overlay,
 };
 use crate::ui::m3e::layers::{self, M3eLayer};
-use crate::ui::m3e::motion::{FAST_EFFECTS, FAST_SPATIAL, PANEL_SLIDE, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{
+    FAST_EFFECTS, FAST_SPATIAL, PANEL_SLIDE, SHEET_SLIDE, Spring1D, SpringSpec,
+};
 use crate::ui::m3e::queue_list::{
     QUEUE_LIST_TOP_PAD, QUEUE_ROW_GAP, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, QueueScrollFade,
     paint_queue_track_row, queue_row_responses, queue_row_rounding, queue_scroll_area,
@@ -620,7 +623,7 @@ impl Default for M3eShellState {
             focus_state: FocusViewState::default(),
             pending_drag_remove: None,
             queue_drawer_open: false,
-            queue_drawer_spring: Spring1D::new(0.0, PANEL_SLIDE),
+            queue_drawer_spring: Spring1D::new(0.0, SHEET_SLIDE),
             queue_auto_vibe_switch: ExpressiveSwitchState::default(),
             last_top_drag_rect: Rect::NOTHING,
             last_nav_pill_rect: Rect::NOTHING,
@@ -1228,7 +1231,8 @@ impl M3eShellState {
         }
         self.focus_spring.set_target(if in_focus { 1.0 } else { 0.0 });
         let focus_spring_repaint = self.focus_spring.step(dt);
-        let focus_t = self.focus_spring.value.clamp(0.0, 1.0);
+        let focus_raw = self.focus_spring.value;
+        let focus_t = focus_raw.clamp(0.0, 1.0);
         let focus_visible = in_focus || focus_t > 0.005;
 
         if in_focus {
@@ -1260,7 +1264,7 @@ impl M3eShellState {
                     &palette,
                     classic.appearance.m3e.backdrop_preset,
                     classic.appearance.m3e.backdrop_seed,
-                    1.0,
+                    focus_backdrop_zoom(focus_raw),
                     dt,
                 );
             };
@@ -1582,7 +1586,7 @@ impl M3eShellState {
                 is_dark,
                 classic,
                 dt,
-                focus_t,
+                focus_raw,
                 bar_panel_h,
                 &mut self.focus_state,
                 &mut input,
@@ -1979,11 +1983,12 @@ impl M3eShellState {
             self.last_queue_drawer_rect = None;
             return (false, false);
         }
-        self.queue_drawer_spring.set_spec(PANEL_SLIDE);
+        self.queue_drawer_spring.set_spec(SHEET_SLIDE);
         self.queue_drawer_spring
             .set_target(if self.queue_drawer_open { 1.0 } else { 0.0 });
         let is_animating = self.queue_drawer_spring.step(dt);
-        let q = self.queue_drawer_spring.value.clamp(0.0, 1.0);
+        let q_raw = self.queue_drawer_spring.value.clamp(0.0, 1.04);
+        let q = q_raw.clamp(0.0, 1.0);
         if !self.queue_drawer_open && q <= 0.01 && !is_animating {
             self.last_queue_drawer_rect = None;
             return (false, false);
@@ -2001,6 +2006,7 @@ impl M3eShellState {
         )
         .min((screen.width() - 320.0).max(260.0).min(screen.width()));
         let visible_w = (drawer_w * q).max(1.0);
+        let bounce_overshoot_x = (drawer_w * (q_raw - q)).max(0.0);
         let mut body_repaint = false;
         let mut visible_sheet = Rect::NOTHING;
         let bar_style = classic.appearance.m3e.player_bar_style;
@@ -2021,19 +2027,34 @@ impl M3eShellState {
                 if !panel_rect.is_positive() {
                     return;
                 }
-                visible_sheet = panel_rect;
+                let visible_bounds = Rect::from_min_max(
+                    pos2(
+                        (panel_rect.left() - bounce_overshoot_x).max(screen.left()),
+                        panel_rect.top(),
+                    ),
+                    pos2(panel_rect.right().min(screen.right()), panel_rect.bottom()),
+                );
+                visible_sheet = visible_bounds;
                 let sheet_rect = Rect::from_min_size(
-                    panel_rect.min,
+                    pos2(panel_rect.left() - bounce_overshoot_x, panel_rect.top()),
                     vec2(drawer_w, panel_rect.height()),
                 );
-                ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                let bg_rect = Rect::from_min_max(
+                    sheet_rect.min,
+                    pos2(
+                        (sheet_rect.right() + 24.0).max(screen.right() + 24.0),
+                        sheet_rect.bottom(),
+                    ),
+                );
+                let clip_rect = visible_bounds.intersect(screen);
+                ui.set_clip_rect(clip_rect);
                 let drawer_radius = CornerRadius {
                     nw: 26,
                     sw: 26,
                     ne: 0,
                     se: 0,
                 };
-                ui.painter().rect_filled(sheet_rect, drawer_radius, palette.surface_container_low);
+                ui.painter().rect_filled(bg_rect, drawer_radius, palette.surface_container_low);
 
                 ui.scope_builder(
                     UiBuilder::new()
@@ -2041,7 +2062,7 @@ impl M3eShellState {
                         .max_rect(sheet_rect)
                         .layout(Layout::top_down(Align::LEFT)),
                     |ui| {
-                        ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                        ui.set_clip_rect(clip_rect);
                         let header_rect = Rect::from_min_size(
                             pos2(sheet_rect.left() + 16.0, sheet_rect.top() + 14.0),
                             vec2((sheet_rect.width() - 30.0).max(120.0), 34.0),
@@ -11738,8 +11759,9 @@ mod tests {
     }
 
     #[test]
-    fn outer_backdrop_stays_at_native_scale_through_focus_transitions() {
+    fn shared_camera_backdrop_zoom_matches_between_outer_shell_and_focus_transitions() {
         let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.classic.appearance.m3e.focus_bg_mode = bong::config::PlayerSurfaceBgMode::AppBackdrop;
         h.state.active_track = Some(sample_track(81, "Unified Focus Track"));
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
@@ -11748,7 +11770,7 @@ mod tests {
 
         let (closed, _) = h.step(&ctx, screen, time, Vec::new(), false);
         assert_eq!(h.shell.focus_spring.value, 0.0);
-        let texture = closed
+        let outer_texture = closed
             .shapes
             .iter()
             .find_map(|entry| match &entry.shape {
@@ -11763,37 +11785,89 @@ mod tests {
             })
             .expect("outer backdrop texture");
 
+        let rect_approx_eq = |a: Rect, b: Rect| {
+            (a.left() - b.left()).abs() < 1e-2
+                && (a.top() - b.top()).abs() < 1e-2
+                && (a.right() - b.right()).abs() < 1e-2
+                && (a.bottom() - b.bottom()).abs() < 1e-2
+        };
+
         for target in [1.0, 0.0] {
             h.shell.toggle_focus();
-            let mut saw_visible_transition = false;
-            for _ in 0..160 {
+            let mut saw_shared_transition = false;
+            let mut saw_zoomed_in = false;
+            for _ in 0..240 {
                 time += 0.016;
                 let (out, _) = h.step(&ctx, screen, time, Vec::new(), false);
                 let progress = h.shell.focus_spring.value;
-                let backdrop = out.shapes.iter().find_map(|entry| match &entry.shape {
-                    Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+                let expected = crate::ui::m3e::backdrop_cache::overscan_rect(
+                    screen,
+                    focus_backdrop_zoom(progress),
+                );
+                let outer_bounds = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id == outer_texture => {
+                        Some(mesh.calc_bounds())
+                    }
                     _ => None,
                 });
+                let focus_bounds = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Mesh(mesh)
+                        if mesh.texture_id != egui::TextureId::default()
+                            && mesh.texture_id != outer_texture
+                            && mesh.calc_bounds().width() >= screen.width() - 0.5
+                            && mesh.calc_bounds().height() >= screen.height() - 0.5 =>
+                    {
+                        Some(mesh.calc_bounds())
+                    }
+                    _ => None,
+                });
+
                 if progress < 0.999 {
-                    assert_eq!(backdrop, Some(screen), "Focus progress {progress}");
-                    saw_visible_transition |= progress > 0.0;
+                    let ob = outer_bounds.expect("outer backdrop must render before opaque Focus");
+                    assert!(
+                        rect_approx_eq(ob, expected),
+                        "outer backdrop bounds {ob:?} != expected {expected:?} at progress {progress}"
+                    );
+                    if progress > 0.05 {
+                        if let Some(fb) = focus_bounds {
+                            assert!(
+                                rect_approx_eq(fb, expected),
+                                "inner Focus backdrop bounds {fb:?} != expected {expected:?} at progress {progress}"
+                            );
+                            assert!(
+                                rect_approx_eq(ob, fb),
+                                "outer {ob:?} and inner {fb:?} backdrops must share exact zoom scale"
+                            );
+                            saw_shared_transition = true;
+                        }
+                    }
                 } else {
                     assert_eq!(
-                        backdrop, None,
+                        outer_bounds, None,
                         "opaque Focus should occlude the outer backdrop"
                     );
+                    if let Some(fb) = focus_bounds {
+                        assert!(
+                            rect_approx_eq(fb, expected),
+                            "settled Focus backdrop bounds {fb:?} != expected {expected:?}"
+                        );
+                        saw_zoomed_in |= expected.width() > screen.width() + 40.0;
+                    }
                 }
-                if progress == target {
+                if !h.shell.needs_repaint() && (progress - target).abs() < 1e-4 {
                     break;
                 }
             }
-            assert!(saw_visible_transition);
+            assert!(saw_shared_transition, "expected mid-transition frames with shared camera zoom");
+            if target == 1.0 {
+                assert!(saw_zoomed_in, "expected Focus open to reach ~1.05x zoom");
+            }
             assert_eq!(h.shell.focus_spring.value, target);
         }
     }
 
     #[test]
-    fn focus_sheet_starts_at_y_zero_with_critically_damped_spring_and_restores_tab() {
+    fn focus_sheet_starts_at_y_zero_with_sheet_slide_overshoot_and_restores_tab() {
         let mut h = TestShellHarness::new(M3eDestination::Explore);
         h.state.active_track = Some(sample_track(81, "Unified Focus Track"));
         let ctx = egui::Context::default();
@@ -11803,22 +11877,53 @@ mod tests {
         let mut t = 0.016;
         let _ = h.step(&ctx, screen, t, Vec::new(), false);
         assert_eq!(h.shell.destination, M3eDestination::Explore);
-        assert_eq!(h.shell.focus_spring.spec.damping_ratio, 1.0);
+        assert_eq!(h.shell.focus_spring.spec, SHEET_SLIDE);
 
         h.shell.toggle_focus();
         let mut settled_out = egui::FullOutput::default();
-        for _ in 0..160 {
+        let mut max_focus_val = 0.0_f32;
+        let mut checked_overshoot_bottom = false;
+        for _ in 0..240 {
             t += 0.016;
-            assert!(
-                (-1e-4..=1.0 + 1e-4).contains(&h.shell.focus_spring.value),
-                "critically damped focus_spring must never overshoot: {}",
-                h.shell.focus_spring.value
-            );
-            settled_out = h.step(&ctx, screen, t, Vec::new(), false).0;
+            let (out, _) = h.step(&ctx, screen, t, Vec::new(), false);
+            let v = h.shell.focus_spring.value;
+            max_focus_val = max_focus_val.max(v);
+            assert!(v < 1.04, "SHEET_SLIDE focus_spring overshoot exceeded safe cap: {v}");
+            if v > 1.001 {
+                let has_full_height_sheet = out.shapes.iter().any(|cs| {
+                    fn walk(shape: &Shape, screen: Rect) -> bool {
+                        match shape {
+                            Shape::Rect(rs)
+                                if rs.rect.left() <= screen.left() + 0.5
+                                    && rs.rect.top() <= screen.top() + 0.5
+                                    && rs.rect.right() >= screen.right() - 0.5
+                                    && rs.rect.bottom() >= screen.bottom() - 0.5
+                                    && rs.fill.a() == 255 =>
+                            {
+                                true
+                            }
+                            Shape::Vec(v) => v.iter().any(|s| walk(s, screen)),
+                            _ => false,
+                        }
+                    }
+                    walk(&cs.shape, screen)
+                });
+                assert!(
+                    has_full_height_sheet,
+                    "Focus sheet must cover screen.bottom() without a bottom gap at overshoot {v}"
+                );
+                checked_overshoot_bottom = true;
+            }
+            settled_out = out;
             if !h.shell.needs_repaint() {
                 break;
             }
         }
+        assert!(
+            max_focus_val > 1.0 && max_focus_val < 1.04,
+            "expected gentle positive SHEET_SLIDE overshoot, got {max_focus_val}"
+        );
+        assert!(checked_overshoot_bottom);
         assert!(!h.shell.needs_repaint());
 
         // Focus background sheet must start flush at y = 0.0 (zero 58 px TOP_BAR_H seam).
@@ -11844,7 +11949,7 @@ mod tests {
 
         // Closing Focus restores exact previous tab (Explore).
         h.shell.toggle_focus();
-        for _ in 0..160 {
+        for _ in 0..240 {
             t += 0.016;
             let _ = h.step(&ctx, screen, t, Vec::new(), false);
             if !h.shell.needs_repaint() {
@@ -11853,6 +11958,70 @@ mod tests {
         }
         assert!(!h.shell.is_focus_open());
         assert_eq!(h.shell.destination, M3eDestination::Explore);
+    }
+
+    #[test]
+    fn global_queue_drawer_uses_sheet_slide_and_stays_flush_to_right_edge_on_overshoot() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.state.active_track = Some(sample_track(81, "Queue Overshoot Track"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut t = 0.016;
+        let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        assert_eq!(h.shell.queue_drawer_spring.spec, SHEET_SLIDE);
+
+        h.shell.toggle_queue_drawer();
+        let mut max_q = 0.0_f32;
+        let mut checked_overshoot_flush = false;
+        for _ in 0..240 {
+            t += 0.016;
+            let (out, _) = h.step(&ctx, screen, t, Vec::new(), false);
+            let q = h.shell.queue_drawer_spring.value;
+            max_q = max_q.max(q);
+            if q > 1.001 {
+                let drawer_rect = h
+                    .shell
+                    .last_queue_drawer_rect()
+                    .expect("queue drawer rect during overshoot");
+                assert!(
+                    (drawer_rect.right() - screen.right()).abs() < 0.5,
+                    "queue drawer must stay flush to screen.right() during overshoot {q}: {drawer_rect:?}"
+                );
+                let has_right_overscan_bg = out.shapes.iter().any(|cs| {
+                    fn walk(shape: &Shape, screen: Rect, drawer_rect: Rect) -> bool {
+                        match shape {
+                            Shape::Rect(rs)
+                                if (rs.rect.left() - drawer_rect.left()).abs() < 1.0
+                                    && rs.rect.right() >= screen.right() + 20.0
+                                    && rs.rect.height() >= drawer_rect.height() - 1.0
+                                    && rs.fill.a() == 255 =>
+                            {
+                                true
+                            }
+                            Shape::Vec(v) => v.iter().any(|s| walk(s, screen, drawer_rect)),
+                            _ => false,
+                        }
+                    }
+                    walk(&cs.shape, screen, drawer_rect)
+                });
+                assert!(
+                    has_right_overscan_bg,
+                    "queue drawer background must extend past screen.right() with overscan during overshoot {q}"
+                );
+                checked_overshoot_flush = true;
+            }
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        assert!(
+            max_q > 1.0 && max_q < 1.04,
+            "expected gentle positive SHEET_SLIDE overshoot for queue drawer, got {max_q}"
+        );
+        assert!(checked_overshoot_flush);
+        assert!(!h.shell.needs_repaint());
+        assert_eq!(h.shell.queue_drawer_spring.value, 1.0);
     }
 
     #[test]
@@ -12580,7 +12749,7 @@ mod tests {
         assert!(
             h.shell.focus_state.up_next_spring.value > 0.01
                 && h.shell.focus_state.up_next_spring.value < 0.99,
-            "R5: Focus Up Next must animate smoothly via PANEL_SLIDE, got {}",
+            "R5: Focus Up Next must animate smoothly via SHEET_SLIDE, got {}",
             h.shell.focus_state.up_next_spring.value
         );
 
