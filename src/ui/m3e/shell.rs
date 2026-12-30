@@ -1999,15 +1999,16 @@ impl M3eShellState {
             .set_target(if self.queue_drawer_open { 1.0 } else { 0.0 });
         let wake_dt = ctx.input(|i| i.predicted_dt).clamp(0.001, 1.0 / 60.0);
         let is_animating = self.queue_drawer_spring.step_waking(dt, wake_dt);
-        let q_raw = self.queue_drawer_spring.value.clamp(0.0, 1.04);
-        let q = q_raw.clamp(0.0, 1.0);
-        if !self.queue_drawer_open && q <= 0.01 && !is_animating {
+        let q_raw = self.queue_drawer_spring.value.clamp(0.0, 1.08);
+        if !self.queue_drawer_open && q_raw <= 0.01 && !is_animating {
             self.last_queue_drawer_rect = None;
             return (false, false);
         }
 
         let screen = ctx.screen_rect();
-        if screen.width() <= 0.0 || screen.height() <= 0.0 {
+        let available = ctx.available_rect();
+        let max_visible_w = (available.width() - 320.0).max(0.0);
+        if max_visible_w < 1.0 || available.height() <= 0.0 {
             self.last_queue_drawer_rect = None;
             return (is_animating, false);
         }
@@ -2016,9 +2017,8 @@ impl M3eShellState {
             classic.appearance.queue_drawer_width,
             screen.width(),
         )
-        .min((screen.width() - 320.0).max(260.0).min(screen.width()));
-        let visible_w = (drawer_w * q).max(1.0);
-        let bounce_overshoot_x = (drawer_w * (q_raw - q)).max(0.0);
+        .min(max_visible_w);
+        let visible_w = (drawer_w * q_raw).clamp(1.0, max_visible_w);
         let mut body_repaint = false;
         let mut visible_sheet = Rect::NOTHING;
         let bar_style = classic.appearance.m3e.player_bar_style;
@@ -2039,17 +2039,11 @@ impl M3eShellState {
                 if !panel_rect.is_positive() {
                     return;
                 }
-                let visible_bounds = Rect::from_min_max(
-                    pos2(
-                        (panel_rect.left() - bounce_overshoot_x).max(screen.left()),
-                        panel_rect.top(),
-                    ),
-                    pos2(panel_rect.right().min(screen.right()), panel_rect.bottom()),
-                );
-                visible_sheet = visible_bounds;
+                visible_sheet = panel_rect.intersect(screen);
+                // Keep the full layout during reveal and give it the extra reserved width at the peak.
                 let sheet_rect = Rect::from_min_size(
-                    pos2(panel_rect.left() - bounce_overshoot_x, panel_rect.top()),
-                    vec2(drawer_w, panel_rect.height()),
+                    panel_rect.min,
+                    vec2(drawer_w.max(panel_rect.width()), panel_rect.height()),
                 );
                 let bg_rect = Rect::from_min_max(
                     sheet_rect.min,
@@ -2058,7 +2052,7 @@ impl M3eShellState {
                         sheet_rect.bottom(),
                     ),
                 );
-                let clip_rect = visible_bounds.intersect(screen);
+                let clip_rect = visible_sheet;
                 ui.set_clip_rect(clip_rect);
                 let drawer_radius = CornerRadius {
                     nw: 26,
@@ -11982,6 +11976,10 @@ mod tests {
         let mut t = 0.016;
         let _ = h.step(&ctx, screen, t, Vec::new(), false);
         assert_eq!(h.shell.queue_drawer_spring.spec, SHEET_SLIDE);
+        let base_w = crate::ui::classic::queue::clamp_queue_drawer_width(
+            h.classic.appearance.queue_drawer_width,
+            screen.width(),
+        );
 
         h.shell.toggle_queue_drawer();
         let mut max_q = 0.0_f32;
@@ -11991,11 +11989,17 @@ mod tests {
             let (out, _) = h.step(&ctx, screen, t, Vec::new(), false);
             let q = h.shell.queue_drawer_spring.value;
             max_q = max_q.max(q);
+            let drawer_rect = h.shell.last_queue_drawer_rect().expect("animated queue drawer");
+            let central_rect = h.shell.last_central_panel_rect.expect("central panel beside queue");
+            assert!(
+                (drawer_rect.width() - (base_w * q).max(1.0)).abs() < 1.0,
+                "queue width must follow the spring across 1.0, got {drawer_rect:?} at {q}"
+            );
+            assert!(
+                (central_rect.right() - drawer_rect.left()).abs() < 1.0,
+                "central content must end at the animated queue edge"
+            );
             if q > 1.001 {
-                let drawer_rect = h
-                    .shell
-                    .last_queue_drawer_rect()
-                    .expect("queue drawer rect during overshoot");
                 assert!(
                     (drawer_rect.right() - screen.right()).abs() < 0.5,
                     "queue drawer must stay flush to screen.right() during overshoot {q}: {drawer_rect:?}"
@@ -12028,11 +12032,38 @@ mod tests {
             }
         }
         assert!(
-            max_q > 1.0 && max_q < 1.04,
-            "expected gentle positive SHEET_SLIDE overshoot for queue drawer, got {max_q}"
+            (1.025..=1.045).contains(&max_q),
+            "expected 2.5–4.5% SHEET_SLIDE overshoot for queue drawer, got peak {max_q}"
         );
         assert!(checked_overshoot_flush);
         assert!(!h.shell.needs_repaint());
+        assert_eq!(h.shell.queue_drawer_spring.value, 1.0);
+    }
+
+    #[test]
+    fn global_queue_drawer_preserves_central_panel_width_during_overshoot() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.classic.appearance.queue_drawer_width = 520.0;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 800.0));
+        h.shell.toggle_queue_drawer();
+
+        let mut saw_width_cap = false;
+        for i in 1..=120 {
+            let _ = h.step(&ctx, screen, i as f64 / 60.0, Vec::new(), false);
+            let drawer = h.shell.last_queue_drawer_rect().expect("animated queue drawer");
+            let central = h.shell.last_central_panel_rect.expect("central panel beside queue");
+            assert!(central.width() >= 320.0);
+            assert!((central.right() - drawer.left()).abs() < 1.0);
+            if h.shell.queue_drawer_spring.value * 520.0 > 531.0 {
+                assert!((drawer.width() - 530.0).abs() < 1.0);
+                saw_width_cap = true;
+            }
+            if !h.shell.needs_repaint() {
+                break;
+            }
+        }
+        assert!(saw_width_cap);
         assert_eq!(h.shell.queue_drawer_spring.value, 1.0);
     }
 

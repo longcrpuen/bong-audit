@@ -1106,16 +1106,17 @@ fn render_focus_stage(
                 .up_next_spring
                 .set_target(if focus_state.up_next_open { 1.0 } else { 0.0 });
             focus_out.needs_repaint |= focus_state.up_next_spring.step_waking(pass_dt, wake_dt);
-            let p = focus_state.up_next_spring.value.clamp(0.0, 1.0);
+            let p_raw = focus_state.up_next_spring.value.clamp(0.0, 1.08);
 
             let open_left_w = ((w - gap) * 0.47).floor().max(180.0);
             let open_right_w = (w - open_left_w - gap).max(180.0);
-            let left_w = w + (open_left_w - w) * p;
+            let left_w = (w + (open_left_w - w) * p_raw).max(0.0);
             let left_rect = Rect::from_min_size(stage.min, vec2(left_w, h));
-            let panel_alpha = focus_panel_alpha(p, focus_state.up_next_open) * vis_t;
-            let right_rect = (p > 0.005 && panel_alpha > 0.005).then(|| {
+            let panel_alpha = focus_panel_alpha(p_raw, focus_state.up_next_open) * vis_t;
+            let right_rect = (p_raw > 0.005 && panel_alpha > 0.005).then(|| {
                 let right_left = stage.left() + left_w + gap;
-                Rect::from_min_size(pos2(right_left, stage.top()), vec2(open_right_w, h))
+                let right_w = open_right_w.max(w - left_w - gap);
+                Rect::from_min_size(pos2(right_left, stage.top()), vec2(right_w, h))
             });
 
             // Left stage: large centered artwork + title + artist.
@@ -1139,12 +1140,15 @@ fn render_focus_stage(
                             &classic.theme.classic,
                             false,
                         );
-                    let art_dim =
-                        closed_layout.art_dim + (open_layout.art_dim - closed_layout.art_dim) * p;
-                    let top_pad =
-                        closed_layout.top_pad + (open_layout.top_pad - closed_layout.top_pad) * p;
-                    let gap_after_art = closed_layout.gap_after_art
-                        + (open_layout.gap_after_art - closed_layout.gap_after_art) * p;
+                    let art_dim = (closed_layout.art_dim
+                        + (open_layout.art_dim - closed_layout.art_dim) * p_raw)
+                        .max(0.0);
+                    let top_pad = (closed_layout.top_pad
+                        + (open_layout.top_pad - closed_layout.top_pad) * p_raw)
+                        .max(0.0);
+                    let gap_after_art = (closed_layout.gap_after_art
+                        + (open_layout.gap_after_art - closed_layout.gap_after_art) * p_raw)
+                        .max(0.0);
                     ui.vertical_centered(|ui| {
                         ui.add_space(top_pad);
                         let (art_base, art_resp) = ui.allocate_exact_size(
@@ -2316,9 +2320,20 @@ mod tests {
             )
         };
 
+        focus_state.up_next_spring.value = 1.04;
+        let overshoot_frame = step(&mut focus_state, Vec::new(), 0.08);
+        let overshoot = focus_state.up_next_spring.value;
+        assert!(overshoot > 1.0);
+        let overshoot_up_pt = find_text(&overshoot_frame.shapes, "Up Next (2)")
+            .expect("Up Next tab during overshoot");
+        assert_eq!(focus_panel_alpha(overshoot, true), 1.0);
+        assert_eq!(focus_panel_alpha(-overshoot, false), 0.0);
+
+        focus_state.up_next_spring.snap(1.0);
         let frame = step(&mut focus_state, Vec::new(), 0.1);
         let up_pt = find_text(&frame.shapes, "Up Next (2)").expect("Up Next (2) card tab");
         let rel_pt = find_text(&frame.shapes, "Related (2)").expect("Related (2) card tab");
+        assert!(overshoot_up_pt.x < up_pt.x - 10.0, "the queue split must move past its resting position");
         assert!(up_pt.y > TOP_BAR_H, "Up Next tab must sit inside right card header, not top bar");
         assert!(rel_pt.y > TOP_BAR_H, "Related tab must sit inside right card header, not top bar");
 
