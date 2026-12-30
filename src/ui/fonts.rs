@@ -943,17 +943,25 @@ pub fn install_m3e_fonts(
     true
 }
 
-/// Generation-gated font installer: calls `ctx.set_fonts(...)` ONLY when `(family, all_bold)` changes.
+/// Installs the Classic definitions when switching UI families or changing the Classic font.
 pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily, all_bold: bool) -> bool {
     let cache_id = egui::Id::new("bong_installed_font_family");
+    let m3e_id = egui::Id::new("bong_installed_m3e_fonts");
+    let pairing_id = egui::Id::new("bong_installed_m3e_pairing");
     let key = (family, all_bold);
-    let already_installed =
-        ctx.data(|d| d.get_temp::<(UiFontFamily, bool)>(cache_id) == Some(key));
+    let already_installed = ctx.data(|d| {
+        d.get_temp::<(UiFontFamily, bool)>(cache_id) == Some(key)
+            && d.get_temp::<bool>(m3e_id) != Some(true)
+    });
     if already_installed {
         return false;
     }
     ctx.set_fonts(build_font_definitions(family, all_bold));
-    ctx.data_mut(|d| d.insert_temp(cache_id, key));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id, key);
+        d.remove_temp::<bool>(m3e_id);
+        d.remove_temp::<M3eFontPairing>(pairing_id);
+    });
     tracing::info!(
         "Installed 5-weight Vietnamese font family: {} (all_bold={})",
         family.display_name(),
@@ -983,6 +991,37 @@ pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m3e_fonts_reinstall_after_switching_to_classic_with_the_same_base_font() {
+        let ctx = egui::Context::default();
+        let pairing = M3eFontPairing::Editorial;
+        let display_family = FontFamily::Name("m3e_display".into());
+        let classic_defs = build_font_definitions(UiFontFamily::Inter, false);
+        let m3e_defs = build_m3e_font_definitions(false, pairing);
+        assert_ne!(
+            classic_defs.families.get(&display_family),
+            m3e_defs.families.get(&display_family)
+        );
+        let assert_display_chain = |expected: &FontDefinitions| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|f| {
+                    assert_eq!(
+                        f.lock().fonts.definitions().families.get(&display_family),
+                        expected.families.get(&display_family)
+                    );
+                });
+            });
+        };
+
+        assert!(install_m3e_fonts(&ctx, false, pairing));
+        assert_display_chain(&m3e_defs);
+        assert!(install_fonts(&ctx, UiFontFamily::Inter, false));
+        assert_display_chain(&classic_defs);
+        assert!(install_m3e_fonts(&ctx, false, pairing));
+        assert_display_chain(&m3e_defs);
+        assert!(!install_m3e_fonts(&ctx, false, pairing));
+    }
 
     #[test]
     fn font_registry_maps_display_to_bold_with_regular_fallback_chains() {

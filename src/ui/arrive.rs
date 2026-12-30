@@ -65,6 +65,10 @@ fn state_id() -> Id {
     Id::new("bong_arrive_state")
 }
 
+fn group_id(key: impl Hash) -> Id {
+    Id::new(("bong_arrive_group", key))
+}
+
 /// Effective cascade duration multiplier combining user animation speed and preset motion.
 pub fn speed(anim_speed: f32, preset_motion: f32) -> f64 {
     let anim = if anim_speed.is_finite() {
@@ -127,7 +131,7 @@ pub fn begin_frame_with_speed(ctx: &egui::Context, anim_speed: f32) {
     });
 }
 
-/// Resets `Shown.groups` whenever navigating to a page or switching major sub-tabs.
+/// Resets all groups when navigating to a different page.
 pub fn page(ctx: &egui::Context, page_changed_at: f64) {
     let reset = ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<Shown>(state_id());
@@ -152,6 +156,16 @@ pub fn page(ctx: &egui::Context, page_changed_at: f64) {
             }
         });
     }
+}
+
+/// Restarts a single group the next time it is visible.
+pub fn reset_group(ctx: &egui::Context, key: impl Hash) {
+    let id = group_id(key);
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<Shown>(state_id());
+        state.groups.remove(&id);
+        state.active = true;
+    });
 }
 
 /// Returns `true` if any arriving item animated during the current frame.
@@ -184,7 +198,7 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
         }
     }
 
-    let id = Id::new(("bong_arrive_group", key));
+    let id = group_id(key);
     let now = cached.map_or_else(|| ui.input(|i| i.time), |c| c.now);
 
     let (anim_speed, existing) = ui.ctx().data(|d| {
@@ -336,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn page_reset_replays_groups_on_tab_switch() {
+    fn page_reset_replays_groups_on_navigation() {
         let ctx = egui::Context::default();
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
@@ -368,6 +382,39 @@ mod tests {
                 assert_eq!(group(ui, "replay_group"), Some(2.0));
             });
         });
+    }
+
+    #[test]
+    fn reset_group_restarts_only_the_targeted_cascade() {
+        let ctx = egui::Context::default();
+        let content = ("content", 2);
+        let frame = |time, reset| {
+            let raw = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                begin_frame(ctx);
+                if reset {
+                    reset_group(ctx, content);
+                    assert!(is_active(ctx));
+                }
+                page(ctx, 0.0);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let content_since = group(ui, content).unwrap();
+                    let header_since = group(ui, "header").unwrap();
+                    let sibling_since = group(ui, ("content", 1)).unwrap();
+                    assert_eq!(progress(time - content_since, 0), 0.0);
+                    let sibling_progress = if reset { 1.0 } else { 0.0 };
+                    for sibling in [header_since, sibling_since] {
+                        assert_eq!(sibling, 0.0);
+                        assert_eq!(progress(time - sibling, 0), sibling_progress);
+                    }
+                });
+            });
+        };
+        frame(0.0, false);
+        frame(2.0, true);
     }
 
     #[test]

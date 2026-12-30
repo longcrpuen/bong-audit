@@ -7,14 +7,15 @@ use std::cell::Cell;
 
 use bong::models::Track;
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, Id, LayerId, Order, Pos2, Rangef, Rect, Sense,
-    Stroke, StrokeKind, Ui, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, FontId, Id, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::widgets::{handoff_vertical_scroll_drag, paint_artwork_thumb_at};
-use crate::ui::color::{unorm_black, unorm_ink};
+use crate::ui::color::unorm_ink;
+use crate::ui::m3e::layers::M3eLayer;
 
 /// Distance from the list's top or bottom edge where auto-scrolling engages.
 const SCROLL_EDGE: f32 = 56.0;
@@ -110,6 +111,14 @@ impl Rows {
 /// Returns `true` while a row drag is active.
 pub fn is_dragging(drag: &Option<RowDrag>) -> bool {
     drag.is_some()
+}
+
+/// Cancels an active drag before a drop or a keyboard shortcut can handle the same input.
+pub fn cancel_if_requested(ctx: &egui::Context, drag: &mut Option<RowDrag>) {
+    if drag.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) {
+        *drag = None;
+        ctx.stop_dragging();
+    }
 }
 
 thread_local! {
@@ -317,6 +326,7 @@ fn feedback_inner(
 /// Accepts a row dragged from another list into `list`, drawing its drop indicator and scrolling
 /// near edges. Evaluate before the source list's `feedback` or `carry` so releases land here first.
 pub fn receive(ui: &Ui, drag: &mut Option<RowDrag>, list: Id, rows: Rows) -> Option<(usize, Track)> {
+    cancel_if_requested(ui.ctx(), drag);
     if !live(ui, drag) || drag.as_ref().is_some_and(|d| d.list == list) {
         return None;
     }
@@ -363,9 +373,7 @@ pub fn carry(
 
 fn line(ui: &Ui, y: f32, width: Rangef, accent: Color32) {
     if ui.clip_rect().y_range().contains(y) {
-        let painter = ui
-            .ctx()
-            .layer_painter(LayerId::new(Order::Debug, Id::new("row-drag-line")));
+        let painter = M3eLayer::DragOverlay.painter(ui.ctx());
         painter.hline(width, y, Stroke::new(2.0_f32, accent));
         painter.circle_filled(pos2(width.min + 3.0, y), 4.0, accent);
     }
@@ -377,6 +385,7 @@ fn live(ui: &Ui, drag: &Option<RowDrag>) -> bool {
 }
 
 fn keep(ui: &Ui, drag: &mut Option<RowDrag>, list: Id) -> Option<(usize, u64)> {
+    cancel_if_requested(ui.ctx(), drag);
     let pass = ui.ctx().cumulative_pass_nr();
     let d = drag.as_mut().filter(|d| d.list == list)?;
     if d.seen + 1 < pass {
@@ -433,23 +442,14 @@ fn ghost_with_cue(
 ) {
     let w = width.min(320.0);
     let h = if remove_cue.is_some() { 72.0 } else { 56.0 };
-    egui::Area::new(Id::new("row-drag-ghost"))
-        .order(Order::Tooltip)
+    M3eLayer::DragOverlay
+        .area()
         .interactable(false)
         .fade_in(false)
         .fixed_pos(pointer + vec2(-28.0, -28.0))
         .show(ui.ctx(), |ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             let rounding = CornerRadius::same(theme.classic.panel_radius.min(12));
-            ui.painter().add(
-                egui::epaint::Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: unorm_black(if theme.is_light { 0.16 } else { 0.36 }),
-                }
-                .as_shape(rect, rounding),
-            );
             let (fill, border) = if remove_cue.is_some() {
                 (theme.error_container, Stroke::new(1.5_f32, theme.error))
             } else {
@@ -518,7 +518,7 @@ mod tests {
     use super::{
         Dropped, QueueDragOutcome, REMOVE_OUTSIDE_MARGIN, RowDrag, Rows, SCROLL_EDGE,
         SCROLL_SPEED, carry, edge_speed, feedback, feedback_with_remove, grip, is_dragging,
-        is_outside_panel_bounds, note_pointer, receive,
+        is_outside_panel_bounds, line, note_pointer, receive,
     };
     use crate::ui::artwork::ArtworkCache;
     use crate::ui::classic::theme::{BongTheme, ThemePreset};
@@ -526,6 +526,7 @@ mod tests {
         TRACK_ROW_GAP, render_clickable_track_row, show_vertical_scroll, visible_rows_range,
     };
     use crate::ui::fonts::configure_vietnamese_fonts;
+    use crate::ui::m3e::layers::M3eLayer;
     use bong::models::Track;
     use egui::{Color32, Event, Frame, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
@@ -543,6 +544,104 @@ mod tests {
             permalink_url: format!("https://soundcloud.com/test/song-{i}"),
             transcodings: Vec::new(),
         }
+    }
+
+    fn assert_drag_cancels(focused: bool, event: Event) {
+        let mut list = List::new(2);
+        let source = Id::new("drag-cancel-source");
+        let target = Id::new("drag-cancel-target");
+        let pos = pos2(120.0, 120.0);
+        let raw = RawInput {
+            focused,
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                event,
+            ],
+            ..Default::default()
+        };
+        let _ = list.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rows = Rows {
+                    top: ui.cursor().top(),
+                    first: 0,
+                    lowest: 0,
+                    end: 2,
+                    row_stride: list.stride,
+                    item_spacing_y: TRACK_ROW_GAP,
+                    accent: Color32::RED,
+                    spaced: None,
+                };
+                let active_drag = || {
+                    Some(RowDrag {
+                        list: source,
+                        from: 0,
+                        track: song(0),
+                        seen: ctx.cumulative_pass_nr(),
+                    })
+                };
+                let mut drag = active_drag();
+                assert_eq!(
+                    feedback_with_remove(
+                        ui,
+                        &mut drag,
+                        source,
+                        rows,
+                        Rect::from_min_max(pos2(280.0, 0.0), pos2(500.0, HEIGHT)),
+                        "Drop to remove",
+                        &list.theme,
+                        &mut list.artwork,
+                    ),
+                    None,
+                );
+                assert!(drag.is_none());
+
+                drag = active_drag();
+                assert!(receive(ui, &mut drag, target, rows).is_none());
+                assert!(drag.is_none());
+
+                drag = active_drag();
+                carry(ui, &mut drag, source, &list.theme, &mut list.artwork);
+                assert!(drag.is_none());
+            });
+        });
+    }
+
+    #[test]
+    fn escape_cancels_drag_before_drop() {
+        assert_drag_cancels(
+            true,
+            Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        );
+    }
+
+    #[test]
+    fn focus_loss_cancels_drag_before_drop() {
+        assert_drag_cancels(false, Event::WindowFocused(false));
+    }
+
+    #[test]
+    fn drop_indicator_paints_on_the_drag_overlay() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                line(ui, 24.0, ui.max_rect().x_range(), Color32::RED);
+                let overlay = M3eLayer::DragOverlay.layer_id();
+                assert_eq!(overlay.order, egui::Order::Tooltip);
+                assert!(ctx.graphics(|g| g.get(overlay).is_some_and(|list| !list.is_empty())));
+            });
+        });
     }
 
     struct List {

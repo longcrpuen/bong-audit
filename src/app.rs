@@ -36,10 +36,10 @@ use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
 use crate::ui::row_drag::RowDrag;
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    AccountUiState, ArtistPageState, ArtistSubTab, DownloadsUiState, ExploreChartPage, ExploreState,
-    FeedState, HomeFeedState, LibrarySubTab, NavDestination, PagedListState, PlayerBarActions,
-    PlaylistPageState, SEARCH_DEBOUNCE_MS, SearchState, SearchTab, ToastUndoAction, ViewsActions,
-    WindowActions, looks_like_soundcloud_url,
+    AccountUiState, ArtistPageState, ArtistSubTab, DetailKindKey, DownloadsUiState, ExploreChartPage,
+    ExploreState, FeedState, HomeFeedState, LibrarySubTab, NavDestination, PagedListState,
+    PlayerBarActions, PlaylistPageState, SEARCH_DEBOUNCE_MS, SearchState, SearchTab, ToastUndoAction,
+    ViewKey, ViewsActions, WindowActions, looks_like_soundcloud_url,
 };
 use crate::ui::volume_wheel::{self, VolumeWheel};
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -507,7 +507,6 @@ pub struct BongApp {
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
     last_screen_rect: Option<egui::Rect>,
-    last_interactive_frame: Option<Instant>,
     disc_motion_active_last_frame: bool,
     equalizer_active_last_frame: bool,
     last_applied_dsp: bong::config::AudioDspConfig,
@@ -765,7 +764,6 @@ impl BongApp {
             smtc_last_pos_ms: 0,
             smtc_last_sync: now,
             last_screen_rect: None,
-            last_interactive_frame: None,
             disc_motion_active_last_frame: false,
             equalizer_active_last_frame: false,
             last_applied_dsp,
@@ -5512,6 +5510,203 @@ impl BongApp {
         self.sync_smtc(&state);
     }
 
+    fn update_view_arrival(&mut self, ctx: &egui::Context) {
+        let classic = self.shell.classic();
+        let previous = classic.last_view_key;
+        let current = classic.current_view_key(
+            &self.explore_state,
+            &self.search_state,
+            self.artist_page.as_ref(),
+            self.playlist_page.as_ref(),
+        );
+        if current == previous {
+            return;
+        }
+
+        let navigated = current.nav != previous.nav || current.detail != previous.detail;
+        if navigated {
+            arrive::page(ctx, ctx.input(|i| i.time));
+        } else if !self.reset_view_content_arrival(ctx, previous, current) {
+            self.shell.classic_mut().last_view_key = current;
+            return;
+        }
+
+        let classic = self.shell.classic_mut();
+        classic.last_view_key = current;
+        classic.pending_scroll_reset = true;
+        classic.tab_changed_this_frame = true;
+        classic.arrive_active = true;
+        if current.nav != NavDestination::Settings {
+            classic.cache_status = None;
+        }
+        ctx.request_repaint();
+    }
+
+    fn reset_view_content_arrival(
+        &self,
+        ctx: &egui::Context,
+        previous: ViewKey,
+        current: ViewKey,
+    ) -> bool {
+        let m3e = self.is_m3e_active();
+        match current.nav {
+            NavDestination::Explore
+                if current.detail == DetailKindKey::None
+                    && (previous.explore_kind, previous.explore_genre, previous.explore_vibe)
+                        != (current.explore_kind, current.explore_genre, current.explore_vibe) =>
+            {
+                let explore = &self.explore_state;
+                if m3e {
+                    for has_items in [false, true] {
+                        arrive::reset_group(
+                            ctx,
+                            (
+                                "m3e_explore_content",
+                                current.explore_kind,
+                                current.explore_genre,
+                                has_items,
+                            ),
+                        );
+                    }
+                } else {
+                    let kind = current.explore_kind.as_api_str();
+                    let genre = explore.selected_genre().id;
+                    arrive::reset_group(ctx, ("explore_highlights", kind, genre));
+                    let list = format!("bong_explore_{kind}_{genre}");
+                    reset_arrival_chunks(ctx, explore.current_tracks().len(), |chunk| {
+                        ("track_list", list.as_str(), chunk)
+                    });
+                }
+            }
+            NavDestination::Search
+                if current.detail == DetailKindKey::None
+                    && (previous.search_tab, previous.search_gen)
+                        != (current.search_tab, current.search_gen) =>
+            {
+                if m3e {
+                    arrive::reset_group(ctx, "m3e_search_group");
+                } else {
+                    let results = &self.search_state.results;
+                    match current.search_tab {
+                        SearchTab::All => {
+                            for group in [
+                                "search_top_section",
+                                "search_artists_shelf_items",
+                                "search_playlists_shelf_items",
+                            ] {
+                                arrive::reset_group(ctx, group);
+                            }
+                            arrive::reset_group(
+                                ctx,
+                                ("track_list", "search_featured_tracks", 0_usize),
+                            );
+                            reset_arrival_chunks(
+                                ctx,
+                                results.tracks.len().saturating_sub(4),
+                                |chunk| ("track_list", "search_more_tracks", chunk),
+                            );
+                        }
+                        SearchTab::Tracks => {
+                            reset_arrival_chunks(ctx, results.tracks.len(), |chunk| {
+                                ("search_tracks_tab_rows", chunk)
+                            });
+                        }
+                        SearchTab::Playlists => {
+                            reset_arrival_chunks(ctx, results.playlists.len(), |chunk| {
+                                ("search_playlists_tab_rows", chunk)
+                            });
+                        }
+                        SearchTab::Artists => {
+                            reset_arrival_chunks(ctx, results.artists.len(), |chunk| {
+                                ("search_artists_tab_rows", chunk)
+                            });
+                        }
+                    }
+                }
+            }
+            NavDestination::Library
+                if current.detail == DetailKindKey::None
+                    && previous.library_subtab != current.library_subtab =>
+            {
+                if m3e {
+                    for has_items in [false, true] {
+                        arrive::reset_group(
+                            ctx,
+                            (
+                                "m3e_library_content",
+                                std::mem::discriminant(&current.library_subtab),
+                                has_items,
+                            ),
+                        );
+                    }
+                } else {
+                    let (group, len) = match current.library_subtab {
+                        LibrarySubTab::Liked => {
+                            arrive::reset_group(ctx, "lib_liked_highlights");
+                            reset_arrival_chunks(ctx, self.liked_tracks.len(), |chunk| {
+                                ("track_list", "bong_lib_liked_rows", chunk)
+                            });
+                            return true;
+                        }
+                        LibrarySubTab::History => {
+                            arrive::reset_group(ctx, "lib_history_highlights");
+                            ("lib_history", self.history.len())
+                        }
+                        LibrarySubTab::Downloads => {
+                            arrive::reset_group(ctx, "lib_downloads_active");
+                            ("lib_downloads", self.downloads_ui.items.len())
+                        }
+                        LibrarySubTab::Playlists => {
+                            ("lib_my_playlists", self.account.playlists.items.len())
+                        }
+                        LibrarySubTab::Followings => {
+                            ("lib_my_followings", self.account.followings.items.len())
+                        }
+                    };
+                    reset_arrival_chunks(ctx, len, |chunk| (group, chunk));
+                }
+            }
+            NavDestination::Artist if previous.artist_tab != current.artist_tab => {
+                let Some(page) = self.artist_page.as_ref() else {
+                    return false;
+                };
+                let artist_id = page.artist.id;
+                let tab = current.artist_tab;
+                if m3e {
+                    for has_items in [false, true] {
+                        arrive::reset_group(
+                            ctx,
+                            (
+                                "m3e_art_content",
+                                artist_id,
+                                std::mem::discriminant(&tab),
+                                has_items,
+                            ),
+                        );
+                    }
+                } else if tab == ArtistSubTab::Playlists {
+                    reset_arrival_chunks(ctx, page.playlists.items.len(), |chunk| {
+                        ("artist_pl_rows", artist_id, chunk)
+                    });
+                } else {
+                    let list = format!("artist_page_{artist_id}_{}", tab.label());
+                    reset_arrival_chunks(ctx, page.active_tracks().len(), |chunk| {
+                        ("track_list", list.as_str(), chunk)
+                    });
+                }
+            }
+            NavDestination::Settings
+                if !m3e
+                    && current.detail == DetailKindKey::None
+                    && previous.settings_tab != current.settings_tab =>
+            {
+                arrive::reset_group(ctx, "settings_cards");
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub fn update(
         &mut self,
         ctx: &egui::Context,
@@ -5575,6 +5770,7 @@ impl BongApp {
             self.last_active_track_id = current_active_id;
             self.shell.classic_mut().seek_latch.clear();
         }
+        crate::ui::row_drag::cancel_if_requested(ctx, &mut self.row_drag);
         self.handle_keyboard_shortcuts(ctx, &state);
         self.maybe_fetch_np_related(ctx, &state);
         self.maybe_trigger_auto_vibe(ctx, &state);
@@ -5615,6 +5811,8 @@ impl BongApp {
 
 
 
+        // Keyboard actions can change the view before the shell compares its view key.
+        self.update_view_arrival(ctx);
         let active_for_np = state
             .active_track
             .as_ref()
@@ -5689,7 +5887,11 @@ impl BongApp {
             if use_m3e {
                 self.m3e_shell.render_frame(ctx, classic, frame_input)
             } else {
-                classic.render_frame(ctx, frame_input)
+                let output = classic.render_frame(ctx, frame_input);
+                if self.row_drag.is_some() {
+                    crate::ui::m3e::layers::enforce_m3e_layer_stack(ctx);
+                }
+                output
             }
         };
         // Sweep stale/over-budget covers AFTER render_frame updates `drawn` on visible covers.
@@ -5793,26 +5995,7 @@ impl BongApp {
             None
         };
 
-        let post_view_key = self.shell.classic().current_view_key(
-            &self.explore_state,
-            &self.search_state,
-            self.artist_page.as_ref(),
-            self.playlist_page.as_ref(),
-        );
-        {
-            let use_m3e = self.is_m3e_active();
-            let classic = self.shell.classic_mut();
-            if post_view_key != classic.last_view_key {
-                classic.last_view_key = post_view_key;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-                let changed_at = ctx.input(|i| i.time);
-                arrive::page(ctx, changed_at);
-                classic.arrive_active = true;
-                ctx.request_repaint();
-                let _ = use_m3e;
-            }
-        }
+        self.update_view_arrival(ctx);
 
         let artist_loading = self
             .artist_page
@@ -5870,27 +6053,12 @@ impl BongApp {
             toast_remaining: classic.toast.remaining(now),
         });
         let seek_wait = if window_hidden { None } else { seek_wait };
-        let mut next_repaint = match (next_repaint, seek_wait) {
+        let next_repaint = match (next_repaint, seek_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
-        if input_activity.pointer_moved || input_activity.active_interaction {
-            if let Some(prev) = self.last_interactive_frame {
-                let elapsed = now.saturating_duration_since(prev);
-                if elapsed < INTERACTIVE_REPAINT_CAP && !window_hidden {
-                    let rem = INTERACTIVE_REPAINT_CAP.saturating_sub(elapsed);
-                    if let Some(delay) = next_repaint.as_mut() {
-                        *delay = (*delay).max(rem);
-                    }
-                } else {
-                    self.last_interactive_frame = Some(now);
-                }
-            } else {
-                self.last_interactive_frame = Some(now);
-            }
-        }
 
         let mut win_actions = frame_out.win_actions;
         win_actions.toggle_mini_player |= std::mem::take(&mut self.pending_toggle_mini_player);
@@ -6111,11 +6279,20 @@ pub(crate) fn detect_input_activity(
     })
 }
 
+fn reset_arrival_chunks<K: std::hash::Hash>(
+    ctx: &egui::Context,
+    len: usize,
+    key: impl Fn(usize) -> K,
+) {
+    // Classic track lists and the tab-specific row cascades group six rows at a time.
+    for chunk in 0..len.div_ceil(6) {
+        arrive::reset_group(ctx, key(chunk));
+    }
+}
+
 pub(crate) const HIDDEN_BOOKKEEPING_REPAINT: Duration = Duration::from_millis(1_000);
-pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(16);
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const POINTER_MOVE_REPAINT: Duration = Duration::from_millis(16);
-pub(crate) const INTERACTIVE_REPAINT_CAP: Duration = Duration::from_millis(16);
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6124,11 +6301,11 @@ pub(crate) enum FramePace {
     Idle,
     /// Minimized / hidden / occluded bookkeeping only (1 FPS = 1000 ms, 0 D3D11 draws).
     HiddenBookkeeping,
-    /// Playing idle (60 FPS = 16 ms) for silky-smooth Hero disc, seekbar & Kawarp drift.
+    /// Playing idle with display pacing supplied by `FramePacer`.
     PlayingIdle,
     /// Pointer movement without active scroll/click/drag/key/resize (60 FPS = 16 ms).
     PointerMove,
-    /// Active interaction, scroll glide/momentum, resize, or panel/sheet transition (capped at <= 60 Hz = 16 ms).
+    /// Active interaction, scroll, resize, or transitions with display pacing supplied by `FramePacer`.
     FullRate,
 }
 
@@ -6138,9 +6315,8 @@ impl FramePace {
         match self {
             Self::Idle => None,
             Self::HiddenBookkeeping => Some(HIDDEN_BOOKKEEPING_REPAINT),
-            Self::PlayingIdle => Some(PLAYING_IDLE_REPAINT),
+            Self::PlayingIdle | Self::FullRate => Some(Duration::ZERO),
             Self::PointerMove => Some(POINTER_MOVE_REPAINT),
-            Self::FullRate => Some(INTERACTIVE_REPAINT_CAP),
         }
     }
 }
@@ -6209,11 +6385,13 @@ pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Durati
     if input.window_hidden {
         return has_background_bookkeeping(input).then_some(HIDDEN_BOOKKEEPING_REPAINT);
     }
-    if input.has_active_animation || input.active_scroll {
-        return Some(INTERACTIVE_REPAINT_CAP);
-    }
-    if (input.disc_spin_active && input.is_playing) || input.bg_drift_active || input.is_buffering {
-        return Some(PLAYING_IDLE_REPAINT);
+    if input.has_active_animation
+        || input.active_scroll
+        || (input.disc_spin_active && input.is_playing)
+        || input.bg_drift_active
+        || input.is_buffering
+    {
+        return Some(Duration::ZERO);
     }
     if input.equalizer_shown && input.is_playing {
         return Some(Duration::from_millis(42));
@@ -6800,7 +6978,7 @@ mod tests {
         assert_eq!(compute_frame_pace(hidden_paused), FramePace::Idle);
         assert_eq!(compute_next_repaint(hidden_paused), None);
 
-        // Playing idle: Disc spin runs at 16ms (paced by PaceMode::Disc), non-disc equalizer/wave at
+        // Playing idle: FramePacer owns disc cadence, while the non-disc equalizer/wave runs at
         // 42ms (~24 FPS), and plain seekbar-only playing at 250ms (4 FPS).
         let playing_disc = RepaintScheduleInput {
             is_playing: true,
@@ -6808,7 +6986,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(playing_disc), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(playing_disc), Some(Duration::from_millis(16)));
+        assert_eq!(compute_next_repaint(playing_disc), Some(Duration::ZERO));
 
         let playing_wave = RepaintScheduleInput {
             is_playing: true,
@@ -6838,7 +7016,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(drift), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(16)));
+        assert_eq!(compute_next_repaint(drift), Some(Duration::ZERO));
+
+        let buffering = RepaintScheduleInput {
+            is_buffering: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(buffering), Some(Duration::ZERO));
 
         // Pointer movement without active scroll/click/drag/key/resize: capped to 60 FPS (16 ms).
         let pointer_only = RepaintScheduleInput {
@@ -6852,7 +7036,7 @@ mod tests {
             Some(Duration::from_millis(16))
         );
 
-        // Active interaction (scroll/click/drag/key/resize/transition): capped at <= 60 Hz (16 ms).
+        // Active interaction leaves the cadence to the display pacer.
         let active_click = RepaintScheduleInput {
             is_playing: true,
             pointer_moved: true,
@@ -6860,21 +7044,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(active_click), FramePace::FullRate);
-        assert_eq!(compute_frame_pace(active_click).cadence(), Some(Duration::from_millis(16)));
+        assert_eq!(compute_frame_pace(active_click).cadence(), Some(Duration::ZERO));
 
         let active_scroll = RepaintScheduleInput {
             active_scroll: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(active_scroll), FramePace::FullRate);
-        assert_eq!(compute_next_repaint(active_scroll), Some(Duration::from_millis(16)));
+        assert_eq!(compute_next_repaint(active_scroll), Some(Duration::ZERO));
 
         let panel_transition = RepaintScheduleInput {
             has_active_animation: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(panel_transition), FramePace::FullRate);
-        assert_eq!(compute_next_repaint(panel_transition), Some(Duration::from_millis(16)));
+        assert_eq!(compute_next_repaint(panel_transition), Some(Duration::ZERO));
     }
 
     #[test]

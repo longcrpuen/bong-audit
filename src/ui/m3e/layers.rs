@@ -16,6 +16,7 @@ pub enum M3eLayer {
     SideDrawer,
     WindowChrome,
     PopoverAndMenu,
+    DragOverlay,
     Toast,
     TooltipBubble,
 }
@@ -23,7 +24,7 @@ pub enum M3eLayer {
 impl M3eLayer {
     /// All M3E layers in strictly ascending paint order (bottommost -> topmost).
     #[cfg(test)]
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Backdrop,
         Self::FocusSheet,
         Self::Playbar,
@@ -31,6 +32,7 @@ impl M3eLayer {
         Self::SideDrawer,
         Self::WindowChrome,
         Self::PopoverAndMenu,
+        Self::DragOverlay,
         Self::Toast,
         Self::TooltipBubble,
     ];
@@ -41,7 +43,9 @@ impl M3eLayer {
             Self::Backdrop => Order::Background,
             Self::FocusSheet | Self::Playbar => Order::Middle,
             Self::DrawerScrim | Self::SideDrawer | Self::WindowChrome => Order::Foreground,
-            Self::PopoverAndMenu | Self::Toast | Self::TooltipBubble => Order::Tooltip,
+            Self::PopoverAndMenu | Self::DragOverlay | Self::Toast | Self::TooltipBubble => {
+                Order::Tooltip
+            }
         }
     }
 
@@ -55,6 +59,7 @@ impl M3eLayer {
             Self::SideDrawer => "m3e_layer_side_drawer",
             Self::WindowChrome => "m3e_layer_window_chrome",
             Self::PopoverAndMenu => "m3e_layer_popover_and_menu",
+            Self::DragOverlay => "m3e_layer_drag_overlay",
             Self::Toast => "m3e_layer_toast",
             Self::TooltipBubble => "m3e_layer_tooltip_bubble",
         };
@@ -118,7 +123,7 @@ impl M3eLayer {
 /// - `Order::Background`: `Backdrop` < active egui panels
 /// - `Order::Middle`: `FocusSheet` < `Playbar`
 /// - `Order::Foreground`: `DrawerScrim` < `SideDrawer` < `WindowChrome`
-/// - `Order::Tooltip`: `PopoverAndMenu` (and dynamic `area_with` menus) < `Toast` < `TooltipBubble`
+/// - `Order::Tooltip`: `PopoverAndMenu` (including dynamic menus) < `DragOverlay` < `Toast` < `TooltipBubble`
 pub fn enforce_m3e_layer_stack(ctx: &Context) {
     let has_paint = |id: LayerId| ctx.graphics(|g| g.get(id).is_some_and(|l| !l.is_empty()));
     let visible = ctx.memory(|m| m.areas().visible_layer_ids());
@@ -173,14 +178,32 @@ pub fn enforce_m3e_layer_stack(ctx: &Context) {
     // Keep popovers together below the toast even when an Area raises itself on click.
     let popover_base = LayerId::new(Order::Tooltip, Id::new("m3e_layer_popover_base"));
     let popover_menu = M3eLayer::PopoverAndMenu.layer_id();
+    let drag_overlay = M3eLayer::DragOverlay.layer_id();
     let toast = M3eLayer::Toast.layer_id();
     let tooltip_bubble = M3eLayer::TooltipBubble.layer_id();
     for id in visible.iter().copied().chain(std::iter::once(popover_menu)) {
-        if id.order == Order::Tooltip && id != toast && id != tooltip_bubble && has_paint(id) {
+        if id.order == Order::Tooltip
+            && ![drag_overlay, toast, tooltip_bubble].contains(&id)
+            && has_paint(id)
+        {
             ctx.set_sublayer(popover_base, id);
         }
     }
-    if has_paint(toast) {
+    if has_paint(drag_overlay) {
+        // egui preserves the previous order of raised layers. Raise stable anchors together
+        // so a drag ghost, toast, or tooltip keeps its place even if its Area raised itself.
+        for (key, layer) in [
+            ("m3e_layer_drag_overlay_base", drag_overlay),
+            ("m3e_layer_toast_base", toast),
+            ("m3e_layer_tooltip_base", tooltip_bubble),
+        ] {
+            let base = LayerId::new(Order::Tooltip, Id::new(key));
+            ctx.move_to_top(base);
+            if has_paint(layer) {
+                ctx.set_sublayer(base, layer);
+            }
+        }
+    } else if has_paint(toast) {
         ctx.move_to_top(toast);
         if has_paint(tooltip_bubble) {
             ctx.set_sublayer(toast, tooltip_bubble);

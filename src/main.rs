@@ -317,9 +317,8 @@ impl VisibilityGate {
     }
 }
 
-/// Scroll input / inertial glide uses an exact integer VSync divisor `<= 85 Hz`
-/// (`72 FPS` on 144 Hz, `82.5 FPS` on 165 Hz, `60 FPS` on 120/60 Hz).
-pub(crate) const SCROLL_TARGET_HZ: f64 = 85.0;
+/// Scroll input and inertial glide use native VSync up to 144 Hz and integer division above it.
+pub(crate) const SCROLL_TARGET_HZ: f64 = 144.0;
 /// UI transitions share the scroll cadence to avoid a rate change when scrolling settles.
 pub(crate) const UI_TARGET_HZ: f64 = SCROLL_TARGET_HZ;
 /// Active Bento Hero / Focus Disc motion shares the UI cadence.
@@ -383,11 +382,11 @@ impl Drop for HighResTimer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaceMode {
-    /// Wheel input / inertial glide: exact integer VSync divisor `<= 85 Hz`.
+    /// Wheel input and inertial glide (up to 144 Hz).
     Scroll,
-    /// Hover, arrive, scrollbar fade, Now Playing open/close, click follow-up frame (`<= 85 Hz`).
+    /// Hover, arrive, scrollbar fade, Now Playing open/close, and click follow-up (up to 144 Hz).
     Ui,
-    /// Active Hero / Focus Disc morph & rotation (`72 FPS` on 144 Hz, `60 FPS` on 120/60 Hz).
+    /// Active Hero and Focus Disc morph and rotation (up to 144 Hz).
     Disc,
     /// Visible playing non-disc wavy seekbar / equalizer (`24 FPS / 42 ms`).
     Equalizer,
@@ -2300,18 +2299,24 @@ mod tests {
     #[test]
     fn frame_pacer_integer_divisor_scroll_shader_seekbar_and_0fps_paused_hidden() {
         use PaceMode::{Disc, Equalizer, Paused, Scroll, Seekbar, Shader, Ui};
-        // (monitor Hz, scroll, ui, disc, shader)
-        for (hz, scroll, ui, disc, shader) in [
-            (240.0, 80.0, 80.0, 80.0, 240.0 / 7.0),
-            (165.0, 82.5, 82.5, 82.5, 33.0),
-            (144.0, 72.0, 72.0, 72.0, 36.0),
-            (120.0, 60.0, 60.0, 60.0, 30.0),
-            (60.0, 60.0, 60.0, 60.0, 30.0),
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        pacer.override_hz = None;
+        for (hz, full_rate, shader) in [
+            (360.0, 120.0, 36.0),
+            (240.0, 120.0, 240.0 / 7.0),
+            (165.0, 82.5, 33.0),
+            (144.0, 144.0, 36.0),
+            (120.0, 120.0, 30.0),
+            (75.0, 75.0, 25.0),
+            (60.0, 60.0, 30.0),
         ] {
-            assert_eq!(FramePacer::fps(hz, Scroll), scroll);
-            assert!(FramePacer::fps(hz, Scroll) <= 85.0);
-            assert_eq!(FramePacer::fps(hz, Ui), ui);
-            assert_eq!(FramePacer::fps(hz, Disc), disc);
+            pacer.monitor_hz = hz;
+            let slack = if full_rate == hz { 0.9 } else { 1.0 };
+            for mode in [Scroll, Ui, Disc] {
+                assert_eq!(FramePacer::fps(hz, mode), full_rate);
+                assert_eq!(pacer.gap_for(mode), Duration::from_secs_f64(slack / full_rate));
+            }
             assert_eq!(FramePacer::fps(hz, Equalizer), 24.0);
             assert!((FramePacer::fps(hz, Shader) - shader).abs() < 1e-9);
             assert_eq!(FramePacer::fps(hz, Seekbar), 4.0);
@@ -2332,25 +2337,19 @@ mod tests {
         assert_eq!(select_pace_mode(false, false, false, false, false, true, true), Paused);
         assert_eq!(select_pace_mode(false, false, false, false, false, false, false), Paused);
 
-        let t0 = Instant::now();
-        let mut pacer = FramePacer::new(t0);
         pacer.monitor_hz = 144.0;
-        // Scroll, Ui and Disc share the 72 FPS integer divisor on 144 Hz.
         pacer.mode = Scroll;
-        assert_eq!(pacer.gap_for(Scroll), Duration::from_secs_f64(1.0 / 72.0));
         assert_eq!(pacer.min_ui_gap(), pacer.gap_for(Scroll));
-        assert_eq!(pacer.gap_for(Ui), pacer.gap_for(Scroll));
-        assert_eq!(pacer.gap_for(Disc), pacer.gap_for(Scroll));
         assert_eq!(pacer.gap_for(Equalizer), Duration::from_millis(42));
         assert_eq!(pacer.gap_for(Shader), Duration::from_secs_f64(1.0 / 36.0));
         assert_eq!(pacer.gap_for(Seekbar), Duration::from_millis(250));
 
-        // First frame runs immediately; a 1000 Hz event 1 ms later is held to the 72 FPS scroll gap (~13.89 ms).
+        // The first frame runs immediately. The next input waits for the 144 Hz VSync gate.
         assert_eq!(pacer.remaining_gap(t0), None);
         pacer.mark_frame_start(t0);
         let wait = pacer.remaining_gap(t0 + Duration::from_millis(1)).unwrap();
-        assert!(wait > Duration::from_millis(12) && wait < Duration::from_millis(13));
-        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(14)), None);
+        assert_eq!(wait, Duration::from_secs_f64(0.9 / 144.0) - Duration::from_millis(1));
+        assert_eq!(pacer.remaining_gap(t0 + Duration::from_millis(7)), None);
 
         // In Shader mode, audio/UI wakeups must honor the 36 FPS (~27.78 ms) shader gap.
         pacer.mode = Shader;
@@ -2490,6 +2489,7 @@ mod tests {
         let make_shell = |now: Instant, mode: PaceMode, deadline_ms: u64| {
             let mut pacer = FramePacer::new(now);
             pacer.monitor_hz = 144.0;
+            pacer.override_hz = None;
             pacer.mark_frame_start(now); // background frame (input_driven_frame = false)
             pacer.mode = mode;
             BongShellApp {
@@ -2544,7 +2544,7 @@ mod tests {
         }
 
         // CursorMoved NEVER forces InputRedraw::Immediate (neither from Paused nor Seekbar/Shader);
-        // it returns InputRedraw::Paced and honors the 72 FPS (144/2) Ui gap.
+        // it returns InputRedraw::Paced and honors the 144 Hz UI gap.
         for (mode, deadline) in [(PaceMode::Paused, 0), (Seekbar, 250), (Shader, 28)] {
             let mut shell = make_shell(t0, mode, deadline);
             assert!(!BongShellApp::apply_direct_input(
@@ -2558,7 +2558,7 @@ mod tests {
             assert_eq!(shell.next_repaint_at, None);
             assert!(!shell.force_immediate_redraw);
             let ui_wait = shell.pacer.remaining_gap(t_5ms).unwrap();
-            assert_eq!(ui_wait, Duration::from_secs_f64(1.0 / 72.0) - Duration::from_millis(5));
+            assert_eq!(ui_wait, Duration::from_secs_f64(0.9 / 144.0) - Duration::from_millis(5));
 
             // A discrete MouseInput (click/drag) 2 ms after CursorMoved still wakes immediately.
             let t_7ms = t_5ms + Duration::from_millis(2);
@@ -2573,7 +2573,7 @@ mod tests {
         }
 
         // First wake-from-idle MouseWheel in Seekbar/Shader promotes to Scroll and wakes 0 ms;
-        // subsequent wheel events follow the Scroll cadence (72 FPS on 144 Hz).
+        // subsequent wheel events follow the Scroll cadence (144 FPS on 144 Hz).
         for (mode, deadline) in [(Seekbar, 250), (Shader, 56)] {
             let mut shell = make_shell(t0, mode, deadline);
             assert!(BongShellApp::apply_direct_input(
@@ -2732,14 +2732,16 @@ mod tests {
         let mut pacer = FramePacer::new(t0);
         pacer.monitor_hz = 144.0;
 
-        // While backdrop crossfade is animating on a focused window: promote to Ui (72 FPS / ~13.89 ms).
+        pacer.override_hz = None;
+
+        // While backdrop crossfade is animating on a focused window, promote to Ui at 144 Hz.
         let focused = true;
         let backdrop_animating = true;
         let active_ui = backdrop_animating && focused;
         pacer.mode = select_pace_mode(false, active_ui, false, false, true, true, focused);
         assert_eq!(pacer.mode, Ui);
-        assert_eq!(FramePacer::fps(144.0, pacer.mode), 72.0);
-        assert_eq!(pacer.gap_for(pacer.mode), Duration::from_secs_f64(1.0 / 72.0));
+        assert_eq!(FramePacer::fps(144.0, pacer.mode), 144.0);
+        assert_eq!(pacer.gap_for(pacer.mode), Duration::from_secs_f64(0.9 / 144.0));
 
         // Once crossfade settles while focused playing with Kawarp: step back down to Shader (~28 ms / 36 FPS).
         let backdrop_animating = false;
