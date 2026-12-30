@@ -115,7 +115,18 @@ pub fn is_dragging(drag: &Option<RowDrag>) -> bool {
 
 /// Cancels an active drag before a drop or a keyboard shortcut can handle the same input.
 pub fn cancel_if_requested(ctx: &egui::Context, drag: &mut Option<RowDrag>) {
-    if drag.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) {
+    if drag.is_some()
+        && ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                || !i.focused
+                || i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::WindowFocused(false) | egui::Event::PointerGone
+                    )
+                })
+        })
+    {
         *drag = None;
         ctx.stop_dragging();
     }
@@ -206,7 +217,7 @@ pub fn grip_rect(
         let held = drag.as_ref().is_some_and(|d| d.list == list && d.from == i);
         if grip_resp.dragged_by(egui::PointerButton::Primary)
             && !held
-            && ui.input(|inp| inp.pointer.is_decidedly_dragging())
+            && ui.input(|inp| inp.focused && inp.pointer.is_decidedly_dragging())
         {
             *drag = Some(RowDrag {
                 list,
@@ -517,8 +528,8 @@ pub fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
 mod tests {
     use super::{
         Dropped, QueueDragOutcome, REMOVE_OUTSIDE_MARGIN, RowDrag, Rows, SCROLL_EDGE,
-        SCROLL_SPEED, carry, edge_speed, feedback, feedback_with_remove, grip, is_dragging,
-        is_outside_panel_bounds, line, note_pointer, receive,
+        SCROLL_SPEED, cancel_if_requested, carry, edge_speed, feedback, feedback_with_remove,
+        grip, is_dragging, is_outside_panel_bounds, line, note_pointer, receive,
     };
     use crate::ui::artwork::ArtworkCache;
     use crate::ui::classic::theme::{BongTheme, ThemePreset};
@@ -527,6 +538,7 @@ mod tests {
     };
     use crate::ui::fonts::configure_vietnamese_fonts;
     use crate::ui::m3e::layers::M3eLayer;
+    use crate::ui::m3e::shell::{M3eDestination, M3eShellState};
     use bong::models::Track;
     use egui::{Color32, Event, Frame, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
@@ -565,51 +577,54 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ = list.ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let rows = Rows {
-                    top: ui.cursor().top(),
-                    first: 0,
-                    lowest: 0,
-                    end: 2,
-                    row_stride: list.stride,
-                    item_spacing_y: TRACK_ROW_GAP,
-                    accent: Color32::RED,
-                    spaced: None,
-                };
-                let active_drag = || {
-                    Some(RowDrag {
+        enum Handler {
+            Reorder,
+            Receive,
+            Carry,
+        }
+
+        for handler in [Handler::Reorder, Handler::Receive, Handler::Carry] {
+            let _ = list.ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rows = Rows {
+                        top: ui.cursor().top(),
+                        first: 0,
+                        lowest: 0,
+                        end: 2,
+                        row_stride: list.stride,
+                        item_spacing_y: TRACK_ROW_GAP,
+                        accent: Color32::RED,
+                        spaced: None,
+                    };
+                    let mut drag = Some(RowDrag {
                         list: source,
                         from: 0,
                         track: song(0),
                         seen: ctx.cumulative_pass_nr(),
-                    })
-                };
-                let mut drag = active_drag();
-                assert_eq!(
-                    feedback_with_remove(
-                        ui,
-                        &mut drag,
-                        source,
-                        rows,
-                        Rect::from_min_max(pos2(280.0, 0.0), pos2(500.0, HEIGHT)),
-                        "Drop to remove",
-                        &list.theme,
-                        &mut list.artwork,
-                    ),
-                    None,
-                );
-                assert!(drag.is_none());
-
-                drag = active_drag();
-                assert!(receive(ui, &mut drag, target, rows).is_none());
-                assert!(drag.is_none());
-
-                drag = active_drag();
-                carry(ui, &mut drag, source, &list.theme, &mut list.artwork);
-                assert!(drag.is_none());
+                    });
+                    match handler {
+                        Handler::Reorder => assert_eq!(
+                            feedback_with_remove(
+                                ui,
+                                &mut drag,
+                                source,
+                                rows,
+                                Rect::from_min_max(pos2(280.0, 0.0), pos2(500.0, HEIGHT)),
+                                "Drop to remove",
+                                &list.theme,
+                                &mut list.artwork,
+                            ),
+                            None,
+                        ),
+                        Handler::Receive => assert!(receive(ui, &mut drag, target, rows).is_none()),
+                        Handler::Carry => {
+                            carry(ui, &mut drag, source, &list.theme, &mut list.artwork);
+                        }
+                    }
+                    assert!(drag.is_none());
+                });
             });
-        });
+        }
     }
 
     #[test]
@@ -629,6 +644,79 @@ mod tests {
     #[test]
     fn focus_loss_cancels_drag_before_drop() {
         assert_drag_cancels(false, Event::WindowFocused(false));
+    }
+
+    #[test]
+    fn escape_cancels_row_drag_before_closing_queue() {
+        let ctx = egui::Context::default();
+        let mut shell = M3eShellState::default();
+        let mut account = crate::ui::state::AccountUiState::default();
+        let mut toggle_fullscreen = false;
+        shell.jump_to_destination(M3eDestination::Explore);
+        shell.toggle_queue_drawer();
+        assert!(shell.is_queue_open());
+        let mut drag = Some(RowDrag {
+            list: Id::new("queue"),
+            from: 0,
+            track: song(0),
+            seen: 0,
+        });
+        let escape = || RawInput {
+            events: vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        for queue_should_stay_open in [true, false] {
+            let _ = ctx.run(escape(), |ctx| {
+                cancel_if_requested(ctx, &mut drag);
+                assert!(drag.is_none());
+                assert_eq!(
+                    shell.handle_escape(ctx, &mut account, false, &mut toggle_fullscreen),
+                    !queue_should_stay_open
+                );
+                assert_eq!(shell.is_queue_open(), queue_should_stay_open);
+            });
+        }
+    }
+
+    #[test]
+    fn pointer_gone_cancels_held_row_drag_without_restart_on_movement() {
+        let mut list = List::new(10);
+        list.pick_up(1, 300.0);
+        list.glide_to(list.on_row(3, 300.0));
+        assert!(is_dragging(&list.drag));
+        assert!(list.ctx.input(|i| i.pointer.primary_down()));
+
+        list.frame(vec![
+            Event::PointerGone,
+            Event::WindowFocused(true),
+            Event::PointerMoved(list.on_row(4, 300.0)),
+        ]);
+        assert!(list.ctx.input(|i| i.focused));
+        assert!(!is_dragging(&list.drag));
+
+        list.move_to(list.on_row(5, 300.0));
+        assert!(!is_dragging(&list.drag));
+        assert!(list.dropped.is_empty());
+    }
+
+    #[test]
+    fn focus_loss_and_return_in_one_frame_cancels_held_row_drag() {
+        let mut list = List::new(10);
+        list.pick_up(1, 300.0);
+        list.glide_to(list.on_row(3, 300.0));
+        assert!(is_dragging(&list.drag));
+
+        list.frame(vec![Event::WindowFocused(false), Event::WindowFocused(true)]);
+        assert!(list.ctx.input(|i| i.focused));
+        assert!(!is_dragging(&list.drag));
+        assert!(list.dropped.is_empty());
     }
 
     #[test]
@@ -717,6 +805,7 @@ mod tests {
             note_pointer(&ctx, &raw.events);
             let id = Id::new("test-list");
             let mut output = ctx.run(raw, |ctx| {
+                cancel_if_requested(ctx, &mut self.drag);
                 crate::ui::classic::shelf::begin_frame(ctx);
                 egui::CentralPanel::default()
                     .frame(Frame::NONE)

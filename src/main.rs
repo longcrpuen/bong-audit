@@ -659,12 +659,19 @@ struct BongShellApp {
     awake: Arc<Mutex<Option<awake::Awake>>>,
     window_focused: bool,
     last_focus_lost_at: Option<Instant>,
+    pending_pointer_reset: bool,
     mini_player: bool,
     full_window_geom: Option<FullWindowGeometry>,
     pending_resize: Option<(u32, u32)>,
     force_immediate_redraw: bool,
     pacer: FramePacer,
     high_res_timer: HighResTimer,
+}
+
+fn reset_pointer_input(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    // egui 0.31 leaves buttons held on PointerGone so drags can continue outside the viewport.
+    ctx.input_mut(|input| input.pointer = egui::PointerState::default());
+    raw_input.events.insert(0, egui::Event::PointerGone);
 }
 
 fn dispatch_audio_ui_wakeup(hidden: &AtomicBool, send_repaint: impl FnOnce()) -> bool {
@@ -1665,6 +1672,10 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 self.occlusion_watcher.clear_on_wake();
             } else {
                 self.last_focus_lost_at = Some(Instant::now());
+                self.pending_pointer_reset = true;
+                if let Some(ref mut rt) = self.runtime {
+                    rt.app.cancel_row_drag(&rt.egui_ctx);
+                }
             }
         }
         if self.occlusion_watcher.is_occluded()
@@ -1788,6 +1799,9 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
 
                 self.trimmed_for_idle = false;
                 let mut raw_input = rt.egui_state.take_egui_input(&rt.window);
+                if std::mem::take(&mut self.pending_pointer_reset) {
+                    reset_pointer_input(&rt.egui_ctx, &mut raw_input);
+                }
                 rt.wheel_glide.smooth = rt.app.smooth_scroll();
                 let frame_time_secs = frame_start
                     .saturating_duration_since(rt.app_start)
@@ -2137,6 +2151,7 @@ fn main() {
         awake: Arc::new(Mutex::new(awake::Awake::spawn())),
         window_focused: true,
         last_focus_lost_at: None,
+        pending_pointer_reset: false,
         mini_player: false,
         full_window_geom: None,
         pending_resize: None,
@@ -2168,6 +2183,50 @@ fn effective_close_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_reset_clears_held_button_before_focus_return_events() {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(40.0, 40.0);
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![press.clone()],
+                ..Default::default()
+            },
+            |ctx| assert!(ctx.input(|input| input.pointer.primary_down())),
+        );
+
+        let mut raw_input = egui::RawInput {
+            events: vec![
+                egui::Event::WindowFocused(true),
+                egui::Event::PointerMoved(pos),
+            ],
+            ..Default::default()
+        };
+        reset_pointer_input(&ctx, &mut raw_input);
+        assert!(matches!(raw_input.events[0], egui::Event::PointerGone));
+        let _ = ctx.run(raw_input, |ctx| {
+            ctx.input(|input| {
+                assert!(input.focused);
+                assert!(!input.pointer.primary_down());
+                assert_eq!(input.pointer.hover_pos(), Some(pos));
+            });
+        });
+
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![press],
+                ..Default::default()
+            },
+            |ctx| assert!(ctx.input(|input| input.pointer.primary_pressed())),
+        );
+    }
 
     #[test]
     fn visibility_gate_halts_while_occluded_or_minimized_and_wakes_on_restore() {
@@ -2251,6 +2310,7 @@ mod tests {
             awake: Arc::new(Mutex::new(None)),
             window_focused: true,
             last_focus_lost_at: None,
+            pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
             pending_resize: None,
@@ -2454,6 +2514,7 @@ mod tests {
             awake: Arc::new(Mutex::new(None)),
             window_focused: true,
             last_focus_lost_at: None,
+            pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
             pending_resize: None,
@@ -2505,6 +2566,7 @@ mod tests {
                 awake: Arc::new(Mutex::new(None)),
                 window_focused: true,
                 last_focus_lost_at: None,
+                pending_pointer_reset: false,
                 mini_player: false,
                 full_window_geom: None,
                 pending_resize: None,
@@ -2667,6 +2729,7 @@ mod tests {
             awake: Arc::new(Mutex::new(None)),
             window_focused: false,
             last_focus_lost_at: None,
+            pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
             pending_resize: None,
@@ -2784,6 +2847,7 @@ mod tests {
             awake: Arc::new(Mutex::new(None)),
             window_focused: true,
             last_focus_lost_at: None,
+            pending_pointer_reset: false,
             mini_player: false,
             full_window_geom: None,
             pending_resize: None,

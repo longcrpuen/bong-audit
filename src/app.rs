@@ -1005,6 +1005,12 @@ impl BongApp {
             && !self.is_mini_player()
     }
 
+    pub fn cancel_row_drag(&mut self, ctx: &egui::Context) {
+        self.row_drag = None;
+        self.shell.classic_mut().row_drag_active = false;
+        ctx.stop_dragging();
+    }
+
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;

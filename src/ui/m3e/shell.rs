@@ -1260,7 +1260,7 @@ impl M3eShellState {
                     &palette,
                     classic.appearance.m3e.backdrop_preset,
                     classic.appearance.m3e.backdrop_seed,
-                    1.0 + 0.05 * focus_t,
+                    1.0,
                     dt,
                 );
             };
@@ -11735,6 +11735,61 @@ mod tests {
                 "mixed_selection",
             ]
         );
+    }
+
+    #[test]
+    fn outer_backdrop_stays_at_native_scale_through_focus_transitions() {
+        let mut h = TestShellHarness::new(M3eDestination::Explore);
+        h.state.active_track = Some(sample_track(81, "Unified Focus Track"));
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let mut time = 0.016;
+
+        let (closed, _) = h.step(&ctx, screen, time, Vec::new(), false);
+        assert_eq!(h.shell.focus_spring.value, 0.0);
+        let texture = closed
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Mesh(mesh)
+                    if entry.clip_rect == screen
+                        && mesh.texture_id != egui::TextureId::default()
+                        && mesh.calc_bounds() == screen =>
+                {
+                    Some(mesh.texture_id)
+                }
+                _ => None,
+            })
+            .expect("outer backdrop texture");
+
+        for target in [1.0, 0.0] {
+            h.shell.toggle_focus();
+            let mut saw_visible_transition = false;
+            for _ in 0..160 {
+                time += 0.016;
+                let (out, _) = h.step(&ctx, screen, time, Vec::new(), false);
+                let progress = h.shell.focus_spring.value;
+                let backdrop = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+                    _ => None,
+                });
+                if progress < 0.999 {
+                    assert_eq!(backdrop, Some(screen), "Focus progress {progress}");
+                    saw_visible_transition |= progress > 0.0;
+                } else {
+                    assert_eq!(
+                        backdrop, None,
+                        "opaque Focus should occlude the outer backdrop"
+                    );
+                }
+                if progress == target {
+                    break;
+                }
+            }
+            assert!(saw_visible_transition);
+            assert_eq!(h.shell.focus_spring.value, target);
+        }
     }
 
     #[test]
