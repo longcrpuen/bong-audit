@@ -5,6 +5,9 @@
 //! - Uses the shared persistent bottom player bar rendered by `shell.rs`
 //! - Strictly D3D11 UNORM-safe (`unorm_*`), zero blur, zero-idle settle (`needs_repaint == false`).
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use bong::config::{AppLanguage, M3eConfig, M3eMotionPreset, PlayerSurfaceBgMode};
 use bong::models::Track;
 use egui::{
@@ -39,7 +42,7 @@ use crate::ui::window_frame::handle_drag_response;
 
 use super::action_island;
 use super::shell::{
-    TOP_BAR_H, card_corner_radius, font_body, font_display, font_medium,
+    CachedGalley, CountedLabel, TOP_BAR_H, card_corner_radius, font_body, font_display, font_medium,
     font_semibold, render_m3e_track_context_menu,
 };
 
@@ -63,7 +66,12 @@ pub struct FocusViewState {
     pub panel_tab: FocusPanelTab,
     panel_tab_indicator: NavIndicatorSpring,
     panel_tab_t: Spring1D,
+    related_rows: FocusRelatedRows,
+    up_next_label: CountedLabel,
+    related_label: CountedLabel,
     pub bg_popover_open: bool,
+    bg_popover_config: Option<M3eConfig>,
+    bg_label: CachedGalley<(AppLanguage, PlayerSurfaceBgMode, egui::FontId)>,
     backdrop_cache: super::backdrop_cache::M3eBackdropCache,
 }
 
@@ -118,7 +126,12 @@ impl Default for FocusViewState {
             panel_tab: FocusPanelTab::UpNext,
             panel_tab_indicator: NavIndicatorSpring::default(),
             panel_tab_t: Spring1D::new(0.0, PANEL_SLIDE),
+            related_rows: FocusRelatedRows::default(),
+            up_next_label: CountedLabel::default(),
+            related_label: CountedLabel::default(),
             bg_popover_open: false,
+            bg_popover_config: None,
+            bg_label: CachedGalley::default(),
             backdrop_cache: super::backdrop_cache::M3eBackdropCache::default(),
         }
     }
@@ -465,13 +478,41 @@ pub(super) fn render_m3e_queue_panel_body(
     needs_repaint
 }
 
-fn dedup_focus_related(related: &[Track], queue: &[Track]) -> Vec<Track> {
-    let queued: std::collections::HashSet<u64> = queue.iter().map(|t| t.id).collect();
-    related
-        .iter()
-        .filter(|t| !queued.contains(&t.id))
-        .cloned()
-        .collect()
+#[derive(Default)]
+struct FocusRelatedRows {
+    related_ids: Vec<u64>,
+    queue: Option<Arc<[Track]>>,
+    queued_ids: HashSet<u64>,
+    indices: Vec<usize>,
+}
+
+impl FocusRelatedRows {
+    fn update(&mut self, related: &[Track], queue: &Arc<[Track]>) -> &[usize] {
+        let related_changed = self.related_ids.iter().copied().ne(related.iter().map(|t| t.id));
+        let queue_changed = self
+            .queue
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, queue));
+        if related_changed {
+            self.related_ids.clear();
+            self.related_ids.extend(related.iter().map(|track| track.id));
+        }
+        if queue_changed {
+            self.queued_ids.clear();
+            self.queued_ids.extend(queue.iter().map(|track| track.id));
+            self.queue = Some(Arc::clone(queue));
+        }
+        if related_changed || queue_changed {
+            self.indices.clear();
+            self.indices.extend(
+                self.related_ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, id)| (!self.queued_ids.contains(id)).then_some(idx)),
+            );
+        }
+        &self.indices
+    }
 }
 
 /// Renders the Focus View `Related` (`Liên quan`) right panel body with loading skeleton,
@@ -488,6 +529,7 @@ fn render_m3e_related_panel_body(
     content_offset_y: f32,
     interactive: bool,
     active_track: Option<&Track>,
+    related_indices: &[usize],
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -498,12 +540,12 @@ fn render_m3e_related_panel_body(
     let inner_r = concentric_corner_radius(outer_radius, outer_pad);
     let inner_radius_px = super::controls::concentric_radius(outer_radius, outer_pad);
 
-    let related_tracks = dedup_focus_related(input.np_related_tracks, &input.state.queue);
+    let related_tracks = input.np_related_tracks;
     let artist_tracks = input.np_artist_tracks;
     let active_id = active_track.map(|t| t.id);
 
     let subheader = focus_subheader(ui);
-    let count = related_tracks.len() + artist_tracks.len();
+    let count = related_indices.len() + artist_tracks.len();
     let label = match lang {
         AppLanguage::Vi => format!("{count} bài tương tự"),
         AppLanguage::En if count == 1 => "1 similar track".to_owned(),
@@ -519,7 +561,7 @@ fn render_m3e_related_panel_body(
 
     let mut content = focus_tab_content(ui, content_offset_y);
     let ui = &mut content;
-    if input.np_related_loading && related_tracks.is_empty() && artist_tracks.is_empty() {
+    if input.np_related_loading && related_indices.is_empty() && artist_tracks.is_empty() {
         let w = ui.available_width().max(100.0);
         ui.spacing_mut().item_spacing.y = QUEUE_ROW_GAP;
         for _ in 0..5 {
@@ -558,7 +600,7 @@ fn render_m3e_related_panel_body(
         return;
     }
 
-    if related_tracks.is_empty() && artist_tracks.is_empty() {
+    if related_indices.is_empty() && artist_tracks.is_empty() {
         Frame::new()
             .fill(unorm_tint(palette.surface_container, 0.65 * panel_alpha))
             .corner_radius(inner_r)
@@ -607,10 +649,14 @@ fn render_m3e_related_panel_body(
                 0.0,
                 interactive,
                 |ui, row_w| {
-                    let mut render_rows = |ui: &mut Ui, list_salt: &str, tracks: &[Track]| {
+                    let mut render_rows = |ui: &mut Ui,
+                                           list_salt: &str,
+                                           tracks: &[Track],
+                                           indices: Option<&[usize]>| {
                         let list_id = Id::new(list_salt);
-                        let count = tracks.len();
-                        for (idx, track) in tracks.iter().enumerate() {
+                        let count = indices.map_or(tracks.len(), <[usize]>::len);
+                        let track_at = |idx| &tracks[indices.map_or(idx, |rows| rows[idx])];
+                        for (idx, track) in (0..count).map(track_at).enumerate() {
                             let is_active = active_id == Some(track.id);
                             ui.scope(|ui| {
                                 let (row_rect, _) =
@@ -666,19 +712,25 @@ fn render_m3e_related_panel_body(
                                     if is_active {
                                         actions.toggle_pause = true;
                                     } else {
-                                        actions.set_queue_and_play = Some((tracks.to_vec(), idx));
+                                        let queue = (0..count).map(track_at).cloned().collect();
+                                        actions.set_queue_and_play = Some((queue, idx));
                                     }
                                 }
                             });
                         }
                     };
 
-                    if !related_tracks.is_empty() {
-                        render_rows(ui, "m3e_focus_related_list", &related_tracks);
+                    if !related_indices.is_empty() {
+                        render_rows(
+                            ui,
+                            "m3e_focus_related_list",
+                            related_tracks,
+                            Some(related_indices),
+                        );
                     }
                     if !artist_tracks.is_empty() {
                         if let Some(active) = active_track {
-                            if !related_tracks.is_empty() {
+                            if !related_indices.is_empty() {
                                 ui.add_space(10.0);
                             }
                             ui.label(
@@ -691,7 +743,7 @@ fn render_m3e_related_panel_body(
                                 .color(pal.on_surface_variant),
                             );
                             ui.add_space(4.0);
-                            render_rows(ui, "m3e_focus_artist_related_list", artist_tracks);
+                            render_rows(ui, "m3e_focus_artist_related_list", artist_tracks, None);
                         }
                     }
                 },
@@ -772,14 +824,21 @@ fn render_focus_top_bar_strip(
 
     // Compact inline 3-mode background quick-toggle pill (left-click cycles, right-click opens popover).
     let bg_mode = m3e_cfg.focus_bg_mode;
-    let bg_label = format!(
-        "{}: {}",
-        i18n::tr(lang, "Nền", "BG"),
-        super::decor_system::bg_mode_short_label(lang, bg_mode)
-    );
-    let bg_galley = ui
-        .painter()
-        .layout_no_wrap(bg_label, font_medium(ui.ctx(), 12.0), Color32::PLACEHOLDER);
+    let key = (lang, bg_mode, font_medium(ui.ctx(), 12.0));
+    let bg_galley = focus_state.bg_label.layout(ui, |old, _| old == &key, || {
+        let label = format!(
+            "{}: {}",
+            i18n::tr(lang, "Nền", "BG"),
+            super::decor_system::bg_mode_short_label(lang, bg_mode)
+        );
+        let job = egui::text::LayoutJob::simple(
+            label,
+            key.2.clone(),
+            Color32::PLACEHOLDER,
+            f32::INFINITY,
+        );
+        (key.clone(), job)
+    });
     let bg_pill_w = (bg_galley.size().x.ceil() + 24.0).max(86.0);
     let bg_pill_left = collapse_rect.right() + 10.0;
     let bg_pill_rect = if bg_pill_left + bg_pill_w + 10.0 < top_bar_rect.center().x {
@@ -867,30 +926,31 @@ fn render_focus_top_bar_strip(
             .left()
             .clamp(screen.left() + 12.0, (screen.right() - pop_w - 12.0).max(screen.left() + 12.0));
         let pop_pos = pos2(pop_x, bg_pill_rect.bottom() + 8.0);
-        let mut draft_cfg = focus_out
-            .updated_m3e_config
-            .clone()
-            .unwrap_or_else(|| m3e_cfg.clone());
+        let config = focus_out.updated_m3e_config.as_ref().unwrap_or(m3e_cfg);
+        let draft = focus_state
+            .bg_popover_config
+            .get_or_insert_with(|| config.clone());
+        if draft != config {
+            draft.clone_from(config);
+        }
         let area_resp = M3eLayer::PopoverAndMenu
             .area_with(Id::new("m3e_focus_bg_decor_popover"))
             .fixed_pos(pop_pos)
             .constrain_to(screen)
             .show(ui.ctx(), |ui| {
                 ui.set_width(pop_w);
-                let pop_out = super::studio_decor_controls::render_studio_decor_controls(
+                super::studio_decor_controls::render_studio_decor_controls(
                     ui,
-                    &mut draft_cfg,
+                    draft,
                     palette,
                     lang,
                     true,
-                );
-                if pop_out.config_changed {
-                    focus_out.updated_m3e_config = Some(draft_cfg);
-                }
-                if pop_out.needs_repaint {
-                    focus_out.needs_repaint = true;
-                }
+                )
             });
+        if area_resp.inner.config_changed {
+            focus_out.updated_m3e_config = focus_state.bg_popover_config.take();
+        }
+        focus_out.needs_repaint |= area_resp.inner.needs_repaint;
         let clicked_outside = ui.ctx().input(|i| {
             i.pointer.any_pressed()
                 && i.pointer.interact_pos().is_some_and(|p| {
@@ -964,8 +1024,7 @@ pub(super) fn render_focus_sheet_overlay(
         .state
         .active_track
         .as_ref()
-        .or(input.state.loading_track.as_ref())
-        .cloned();
+        .or(input.state.loading_track.as_ref());
     let bg_mode = classic.appearance.m3e.focus_bg_mode;
     let effective_palette = if bg_mode == PlayerSurfaceBgMode::AlbumArtTonal {
         album_art_palette.unwrap_or(palette)
@@ -1054,7 +1113,7 @@ pub(super) fn render_focus_sheet_overlay(
                             interactive,
                             motion,
                             card_r,
-                            track.as_ref(),
+                            track,
                             focus_state,
                             input,
                             out,
@@ -1358,19 +1417,9 @@ fn render_focus_stage(
                                 let card_inner_h = (right_rect.height() - 28.0).max(120.0);
                                 ui.set_min_size(vec2(card_inner_w, card_inner_h));
                                 ui.set_max_size(vec2(card_inner_w, card_inner_h));
-                                let rel_count = dedup_focus_related(
+                                let related_indices = focus_state.related_rows.update(
                                     input.np_related_tracks,
                                     &input.state.queue,
-                                )
-                                .len();
-                                let up_tab_label = format!(
-                                    "{} ({})",
-                                    i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
-                                    input.state.queue.len()
-                                );
-                                let rel_tab_label = format!(
-                                    "{} ({rel_count})",
-                                    i18n::tr(lang, "Liên quan", "Related")
                                 );
                                 let (header_rect, _) =
                                     ui.allocate_exact_size(vec2(card_inner_w, 42.0), Sense::empty());
@@ -1379,11 +1428,13 @@ fn render_focus_stage(
                                 } else {
                                     13.5
                                 });
-                                let up_g = ui.painter().layout_no_wrap(
-                                    up_tab_label, tab_font.clone(), Color32::PLACEHOLDER,
+                                let up_g = focus_state.up_next_label.counted(
+                                    ui, i18n::m3e_text(lang, M3eTextKey::WidgetUpNext),
+                                    input.state.queue.len(), tab_font.clone(), Color32::PLACEHOLDER,
                                 );
-                                let rel_g = ui.painter().layout_no_wrap(
-                                    rel_tab_label, tab_font, Color32::PLACEHOLDER,
+                                let rel_g = focus_state.related_label.counted(
+                                    ui, i18n::tr(lang, "Liên quan", "Related"),
+                                    related_indices.len(), tab_font, Color32::PLACEHOLDER,
                                 );
                                 let min_w = 92.0;
                                 let up_w = (up_g.size().x.ceil() + 28.0).max(min_w);
@@ -1606,6 +1657,7 @@ fn render_focus_stage(
                                                     content_offset_y,
                                                     interactive,
                                                     track,
+                                                    related_indices,
                                                     input,
                                                     &mut out.view_actions,
                                                     &mut out.player_actions.open_external_url,
@@ -1625,6 +1677,35 @@ fn render_focus_stage(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn related_rows_follow_queue_membership_and_source_order() {
+        use super::*;
+
+        let track = |id| Track {
+            id,
+            title: String::new(),
+            artist: String::new(),
+            duration_ms: 0,
+            artwork_url: None,
+            waveform_url: None,
+            permalink_url: String::new(),
+            transcodings: Vec::new(),
+        };
+        let mut cache = FocusRelatedRows::default();
+        let queue: Arc<[Track]> = vec![track(2), track(2), track(1)].into();
+        let mut related = [track(2), track(3), track(1), track(3)];
+        assert_eq!(cache.update(&related, &queue), &[1, 3]);
+        related[1].title = "Updated metadata".to_string();
+        let visible = cache.update(&related, &queue);
+        assert_eq!(related[visible[0]].title, "Updated metadata");
+
+        let replacement = vec![track(2), track(2), track(3)].into();
+        assert_eq!(cache.update(&related, &replacement), &[2]);
+        related.swap(0, 2);
+        assert_eq!(cache.update(&related, &replacement), &[0]);
+        assert_eq!(cache.update(&related, &Arc::from([])), &[0, 1, 2, 3]);
+    }
+
     #[test]
     fn focus_tabs_float_out_and_in_with_no_settled_shift() {
         use super::*;

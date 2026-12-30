@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bong::audio::AudioState;
@@ -60,7 +61,8 @@ use super::decor_system::{
     paint_stats_tile_decor_morphed, resolve_block_decor,
 };
 use super::shell::{
-    font_body as font_regular, font_display, font_display_round, font_medium, font_semibold,
+    CountedLabel, font_body as font_regular, font_display, font_display_round, font_medium,
+    font_semibold,
 };
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
@@ -415,7 +417,10 @@ pub fn solve_bento_surface_roles(
             return true;
         }
         let u = order[depth];
-        let mut candidates = roles[u].clone();
+        const ROLE_COUNT: usize = BentoSurfaceRole::TertiaryContainer as usize + 1;
+        let mut sorted_roles = [BentoSurfaceRole::SurfaceContainerLowest; ROLE_COUNT];
+        let candidates = &mut sorted_roles[..roles[u].len()];
+        candidates.copy_from_slice(&roles[u]);
         if !matches!(cards[u].id.as_str(), WIDGET_CLOCK | WIDGET_PLAYER_CONTROLS) {
             candidates.sort_by_key(|role| {
                 adj[u]
@@ -428,7 +433,7 @@ pub fn solve_bento_surface_roles(
                     .sum::<u8>()
             });
         }
-        for role in candidates {
+        for &role in candidates.iter() {
             let clash = adj[u]
                 .iter()
                 .any(|&v| assigned[v].is_some_and(|r| r == role));
@@ -450,6 +455,30 @@ pub fn solve_bento_surface_roles(
         out.insert(card.id.clone(), role);
     }
     out
+}
+
+#[derive(Default)]
+struct BentoSurfaceRoles {
+    widgets: Vec<M3eWidgetPlacement>,
+    appearance: Option<(M3eBentoColorStrategy, Option<M3ePalette>)>,
+    roles: HashMap<String, BentoSurfaceRole>,
+}
+
+impl BentoSurfaceRoles {
+    fn update(
+        &mut self,
+        widgets: &[M3eWidgetPlacement],
+        strategy: M3eBentoColorStrategy,
+        light_palette: Option<&M3ePalette>,
+    ) {
+        let appearance = Some((strategy, light_palette.copied()));
+        if self.widgets != widgets || self.appearance != appearance {
+            self.roles = solve_bento_surface_roles(widgets, strategy, light_palette);
+            self.widgets.clear();
+            self.widgets.extend_from_slice(widgets);
+            self.appearance = appearance;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,25 +643,22 @@ pub fn preset_widgets(preset_id: &str) -> Vec<M3eWidgetPlacement> {
 }
 
 pub fn clamp_placement(p: &M3eWidgetPlacement) -> M3eWidgetPlacement {
+    let mut placement = p.clone();
+    clamp_placement_in_place(&mut placement);
+    placement
+}
+
+fn clamp_placement_in_place(p: &mut M3eWidgetPlacement) {
     let bounds = widget_bounds(&p.id);
     let min_w = bounds.min_w.clamp(1, BENTO_COLS);
     let max_w = bounds.max_w.clamp(min_w, BENTO_COLS);
-    let w = p.w.clamp(min_w, max_w);
-    let col = p.col.min(BENTO_COLS.saturating_sub(w));
+    p.w = p.w.clamp(min_w, max_w);
+    p.col = p.col.min(BENTO_COLS.saturating_sub(p.w));
 
     let min_h = bounds.min_h.clamp(1, BENTO_ROWS);
     let max_h = bounds.max_h.clamp(min_h, BENTO_ROWS);
-    let h = p.h.clamp(min_h, max_h);
-    let row = p.row.min(BENTO_ROWS.saturating_sub(h));
-
-    M3eWidgetPlacement {
-        id: p.id.clone(),
-        col,
-        row,
-        w,
-        h,
-        visible: p.visible,
-    }
+    p.h = p.h.clamp(min_h, max_h);
+    p.row = p.row.min(BENTO_ROWS.saturating_sub(p.h));
 }
 
 fn placements_overlap(a: &M3eWidgetPlacement, b: &M3eWidgetPlacement) -> bool {
@@ -888,19 +914,22 @@ pub fn ensure_valid_widgets(config: &mut M3eConfig) {
     if config.bento_preset.trim().is_empty() {
         config.bento_preset = DEFAULT_M3E_BENTO_PRESET.to_string();
     }
-    let mut seen = HashSet::new();
-    let mut valid = Vec::with_capacity(ALL_WIDGET_IDS.len());
-    let mut grown_heatmap = None;
-    for w in &config.bento_widgets {
-        if ALL_WIDGET_IDS.contains(&w.id.as_str()) && seen.insert(w.id.clone()) {
-            let clamped = clamp_placement(w);
-            if w.id == WIDGET_HEATMAP && w.visible && clamped.h > w.h {
-                grown_heatmap = Some(valid.len());
-            }
-            valid.push(clamped);
+    let mut seen = [false; ALL_WIDGET_IDS.len()];
+    let mut valid = std::mem::take(&mut config.bento_widgets);
+    let mut grown_heatmap = false;
+    valid.retain_mut(|widget| {
+        let Some(slot) = ALL_WIDGET_IDS.iter().position(|&id| id == widget.id) else {
+            return false;
+        };
+        if std::mem::replace(&mut seen[slot], true) {
+            return false;
         }
-    }
-    if let Some(idx) = grown_heatmap {
+        let old_height = widget.h;
+        clamp_placement_in_place(widget);
+        grown_heatmap |= widget.id == WIDGET_HEATMAP && widget.visible && widget.h > old_height;
+        true
+    });
+    if let Some(idx) = valid.iter().position(|w| grown_heatmap && w.id == WIDGET_HEATMAP) {
         if overlaps_other(&valid, idx, &valid[idx]) {
             // Let optional-widget placement relocate the grown card without resetting the preset.
             valid[idx].visible = false;
@@ -908,7 +937,6 @@ pub fn ensure_valid_widgets(config: &mut M3eConfig) {
     }
 
     // Ensure core disc & player widgets are always present and visible.
-    let defaults = preset_widgets("center_stage");
     let has_overlap = valid.iter().enumerate().any(|(i, a)| {
         a.visible
             && valid
@@ -924,12 +952,15 @@ pub fn ensure_valid_widgets(config: &mut M3eConfig) {
     for core_id in [WIDGET_HERO_ART, WIDGET_PLAYER_CONTROLS] {
         if let Some(pos) = valid.iter().position(|w| w.id == core_id) {
             valid[pos].visible = true;
-        } else if let Some(def) = defaults.iter().find(|w| w.id == core_id) {
-            if let Some(slot) = find_free_slot(&valid, None, core_id, def) {
-                valid.push(slot);
-            } else {
-                valid = defaults.clone();
-                break;
+        } else {
+            let defaults = preset_widgets("center_stage");
+            if let Some(def) = defaults.iter().find(|w| w.id == core_id) {
+                if let Some(slot) = find_free_slot(&valid, None, core_id, def) {
+                    valid.push(slot);
+                } else {
+                    valid = defaults;
+                    break;
+                }
             }
         }
     }
@@ -1663,6 +1694,7 @@ pub struct BentoState {
     queue_btn: SquircleToggleState,
     mini_player_btn: SquircleToggleState,
     seekbar: SeekbarSpringState,
+    recent_picks: RecentPicks,
     recent_tiles: [HoverMorphTileState; QUICK_PICKS_LIMIT],
     recent_scroll_offset: f32,
     recent_scroll_vel: f32,
@@ -1672,6 +1704,8 @@ pub struct BentoState {
     recent_scroll_elapsed: f32,
     queue_tab: QueueTab,
     pub queue_group: DynamicButtonGroupState,
+    up_next_label: CountedLabel,
+    liked_label: CountedLabel,
     up_next_flash: Spring1D,
     up_next_trace_progress: f32,
     up_next_orbit_phase: f32,
@@ -1686,6 +1720,7 @@ pub struct BentoState {
     up_next_trace_active: bool,
     pub(super) up_next_focus_requested: bool,
     edit_drag: Option<EditDrag>,
+    surface_roles: BentoSurfaceRoles,
     prev_queue_drawer_open: bool,
     decor_prev_seed: Option<u64>,
     decor_curr_seed: Option<u64>,
@@ -1713,6 +1748,7 @@ impl Default for BentoState {
             queue_btn: SquircleToggleState::default(),
             mini_player_btn: SquircleToggleState::default(),
             seekbar: SeekbarSpringState::default(),
+            recent_picks: RecentPicks::default(),
             recent_tiles: [HoverMorphTileState::default(); QUICK_PICKS_LIMIT],
             recent_scroll_offset: 0.0,
             recent_scroll_vel: 0.0,
@@ -1722,6 +1758,8 @@ impl Default for BentoState {
             recent_scroll_elapsed: 0.0,
             queue_tab: QueueTab::UpNext,
             queue_group: DynamicButtonGroupState::default(),
+            up_next_label: CountedLabel::default(),
+            liked_label: CountedLabel::default(),
             up_next_flash: Spring1D::new(0.0, SpringSpec::new(180.0, 1.0)),
             up_next_trace_progress: 0.0,
             up_next_orbit_phase: 0.0,
@@ -1736,6 +1774,7 @@ impl Default for BentoState {
             up_next_trace_active: false,
             up_next_focus_requested: false,
             edit_drag: None,
+            surface_roles: BentoSurfaceRoles::default(),
             prev_queue_drawer_open: false,
             decor_prev_seed: None,
             decor_curr_seed: None,
@@ -2104,7 +2143,10 @@ pub fn render_bento_canvas(
             Sense::click_and_drag(),
         )
     });
-    let mut visible_widget_rects: Vec<Rect> = Vec::with_capacity(config.bento_widgets.len());
+    let bg_pointer = bg_drag_resp
+        .as_ref()
+        .and_then(Response::interact_pointer_pos);
+    let mut on_widget = false;
 
     let card_r = card_corner_radius(config);
     let stage = ui.available_rect_before_wrap()
@@ -2133,7 +2175,7 @@ pub fn render_bento_canvas(
                 paint_dot_grid_matrix(ui.painter(), canvas_rect, palette);
             }
 
-            let surface_roles = solve_bento_surface_roles(
+            bento.surface_roles.update(
                 &config.bento_widgets,
                 config.bento_color_strategy,
                 (!input.is_dark).then_some(palette),
@@ -2146,20 +2188,27 @@ pub fn render_bento_canvas(
 
             let widget_count = config.bento_widgets.len();
             for idx in 0..widget_count {
-                let placement = config.bento_widgets[idx].clone();
+                let placement = &config.bento_widgets[idx];
                 if !placement.visible {
                     continue;
                 }
-                let cell_rect = grid_cell_rect(canvas_rect, &placement);
-                visible_widget_rects.push(cell_rect);
+                let cell_rect = grid_cell_rect(canvas_rect, placement);
+                on_widget |= bg_pointer.is_some_and(|p| cell_rect.contains(p));
                 if !bento.edit_mode && !ui.is_rect_visible(cell_rect) {
                     continue;
                 }
-                let role = surface_roles
-                    .get(&placement.id)
+                let Some(widget_id) = ALL_WIDGET_IDS.iter().copied().find(|&id| id == placement.id)
+                else {
+                    continue;
+                };
+                let grid_size = [placement.w, placement.h];
+                let role = bento
+                    .surface_roles
+                    .roles
+                    .get(widget_id)
                     .copied()
                     .unwrap_or(BentoSurfaceRole::SurfaceContainerLow);
-                let arrive_idx = match placement.id.as_str() {
+                let arrive_idx = match widget_id {
                     WIDGET_HERO_ART => 0,
                     WIDGET_PLAYER_CONTROLS => 1,
                     WIDGET_QUICK_PICKS => 2,
@@ -2172,24 +2221,24 @@ pub fn render_bento_canvas(
 
                 let mut draw_widget = |ui: &mut Ui| {
                     // Only the trace can extend outside the card clip, and it still follows arrival.
-                    let queue_trace_painter = (placement.id == WIDGET_UP_NEXT && bento.up_next_trace_active)
+                    let queue_trace_painter = (widget_id == WIDGET_UP_NEXT && bento.up_next_trace_active)
                         .then(|| ui.painter().with_clip_rect(cell_rect.expand(30.0)));
                     ui.scope_builder(
                         UiBuilder::new()
-                            .id_salt(("m3e_bento_cell", placement.id.as_str()))
+                            .id_salt(("m3e_bento_cell", widget_id))
                             .max_rect(cell_rect),
                         |ui| {
-                            if placement.id == WIDGET_HERO_ART {
+                            if widget_id == WIDGET_HERO_ART {
                                 // Keep the soft disc shadow unclipped beyond cell bounds.
                                 ui.set_clip_rect(cell_rect.expand(24.0).intersect(ui.clip_rect()));
                             } else {
                                 ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
                             }
-                            match placement.id.as_str() {
+                            match widget_id {
                                 WIDGET_HERO_ART => render_living_album_disc(
                                     ui,
                                     cell_rect,
-                                    &placement,
+                                    grid_size,
                                     config,
                                     bento,
                                     &mut input,
@@ -2198,7 +2247,7 @@ pub fn render_bento_canvas(
                                 WIDGET_PLAYER_CONTROLS => render_player_card(
                                     ui,
                                     cell_rect,
-                                    placement.h,
+                                    grid_size[1],
                                     config,
                                     bento,
                                     &mut input,
@@ -2301,9 +2350,6 @@ pub fn render_bento_canvas(
     }
 
     if let Some(bg_drag) = bg_drag_resp {
-        let on_widget = bg_drag
-            .interact_pointer_pos()
-            .is_some_and(|p| visible_widget_rects.iter().any(|r| r.contains(p)));
         if !on_widget {
             crate::ui::window_frame::handle_drag_response(&bg_drag, &mut out.win_actions);
         }
@@ -2342,7 +2388,7 @@ fn paint_dot_grid_matrix(painter: &egui::Painter, canvas_rect: Rect, palette: &M
 fn render_living_album_disc(
     ui: &mut Ui,
     zone_rect: Rect,
-    placement: &M3eWidgetPlacement,
+    [grid_w, grid_h]: [u8; 2],
     config: &M3eConfig,
     bento: &mut BentoState,
     input: &mut BentoRenderInput<'_>,
@@ -2554,8 +2600,7 @@ fn render_living_album_disc(
                 );
             }
         } else {
-            let show_badge =
-                placement.w >= 3 && placement.h >= 3 && inner_rect.width() >= 170.0;
+            let show_badge = grid_w >= 3 && grid_h >= 3 && inner_rect.width() >= 170.0;
             if show_badge {
                 let galley = ui.painter().layout_no_wrap(
                     badge_text,
@@ -3662,6 +3707,36 @@ fn render_player_card(
     }
 }
 
+#[derive(Default)]
+struct RecentPicks {
+    history: Vec<PlayHistoryEntry>,
+    quick_picks: Vec<Track>,
+    liked_tracks: Vec<Track>,
+    picks: Arc<[Track]>,
+}
+
+impl RecentPicks {
+    fn update(
+        &mut self,
+        history: &[PlayHistoryEntry],
+        home_feed: &HomeFeedState,
+        liked_tracks: &[Track],
+    ) -> Arc<[Track]> {
+        if self.history != history
+            || self.quick_picks != home_feed.quick_picks
+            || self.liked_tracks != liked_tracks
+        {
+            self.picks = collect_recent_and_recommended(history, home_feed, liked_tracks).into();
+            self.history.clear();
+            self.history.extend_from_slice(history);
+            self.quick_picks.clone_from(&home_feed.quick_picks);
+            self.liked_tracks.clear();
+            self.liked_tracks.extend_from_slice(liked_tracks);
+        }
+        Arc::clone(&self.picks)
+    }
+}
+
 fn collect_recent_and_recommended(
     history: &[PlayHistoryEntry],
     home_feed: &HomeFeedState,
@@ -3878,7 +3953,7 @@ fn render_recent_recommended_card(
         optical_safe_pad_x(radius),
         optical_safe_pad_y(radius).max(16.0),
     ));
-    let picks = collect_recent_and_recommended(input.history, input.home_feed, input.liked_tracks);
+    let picks = bento.recent_picks.update(input.history, input.home_feed, input.liked_tracks);
     let dt = frame_animation_dt(ui.ctx());
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
     let mut header_page_delta = 0.0_f32;
@@ -4042,13 +4117,16 @@ fn render_recent_recommended_card(
                         );
                         let resp = resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!("{} — {}", track.title, track.artist));
+                            .on_hover_ui(|ui| {
+                                ui.set_max_width(ui.spacing().tooltip_width);
+                                ui.label(format!("{} — {}", track.title, track.artist));
+                            });
                         let hovered = resp.hovered();
                         if bento.recent_tiles[i].step(hovered, config.motion_preset, dt) {
                             out.needs_repaint = true;
                         }
                         if resp.clicked() {
-                            out.view_actions.set_queue_and_play = Some((picks.clone(), i));
+                            out.view_actions.set_queue_and_play = Some((picks.to_vec(), i));
                         }
 
                         let art_rect = Rect::from_min_size(col_rect.min, Vec2::splat(tile_dim));
@@ -4179,36 +4257,30 @@ fn render_queue_card(
 
             let up_next_base = m3e_text(input.lang, M3eTextKey::WidgetUpNext);
             let liked_base = m3e_text(input.lang, M3eTextKey::LikedTab);
-            let up_next_full = format!("{up_next_base} ({})", input.audio.queue.len());
-            let liked_full = format!("{liked_base} ({})", input.liked_tracks.len());
             let seg_w = ((inner.width() - 2.0) * 0.5).max(32.0);
             let seg_text_budget = (seg_w - 18.0).max(16.0);
             let tab_font = font_medium(ui.ctx(), 12.5);
-            let fits_counts = ui
-                .painter()
-                .layout_no_wrap(up_next_full.clone(), tab_font.clone(), palette.on_surface)
-                .size()
-                .x
-                <= seg_text_budget
-                && ui
-                    .painter()
-                    .layout_no_wrap(liked_full.clone(), tab_font, palette.on_surface)
-                    .size()
-                    .x
-                    <= seg_text_budget;
+            let up_next_full = bento.up_next_label.counted(
+                ui, up_next_base, input.audio.queue.len(), tab_font.clone(), palette.on_surface,
+            );
+            let liked_full = bento.liked_label.counted(
+                ui, liked_base, input.liked_tracks.len(), tab_font, palette.on_surface,
+            );
+            let fits_counts = up_next_full.size().x <= seg_text_budget
+                && liked_full.size().x <= seg_text_budget;
             let up_next_label = if fits_counts {
-                up_next_full
+                up_next_full.job.text.as_str()
             } else {
-                up_next_base.to_string()
+                up_next_base
             };
             let liked_label = if fits_counts {
-                liked_full
+                liked_full.job.text.as_str()
             } else {
-                liked_base.to_string()
+                liked_base
             };
             let opts = [
-                (QueueTab::UpNext, up_next_label.as_str()),
-                (QueueTab::Liked, liked_label.as_str()),
+                (QueueTab::UpNext, up_next_label),
+                (QueueTab::Liked, liked_label),
             ];
             let (picked, grp_rep) = m3e_connected_button_group(
                 ui,
@@ -6504,6 +6576,49 @@ mod tests {
     use bong::models::{RepeatMode, Track};
     use crate::ui::fonts::configure_vietnamese_fonts;
     use crate::ui::m3e::color::generate_palette;
+
+    #[test]
+    fn surface_role_cache_tracks_layout_strategy_and_light_palette() {
+        let mut widgets = preset_widgets("center_stage");
+        let mut cache = BentoSurfaceRoles::default();
+        let balanced = M3eBentoColorStrategy::Balanced;
+        cache.update(&widgets, balanced, None);
+        assert_eq!(cache.roles, solve_bento_surface_roles(&widgets, balanced, None));
+
+        widgets[2].visible = false;
+        cache.update(&widgets, balanced, None);
+        assert!(!cache.roles.contains_key(WIDGET_QUICK_PICKS));
+
+        let strategy = M3eBentoColorStrategy::Expressive;
+        cache.update(&widgets, strategy, None);
+        assert_eq!(cache.roles, solve_bento_surface_roles(&widgets, strategy, None));
+
+        let mut palette = generate_palette(DEFAULT_M3E_SEED, M3eColorScheme::Expressive, M3eContrast::Standard, false);
+        cache.update(&widgets, strategy, Some(&palette));
+        assert_eq!(cache.roles, solve_bento_surface_roles(&widgets, strategy, Some(&palette)));
+        palette.surface_container_high = Color32::BLACK;
+        cache.update(&widgets, strategy, Some(&palette));
+        assert_eq!(cache.roles, solve_bento_surface_roles(&widgets, strategy, Some(&palette)));
+        assert_ne!(cache.roles[WIDGET_PLAYER_CONTROLS], BentoSurfaceRole::SurfaceContainerHigh);
+    }
+
+    #[test]
+    fn recent_picks_cache_reuses_tracks_and_refreshes_same_id_metadata() {
+        let mut feed = HomeFeedState::default();
+        feed.quick_picks.push(sample_audio(false, false).active_track.unwrap());
+        let mut cache = RecentPicks::default();
+        let first = cache.update(&[], &feed, &[]);
+        assert!(Arc::ptr_eq(&first, &cache.update(&[], &feed, &[])));
+
+        feed.quick_picks[0].title = "Updated title".to_owned();
+        let updated = cache.update(&[], &feed, &[]);
+        assert_eq!(&*updated, &feed.quick_picks);
+        assert_ne!(first[0].title, updated[0].title);
+
+        let liked = [feed.quick_picks.pop().unwrap()];
+        assert_eq!(&*cache.update(&[], &feed, &liked), &liked);
+        assert!(cache.update(&[], &feed, &[]).is_empty());
+    }
 
     fn sample_audio(is_playing: bool, is_buffering: bool) -> AudioState {
         AudioState {
@@ -10775,7 +10890,9 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        render_living_album_disc(ui, zone, &placement, &cfg, &mut bento, &mut input, &mut out);
+                        render_living_album_disc(
+                            ui, zone, [placement.w, placement.h], &cfg, &mut bento, &mut input, &mut out,
+                        );
                     });
                 },
             );

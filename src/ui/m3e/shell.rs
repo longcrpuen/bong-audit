@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use bong::config::{
@@ -16,7 +16,8 @@ use bong::config::{
     M3ePlayerBarStyle, UiFamily,
 };
 use bong::models::{
-    ArtistSummary, ChartKind, EXPLORE_GENRES, PlaylistSummary, RepeatMode, Track,
+    ArtistSummary, ChartKind, DownloadedTrack, EXPLORE_GENRES, PlayHistoryEntry, PlaylistSummary,
+    RepeatMode, Track,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout,
@@ -490,10 +491,13 @@ pub struct M3eShellState {
     last_nav_indicator_rect: Option<Rect>,
     home_hover_tiles: HashMap<u64, HoverMorphTileState>,
     home_shuffle_hover: Spring1D,
+    home_cache: HomeRenderCache,
     explore_kind_group: DynamicButtonGroupState,
     explore_genre_group: DynamicButtonGroupState,
     search_tab_group: DynamicButtonGroupState,
+    suggestion_labels: Vec<CachedGalley<(FontId, Color32, f32)>>,
     library_tab_group: DynamicButtonGroupState,
+    library_tracks: LibraryTracks,
     listening_stats: bong::db::ListeningStatsSnapshot,
     bento_state: BentoState,
     queue_shortcut_down: bool,
@@ -583,10 +587,13 @@ impl Default for M3eShellState {
             last_nav_indicator_rect: None,
             home_hover_tiles: HashMap::new(),
             home_shuffle_hover: Spring1D::new(0.0, FAST_SPATIAL),
+            home_cache: HomeRenderCache::default(),
             explore_kind_group: DynamicButtonGroupState::default(),
             explore_genre_group: DynamicButtonGroupState::default(),
             search_tab_group: DynamicButtonGroupState::default(),
+            suggestion_labels: Vec::new(),
             library_tab_group: DynamicButtonGroupState::default(),
+            library_tracks: LibraryTracks::default(),
             listening_stats: bong::db::ListeningStatsSnapshot::default(),
             bento_state: BentoState::default(),
             queue_shortcut_down: false,
@@ -3023,8 +3030,13 @@ impl M3eShellState {
         let mut submitted = edit.flatten();
         if editor_visible {
             if submitted.is_none() && search.suggestions_open && !search.suggestions.is_empty() {
-                submitted =
-                    render_search_suggestions(&ctx, palette, self.last_search_pill_rect, search);
+                submitted = render_search_suggestions(
+                    &ctx,
+                    palette,
+                    self.last_search_pill_rect,
+                    search,
+                    &mut self.suggestion_labels,
+                );
                 if submitted.is_some() {
                     ctx.memory_mut(|m| m.request_focus(edit_id));
                 }
@@ -3141,8 +3153,7 @@ impl M3eShellState {
             .state
             .active_track
             .as_ref()
-            .or(input.state.loading_track.as_ref())
-            .cloned();
+            .or(input.state.loading_track.as_ref());
         let queue_selected = if in_focus {
             self.focus_state.up_next_open
         } else if self.destination == M3eDestination::Bento {
@@ -3562,7 +3573,7 @@ impl M3eShellState {
                         child_clicked |= render_m3e_track_actions(
                             ui,
                             like_rect,
-                            track.as_ref(),
+                            track,
                             18.0,
                             palette,
                             lang,
@@ -4008,6 +4019,7 @@ impl M3eShellState {
                     reset_scroll,
                     &mut self.home_hover_tiles,
                     &mut self.home_shuffle_hover,
+                    &mut self.home_cache,
                     input,
                     &mut actions,
                     open_external_url,
@@ -4062,6 +4074,7 @@ impl M3eShellState {
                     queue_open,
                     reset_scroll,
                     &mut self.library_tab_group,
+                    &mut self.library_tracks,
                     input,
                     &mut actions,
                     open_external_url,
@@ -5051,15 +5064,128 @@ fn m3e_page_content_margin(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
+type FontAtlas = egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>;
+
+pub(super) struct CachedGalley<K> {
+    entry: Option<(Weak<FontAtlas>, K, Arc<egui::Galley>)>,
+}
+
+impl<K> Default for CachedGalley<K> {
+    fn default() -> Self {
+        Self { entry: None }
+    }
+}
+
+impl<K> CachedGalley<K> {
+    pub(super) fn layout(
+        &mut self,
+        ui: &Ui,
+        is_current: impl FnOnce(&K, &str) -> bool,
+        layout: impl FnOnce() -> (K, egui::text::LayoutJob),
+    ) -> Arc<egui::Galley> {
+        // Galleys contain atlas coordinates. DPI changes, font updates, and a full atlas
+        // can replace the atlas even when the text and font ID stay the same.
+        let atlas = ui.fonts(|fonts| Arc::downgrade(&fonts.texture_atlas()));
+        if let Some((previous_atlas, key, galley)) = &self.entry {
+            if previous_atlas.ptr_eq(&atlas) && is_current(key, &galley.job.text) {
+                return Arc::clone(galley);
+            }
+        }
+        let (key, job) = layout();
+        let galley = ui.painter().layout_job(job);
+        self.entry = Some((atlas, key, Arc::clone(&galley)));
+        galley
+    }
+}
+
+pub(super) type CountedLabel = CachedGalley<(&'static str, usize, FontId, Color32)>;
+
+impl CountedLabel {
+    pub(super) fn counted(
+        &mut self,
+        ui: &Ui,
+        label: &'static str,
+        count: usize,
+        font: FontId,
+        color: Color32,
+    ) -> Arc<egui::Galley> {
+        let key = (label, count, font, color);
+        self.layout(
+            ui,
+            |previous, _| previous == &key,
+            || {
+                let job = egui::text::LayoutJob::simple(
+                    format!("{label} ({count})"),
+                    key.2.clone(),
+                    color,
+                    f32::INFINITY,
+                );
+                (key.clone(), job)
+            },
+        )
+    }
+}
+
+#[derive(Default)]
+struct HomeRenderCache {
+    mixed_shelves: Vec<HomeMixedShelf>,
+    recent: Vec<(PlayHistoryEntry, Track)>,
+}
+
+#[derive(Default)]
+struct HomeMixedShelf {
+    id: String,
+    source: Option<(AppLanguage, String)>,
+    title: String,
+}
+
+impl HomeMixedShelf {
+    fn update(&mut self, index: usize, title: &str, lang: AppLanguage) {
+        if self.id.is_empty() {
+            self.id = format!("m3e_home_mix_{index}");
+        }
+        if self
+            .source
+            .as_ref()
+            .is_none_or(|(old_lang, old)| *old_lang != lang || old != title)
+        {
+            self.title = i18n::localize_soundcloud_shelf_title(title, lang);
+            self.source = Some((lang, title.to_owned()));
+        }
+    }
+}
+
+fn unique_shelf_items<'a, T, const N: usize>(
+    mut items: impl Iterator<Item = &'a T>,
+    id: impl Fn(&T) -> u64,
+) -> Option<([&'a T; N], usize)> {
+    if N == 0 {
+        return None;
+    }
+    let first = items.next()?;
+    let mut unique = [first; N];
+    let mut len = 0;
+    for item in std::iter::once(first).chain(items) {
+        let item_id = id(item);
+        if !unique[..len].iter().any(|previous| id(previous) == item_id) {
+            unique[len] = item;
+            len += 1;
+            if len == N {
+                break;
+            }
+        }
+    }
+    Some((unique, len))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_m3e_mixed_selection_card(
     ui: &mut egui::Ui,
     since: Option<f64>,
     arrive_idx: usize,
-    s_idx: usize,
     shelf: &bong::models::MixedSelection,
+    cached: &HomeMixedShelf,
     palette: &M3ePalette,
-    lang: AppLanguage,
     card_r: CornerRadius,
     motion: bong::config::M3eMotionPreset,
     dt: f32,
@@ -5078,13 +5204,11 @@ fn render_m3e_mixed_selection_card(
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let title = i18n::localize_soundcloud_shelf_title(&shelf.title, lang);
-                let shelf_id = format!("m3e_home_mix_{s_idx}");
-                render_m3e_shelf_header(ui, palette, &classic.theme, &title, &shelf_id);
+                render_m3e_shelf_header(ui, palette, &classic.theme, &cached.title, &cached.id);
                 ui.add_space(10.0);
                 hover_repaint |= render_m3e_playlist_shelf(
                     ui,
-                    &shelf_id,
+                    &cached.id,
                     &classic.theme,
                     &shelf.playlists,
                     palette,
@@ -5112,22 +5236,22 @@ fn home_time_greeting(hour: u8, lang: AppLanguage) -> &'static str {
     i18n::m3e_text(lang, key)
 }
 
-pub(crate) fn resolve_home_greeting_name(
-    account: &crate::ui::state::AccountUiState,
-    m3e: &bong::config::M3eConfig,
+pub(crate) fn resolve_home_greeting_name<'a>(
+    account: &'a crate::ui::state::AccountUiState,
+    m3e: &'a bong::config::M3eConfig,
     lang: AppLanguage,
-) -> String {
+) -> &'a str {
     if account.is_signed_in() {
         if let Some(name) = account
             .profile
             .as_ref()
-            .map(|p| p.display_name().trim().to_string())
+            .map(|p| p.display_name().trim())
             .filter(|s| !s.is_empty())
         {
             return name;
         }
     }
-    m3e.resolved_guest_display_name(lang).to_string()
+    m3e.resolved_guest_display_name(lang)
 }
 
 #[cfg(test)]
@@ -5170,6 +5294,7 @@ fn render_home_tab(
     reset_scroll: bool,
     hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     shuffle_hover: &mut Spring1D,
+    cache: &mut HomeRenderCache,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -5181,8 +5306,8 @@ fn render_home_tab(
         .then(|| std::time::Duration::from_secs((60 - local_dt.second.min(59)).max(1) as u64));
     let greeting_name = resolve_home_greeting_name(input.account, &classic.appearance.m3e, lang);
     let greeting_line = format!("{}, {greeting_name}", home_time_greeting(local_dt.hour, lang));
-    let hero_clock = format!("{:02}:{:02}", local_dt.hour, local_dt.minute);
-    let hero_date = match lang {
+    let (hour, minute) = (local_dt.hour, local_dt.minute);
+    let hero_clock_and_date = match lang {
         AppLanguage::Vi => {
             const WD: [&str; 7] = [
                 "Chủ nhật",
@@ -5194,7 +5319,7 @@ fn render_home_tab(
                 "Thứ bảy",
             ];
             let wd = WD[usize::from(local_dt.weekday.min(6))];
-            format!("{wd}, {:02}/{:02}", local_dt.day, local_dt.month)
+            format!("{hour:02}:{minute:02} · {wd}, {:02}/{:02}", local_dt.day, local_dt.month)
         }
         AppLanguage::En => {
             const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -5203,60 +5328,54 @@ fn render_home_tab(
             ];
             let wd = WD[usize::from(local_dt.weekday.min(6))];
             let mon = MON[usize::from(local_dt.month.saturating_sub(1).min(11))];
-            format!("{wd}, {mon} {}", local_dt.day)
+            format!("{hour:02}:{minute:02} · {wd}, {mon} {}", local_dt.day)
         }
     };
 
-    let mut more_of_what_you_like: Vec<(usize, &bong::models::MixedSelection)> = Vec::new();
-    let mut remaining_selections: Vec<(usize, &bong::models::MixedSelection)> = Vec::new();
-    for (orig_idx, sel) in input
+    let mixed_shelves = input
         .home_feed
         .mixed_selections
         .iter()
         .filter(|s| !s.playlists.is_empty())
-        .enumerate()
-    {
-        if sel
-            .title
-            .trim()
-            .eq_ignore_ascii_case("more of what you like")
-        {
-            more_of_what_you_like.push((orig_idx, sel));
-        } else {
-            remaining_selections.push((orig_idx, sel));
+        .enumerate();
+    let is_personalized = |shelf: &bong::models::MixedSelection| {
+        shelf.title.trim().eq_ignore_ascii_case("more of what you like")
+    };
+    for (idx, shelf) in mixed_shelves.clone() {
+        if idx == cache.mixed_shelves.len() {
+            cache.mixed_shelves.push(HomeMixedShelf::default());
         }
+        cache.mixed_shelves[idx].update(idx, &shelf.title, lang);
     }
-    let mut seen_recent = HashSet::new();
-    let recent_entries: Vec<bong::models::PlayHistoryEntry> = input
-        .history
+    let recent = unique_shelf_items::<_, 16>(input.history.iter(), |entry| entry.track_id);
+    let recent_entries = recent.as_ref().map_or(&[][..], |(entries, len)| &entries[..*len]);
+    if cache
+        .recent
         .iter()
-        .filter(|h| seen_recent.insert(h.track_id))
-        .take(16)
-        .cloned()
-        .collect();
+        .map(|(entry, _)| entry)
+        .ne(recent_entries.iter().copied())
+    {
+        cache.recent.clear();
+        cache.recent.extend(
+            recent_entries
+                .iter()
+                .copied()
+                .map(|entry| (entry.clone(), entry.to_track())),
+        );
+    }
 
-    let mut single_tracks: Vec<Track> = Vec::new();
-    let mut seen_singles = HashSet::new();
     let qp_skip = if input.home_feed.quick_picks.len() > 6 {
         4
     } else {
         0
     };
-    for trk in input
-        .home_feed
-        .quick_picks
-        .iter()
-        .skip(qp_skip)
-        .chain(input.liked_tracks.iter())
-        .chain(input.home_feed.quick_picks.iter())
-    {
-        if seen_singles.insert(trk.id) {
-            single_tracks.push(trk.clone());
-            if single_tracks.len() >= 12 {
-                break;
-            }
-        }
-    }
+    let singles = unique_shelf_items::<_, 12>(
+        input.home_feed.quick_picks.iter().skip(qp_skip)
+            .chain(input.liked_tracks)
+            .chain(&input.home_feed.quick_picks),
+        |track| track.id,
+    );
+    let single_tracks = singles.as_ref().map_or(&[][..], |(tracks, len)| &tracks[..*len]);
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
     m3e_page_scroll(
@@ -5375,7 +5494,7 @@ fn render_home_tab(
                                             palette.on_primary_container,
                                         );
                                         ui.label(
-                                            RichText::new(format!("{hero_clock} · {hero_date}"))
+                                            RichText::new(hero_clock_and_date)
                                                 .font(controls::font_mono_bold(ui.ctx(), 12.0))
                                                 .color(unorm_tint(
                                                     palette.on_primary_container,
@@ -5385,7 +5504,7 @@ fn render_home_tab(
                                     });
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&greeting_line)
+                                            RichText::new(greeting_line)
                                                 .font(font_display_round(ui.ctx(), 35.0))
                                                 .color(palette.on_primary_container),
                                         )
@@ -5407,14 +5526,6 @@ fn render_home_tab(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 18.0;
 
-                                let shuffle_pool: Vec<Track> =
-                                    if !input.home_feed.quick_picks.is_empty() {
-                                        input.home_feed.quick_picks.clone()
-                                    } else if !input.liked_tracks.is_empty() {
-                                        input.liked_tracks.to_vec()
-                                    } else {
-                                        input.history.iter().map(|h| h.to_track()).collect()
-                                    };
                                 let (btn_rect, btn_resp) = ui
                                     .allocate_exact_size(vec2(cta_w, 42.0), Sense::click());
                                 let btn_resp = btn_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -5452,10 +5563,18 @@ fn render_home_tab(
                                     cta_g,
                                     palette.on_primary,
                                 );
-                                if btn_resp.clicked() && !shuffle_pool.is_empty() {
-                                    let idx = (ui.input(|i| i.time * 1000.0) as usize)
-                                        % shuffle_pool.len();
-                                    actions.set_queue_and_play = Some((shuffle_pool, idx));
+                                if btn_resp.clicked() {
+                                    let shuffle_pool: Vec<Track> = if !input.home_feed.quick_picks.is_empty() {
+                                        input.home_feed.quick_picks.clone()
+                                    } else if !input.liked_tracks.is_empty() {
+                                        input.liked_tracks.to_vec()
+                                    } else {
+                                        input.history.iter().map(PlayHistoryEntry::to_track).collect()
+                                    };
+                                    if !shuffle_pool.is_empty() {
+                                        let idx = (ui.input(|i| i.time * 1000.0) as usize) % shuffle_pool.len();
+                                        actions.set_queue_and_play = Some((shuffle_pool, idx));
+                                    }
                                 }
 
                                 if show_collage && hero_visible {
@@ -5524,15 +5643,14 @@ fn render_home_tab(
 
             // 1. When signed in: `More of what you like`.
             if is_signed_in {
-                for &(s_idx, shelf) in &more_of_what_you_like {
+                for (s_idx, shelf) in mixed_shelves.clone().filter(|(_, shelf)| is_personalized(shelf)) {
                     hover_repaint |= render_m3e_mixed_selection_card(
                         ui,
                         since,
                         arrive_idx,
-                        s_idx,
                         shelf,
+                        &cache.mixed_shelves[s_idx],
                         palette,
-                        lang,
                         card_r,
                         motion,
                         dt,
@@ -5550,7 +5668,7 @@ fn render_home_tab(
             // 2. Wave UI-2d insertion slot: Vibe Local Taste shelf
 
             // 3. Recent horizontal shelf (up to 16 deduplicated entries).
-            if !recent_entries.is_empty() {
+            if !cache.recent.is_empty() {
                 crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
                     Frame::new()
                         .fill(unorm_tint(palette.surface_container_low, 0.90))
@@ -5575,8 +5693,7 @@ fn render_home_tab(
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SHELF_CARD_GAP;
-                                        for (idx, entry) in recent_entries.iter().enumerate() {
-                                            let track = entry.to_track();
+                                        for (idx, (entry, track)) in cache.recent.iter().enumerate() {
                                             let (rep, out_opt) = render_m3e_shelf_card(
                                                 ui,
                                                 "m3e_home_recent_card",
@@ -5600,7 +5717,7 @@ fn render_home_tab(
                                                 hover_tiles,
                                                 input.artwork,
                                                 if queue_open {
-                                                    Some((input.row_drag, list_id, idx, &track))
+                                                    Some((input.row_drag, list_id, idx, track))
                                                 } else {
                                                     None
                                                 },
@@ -5618,7 +5735,7 @@ fn render_home_tab(
                                                     )),
                                                     &card_out.card_resp,
                                                     None,
-                                                    &track,
+                                                    track,
                                                     palette,
                                                     lang,
                                                     input.liked_ids,
@@ -5709,7 +5826,7 @@ fn render_home_tab(
                             ui.add_space(10.0);
                             render_home_single_tracks_grid(
                                 ui,
-                                &single_tracks,
+                                single_tracks,
                                 input.state.active_track.as_ref().map(|t| t.id),
                                 palette,
                                 lang,
@@ -5729,15 +5846,14 @@ fn render_home_tab(
             }
 
             // 6. Remaining Mixed Selections (`Similar`, `Artists to watch out for`, `Trending by genre`, ...).
-            for &(s_idx, shelf) in &remaining_selections {
+            for (s_idx, shelf) in mixed_shelves.filter(|(_, shelf)| !is_personalized(shelf)) {
                 hover_repaint |= render_m3e_mixed_selection_card(
                     ui,
                     since,
                     arrive_idx,
-                    s_idx,
                     shelf,
+                    &cache.mixed_shelves[s_idx],
                     palette,
-                    lang,
                     card_r,
                     motion,
                     dt,
@@ -5751,13 +5867,7 @@ fn render_home_tab(
                 arrive_idx += 1;
             }
 
-            let shown_more = is_signed_in && !more_of_what_you_like.is_empty();
-            if !shown_more
-                && recent_entries.is_empty()
-                && input.home_feed.quick_picks.is_empty()
-                && single_tracks.is_empty()
-                && remaining_selections.is_empty()
-            {
+            if arrive_idx == 1 {
                 Frame::new()
                     .fill(unorm_tint(palette.surface_container_low, 0.88))
                     .corner_radius(card_r)
@@ -5779,7 +5889,7 @@ fn render_home_tab(
 #[allow(clippy::too_many_arguments)]
 fn render_home_single_tracks_grid(
     ui: &mut egui::Ui,
-    tracks: &[Track],
+    tracks: &[&Track],
     active_track_id: Option<u64>,
     palette: &M3ePalette,
     lang: AppLanguage,
@@ -5819,7 +5929,7 @@ fn render_home_single_tracks_grid(
             if idx >= tracks.len() {
                 break;
             }
-            let track = &tracks[idx];
+            let track = tracks[idx];
             crate::ui::classic::queue::child_no_advance(
                 ui,
                 UiBuilder::new()
@@ -5943,7 +6053,8 @@ fn render_home_single_tracks_grid(
                         open_external_url,
                     );
                     if resp.clicked() && !artist_clicked && !menu_active {
-                        actions.set_queue_and_play = Some((tracks.to_vec(), idx));
+                        let queue = tracks.iter().copied().cloned().collect();
+                        actions.set_queue_and_play = Some((queue, idx));
                     }
                 },
             );
@@ -6343,10 +6454,11 @@ fn render_explore_tab(
                     }
 
                     ui.add_space(10.0);
-                    let genre_opts: Vec<(&'static str, &str)> = EXPLORE_GENRES
-                        .iter()
-                        .map(|g| (g.id, i18n::explore_genre_label(lang, g)))
-                        .collect();
+                    let genre_opts: [(&str, &str); EXPLORE_GENRES.len()] =
+                        std::array::from_fn(|i| {
+                            let genre = &EXPLORE_GENRES[i];
+                            (genre.id, i18n::explore_genre_label(lang, genre))
+                        });
                     let (picked_genre, genre_rep) = m3e_filter_chips(
                         ui,
                         "m3e_explore_genre_group",
@@ -6362,9 +6474,8 @@ fn render_explore_tab(
                     }
                 });
 
-            let live_tracks = input.explore_state.current_tracks();
-            let explore_loading = input.explore_state.is_loading_current() && live_tracks.is_empty();
-            let tracks: Vec<Track> = live_tracks.to_vec();
+            let tracks = input.explore_state.current_tracks();
+            let explore_loading = input.explore_state.is_loading_current() && tracks.is_empty();
             let content_since = crate::ui::arrive::group(
                 ui,
                 (
@@ -6597,7 +6708,7 @@ fn render_explore_tab(
                                         );
                                         if resp.clicked() && !artist_clicked && !menu_active {
                                             actions.set_queue_and_play =
-                                                Some((tracks.clone(), idx));
+                                                Some((tracks.to_vec(), idx));
                                         }
                                     },
                                 );
@@ -6793,6 +6904,7 @@ fn render_search_suggestions(
     palette: &M3ePalette,
     pill: Rect,
     search: &mut SearchBarState,
+    labels: &mut Vec<CachedGalley<(FontId, Color32, f32)>>,
 ) -> Option<String> {
     let width = pill.width();
     let background = if ctx.style().visuals.dark_mode {
@@ -6800,6 +6912,7 @@ fn render_search_suggestions(
     } else {
         palette.surface_container_lowest
     };
+    labels.resize_with(search.suggestions.len(), CachedGalley::default);
     let popup = M3eLayer::PopoverAndMenu
         .area_with(Id::new("m3e_search_suggestions"))
         .fixed_pos(pill.left_bottom() + vec2(0.0, 5.0))
@@ -6815,7 +6928,7 @@ fn render_search_suggestions(
                 .show(ui, |ui| {
                     let mut chosen = None;
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    for (i, suggestion) in search.suggestions.iter().enumerate() {
+                    for (i, (suggestion, label)) in search.suggestions.iter().zip(labels).enumerate() {
                         let (row, response) =
                             ui.allocate_exact_size(vec2(width - 12.0, 32.0), Sense::click());
                         let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -6841,9 +6954,19 @@ fn render_search_suggestions(
                             14.0,
                             icon_fg,
                         );
-                        let mut job = egui::text::LayoutJob::simple_singleline(suggestion.clone(), font, fg);
-                        job.wrap = egui::text::TextWrapping::truncate_at_width((row.width() - 46.0).max(0.0));
-                        let galley = ui.painter().layout_job(job);
+                        let text_width = (row.width() - 46.0).max(0.0);
+                        let key = (font, fg, text_width);
+                        let galley = label.layout(
+                            ui,
+                            |previous, text| previous == &key && text == suggestion,
+                            || {
+                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                    suggestion.clone(), key.0.clone(), fg,
+                                );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+                                (key.clone(), job)
+                            },
+                        );
                         ui.painter().galley(
                             pos2(row.left() + 36.0, row.center().y - galley.size().y * 0.5),
                             galley,
@@ -6897,10 +7020,7 @@ fn render_search_tab(
         m3e_page_content_margin(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
 
-            let tab_opts: Vec<(SearchTab, &str)> = SearchTab::ALL
-                .into_iter()
-                .map(|tab| (tab, i18n::search_tab_label(lang, tab)))
-                .collect();
+            let tab_opts = SearchTab::ALL.map(|tab| (tab, i18n::search_tab_label(lang, tab)));
             let (picked_tab, tab_rep) = m3e_stationary_pill_tabs(
                 ui,
                 "m3e_search_tabs",
@@ -6921,8 +7041,7 @@ fn render_search_tab(
                 .results
                 .top_track
                 .as_ref()
-                .or_else(|| input.search_state.results.tracks.first())
-                .cloned();
+                .or_else(|| input.search_state.results.tracks.first());
 
             if let Some(top_track) = top {
                 crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
@@ -7078,7 +7197,7 @@ fn render_search_tab(
                             input.row_drag,
                             top_list_id,
                             0,
-                            &top_track,
+                            top_track,
                             body_rect,
                         );
                         crate::ui::row_drag::carry(
@@ -7094,7 +7213,7 @@ fn render_search_tab(
                         ui.id().with(("m3e_top_result_menu", top_track.id)),
                         &card_resp,
                         None,
-                        &top_track,
+                        top_track,
                         palette,
                         lang,
                         input.liked_ids,
@@ -7108,9 +7227,10 @@ fn render_search_tab(
                 });
             }
 
-            let tracks = input.search_state.results.tracks.clone();
-            let playlists = input.search_state.results.playlists.clone();
-            let artists = input.search_state.results.artists.clone();
+            let results = &input.search_state.results;
+            let tracks = &results.tracks;
+            let playlists = &results.playlists;
+            let artists = &results.artists;
 
             crate::ui::arrive::item(ui, since, 2, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
@@ -7135,7 +7255,7 @@ fn render_search_tab(
                         if show_tracks && !tracks.is_empty() {
                             render_spacious_track_rows(
                                 ui,
-                                &tracks,
+                                tracks,
                                 input.state.active_track.as_ref().map(|t| t.id),
                                 palette,
                                 lang,
@@ -7156,7 +7276,7 @@ fn render_search_tab(
                             ui.add_space(8.0);
                             render_playlist_rows(
                                 ui,
-                                &playlists,
+                                playlists,
                                 palette,
                                 input.artwork,
                                 actions,
@@ -7168,7 +7288,7 @@ fn render_search_tab(
                             ui.add_space(8.0);
                             render_artist_rows(
                                 ui,
-                                &artists,
+                                artists,
                                 palette,
                                 input.artwork,
                                 actions,
@@ -7211,6 +7331,38 @@ fn render_search_tab(
     needs_repaint
 }
 
+#[derive(Default)]
+struct LibraryTracks {
+    history: Vec<PlayHistoryEntry>,
+    history_tracks: Vec<Track>,
+    downloads: Vec<DownloadedTrack>,
+    downloaded_tracks: Vec<Track>,
+}
+
+impl LibraryTracks {
+    fn history(&mut self, entries: &[PlayHistoryEntry]) -> &[Track] {
+        if self.history != entries {
+            self.history.clear();
+            self.history.extend_from_slice(entries);
+            self.history_tracks.clear();
+            self.history_tracks
+                .extend(entries.iter().map(PlayHistoryEntry::to_track));
+        }
+        &self.history_tracks
+    }
+
+    fn downloads(&mut self, entries: &[DownloadedTrack]) -> &[Track] {
+        if self.downloads != entries {
+            self.downloads.clear();
+            self.downloads.extend_from_slice(entries);
+            self.downloaded_tracks.clear();
+            self.downloaded_tracks
+                .extend(entries.iter().map(DownloadedTrack::to_track));
+        }
+        &self.downloaded_tracks
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_library_tab(
     ui: &mut egui::Ui,
@@ -7222,6 +7374,7 @@ fn render_library_tab(
     queue_open: bool,
     reset_scroll: bool,
     tab_group: &mut DynamicButtonGroupState,
+    library_tracks: &mut LibraryTracks,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -7294,15 +7447,11 @@ fn render_library_tab(
                     ui.set_width(ui.available_width());
                     ui.set_min_height(stable_min_h);
 
-                    let tracks_for_play_all: Vec<Track> = match classic.library_subtab {
-                        LibrarySubTab::Liked => input.liked_tracks.to_vec(),
-                        LibrarySubTab::History => {
-                            input.history.iter().map(|h| h.to_track()).collect()
-                        }
-                        LibrarySubTab::Downloads => {
-                            input.downloads.items.iter().map(|d| d.to_track()).collect()
-                        }
-                        LibrarySubTab::Playlists | LibrarySubTab::Followings => Vec::new(),
+                    let tracks_for_play_all = match classic.library_subtab {
+                        LibrarySubTab::Liked => input.liked_tracks,
+                        LibrarySubTab::History => library_tracks.history(input.history),
+                        LibrarySubTab::Downloads => library_tracks.downloads(&input.downloads.items),
+                        LibrarySubTab::Playlists | LibrarySubTab::Followings => &[],
                     };
 
                     ui.horizontal(|ui| {
@@ -7345,7 +7494,7 @@ fn render_library_tab(
                                 .clicked()
                             {
                                 actions.set_queue_and_play =
-                                    Some((tracks_for_play_all.clone(), 0));
+                                    Some((tracks_for_play_all.to_vec(), 0));
                             }
                         });
                     });
@@ -7368,7 +7517,7 @@ fn render_library_tab(
                                 } else {
                                     render_spacious_track_rows(
                                         ui,
-                                        &tracks_for_play_all,
+                                        tracks_for_play_all,
                                         input.state.active_track.as_ref().map(|t| t.id),
                                         palette,
                                         lang,
@@ -7387,7 +7536,7 @@ fn render_library_tab(
                                 }
                             }
                             LibrarySubTab::Playlists => {
-                                let pls = input.account.playlists.items.clone();
+                                let pls = &input.account.playlists.items;
                                 if pls.is_empty() {
                                     ui.label(
                                         RichText::new(if input.account.playlists.loading {
@@ -7401,7 +7550,7 @@ fn render_library_tab(
                                 } else {
                                     render_playlist_rows(
                                         ui,
-                                        &pls,
+                                        pls,
                                         palette,
                                         input.artwork,
                                         actions,
@@ -7411,7 +7560,7 @@ fn render_library_tab(
                                 }
                             }
                             LibrarySubTab::Followings => {
-                                let arts = input.account.followings.items.clone();
+                                let arts = &input.account.followings.items;
                                 if arts.is_empty() {
                                     ui.label(
                                         RichText::new(if input.account.followings.loading {
@@ -7425,7 +7574,7 @@ fn render_library_tab(
                                 } else {
                                     render_artist_rows(
                                         ui,
-                                        &arts,
+                                        arts,
                                         palette,
                                         input.artwork,
                                         actions,
@@ -8698,6 +8847,85 @@ mod tests {
     };
     use crate::ui::volume_wheel::VolumeWheel;
     use crate::ui::wallpaper::WallpaperBackdrop;
+
+    #[test]
+    fn cached_galley_reuses_layout_until_text_or_atlas_changes() {
+        let ctx = egui::Context::default();
+        let mut cache = CachedGalley::<()>::default();
+        let mut layouts = 0;
+        let mut paint = |label: &str| {
+            let mut galley = None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    galley = Some(cache.layout(ui, |_, text| text == label, || {
+                        layouts += 1;
+                        let job = egui::text::LayoutJob::simple_singleline(
+                            label.to_owned(), FontId::proportional(12.0), Color32::WHITE,
+                        );
+                        ((), job)
+                    }));
+                });
+            });
+            galley.unwrap()
+        };
+
+        let first = paint("Queue (2)");
+        assert!(Arc::ptr_eq(&first, &paint("Queue (2)")));
+        let changed = paint("Queue (3)");
+        assert_eq!(changed.job.text, "Queue (3)");
+        ctx.set_pixels_per_point(1.5);
+        let scaled = paint("Queue (3)");
+        assert_eq!(scaled.job.text, changed.job.text);
+        assert!(!Arc::ptr_eq(&changed, &scaled));
+        assert_eq!(layouts, 3);
+    }
+
+    #[test]
+    fn home_shelf_selection_keeps_first_occurrences_and_original_ids() {
+        let tracks = [
+            sample_track(1, "First"),
+            sample_track(1, "Duplicate"),
+            sample_track(2, "Second"),
+            sample_track(3, "Beyond the limit"),
+        ];
+        let (unique, count) = unique_shelf_items::<_, 2>(tracks.iter(), |t| t.id).unwrap();
+        assert_eq!(count, 2);
+        assert!(std::ptr::eq(unique[0], &tracks[0]));
+        assert!(std::ptr::eq(unique[1], &tracks[2]));
+
+        let mut shelf = HomeMixedShelf::default();
+        shelf.update(3, "More of what you like", AppLanguage::Vi);
+        assert_eq!(shelf.id, "m3e_home_mix_3");
+        assert_eq!(shelf.title, "Có thể bạn sẽ thích");
+        shelf.update(3, "More of what you like", AppLanguage::En);
+        assert_eq!(shelf.title, "More of what you like");
+        shelf.update(3, "Custom shelf", AppLanguage::En);
+        assert_eq!(shelf.title, "Custom shelf");
+        assert_eq!(shelf.id, "m3e_home_mix_3");
+    }
+
+    #[test]
+    fn library_history_projection_includes_metadata_updates() {
+        let track = sample_track(1, "Original");
+        let mut entries = [PlayHistoryEntry {
+            id: 1,
+            track_id: track.id,
+            title: track.title,
+            artist: track.artist,
+            duration_ms: track.duration_ms,
+            permalink_url: track.permalink_url,
+            artwork_url: track.artwork_url,
+            waveform_url: track.waveform_url,
+            transcodings: track.transcodings,
+            played_at: 0,
+        }];
+        let mut cache = LibraryTracks::default();
+        let first_title = cache.history(&entries)[0].title.as_ptr();
+        assert_eq!(cache.history(&entries)[0].title.as_ptr(), first_title);
+        entries[0].title = "Updated".to_owned();
+        assert_eq!(cache.history(&entries)[0], entries[0].to_track());
+        assert!(cache.history(&[]).is_empty());
+    }
 
     fn sample_audio_state() -> AudioState {
         AudioState {
