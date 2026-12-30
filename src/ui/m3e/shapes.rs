@@ -1308,57 +1308,69 @@ impl SplitMix64 {
     }
 }
 
+#[inline]
+fn f32_canon_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+fn hash_polygon_lod(poly: &ShapePolygon, stride: usize) -> (u64, u64) {
+    let mut h0 = 0xCBF2_9CE4_8422_2325_u64;
+    let mut h1 = 0x9E37_79B9_7F4A_7C15_u64;
+    for &[x, y] in poly.points.iter().step_by(stride) {
+        let xb = u64::from(f32_canon_bits(x));
+        let yb = u64::from(f32_canon_bits(y));
+        h0 ^= xb;
+        h0 = h0.wrapping_mul(0x0000_0100_0000_01B3);
+        h0 ^= yb;
+        h0 = h0.wrapping_mul(0x0000_0100_0000_01B3);
+        h1 = h1.rotate_left(13) ^ xb.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h1 = h1.rotate_left(17) ^ yb.wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    (h0, h1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BackdropCacheKey {
-    origin_x_q: i32,
-    origin_y_q: i32,
-    w_q: i32,
-    h_q: i32,
+    w_bits: u32,
+    h_bits: u32,
     rounding: CornerRadius,
     seed: u64,
     is_dark: bool,
     palette_hash: u64,
 }
 
-struct BackdropGeometryCache {
-    entries: HashMap<BackdropCacheKey, (Vec<Shape>, u64)>,
-    tick: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MorphedBackdropCacheKey {
+    rect_x_bits: u32,
+    rect_y_bits: u32,
+    rect_w_bits: u32,
+    rect_h_bits: u32,
+    clip_x_bits: u32,
+    clip_y_bits: u32,
+    clip_w_bits: u32,
+    clip_h_bits: u32,
+    from_seed: u64,
+    to_seed: u64,
+    t_bits: u32,
+    is_dark: bool,
+    palette_hash: u64,
+    overlay_tint_a: u8,
 }
 
-impl BackdropGeometryCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::with_capacity(8),
-            tick: 0,
-        }
-    }
-
-    fn get_or_build(&mut self, key: BackdropCacheKey, build: impl FnOnce() -> Vec<Shape>) -> Vec<Shape> {
-        self.tick = self.tick.wrapping_add(1);
-        let now_tick = self.tick;
-        if let Some((shapes, last_tick)) = self.entries.get_mut(&key) {
-            *last_tick = now_tick;
-            return shapes.clone();
-        }
-        if self.entries.len() >= 8 {
-            if let Some(evict) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, t))| *t)
-                .map(|(k, _)| *k)
-            {
-                self.entries.remove(&evict);
-            }
-        }
-        let built = build();
-        self.entries.insert(key, (built.clone(), now_tick));
-        built
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BackdropWaveKey {
+    flip_x: bool,
+    tier_count: u8,
+    dy_bits: [u32; 4],
 }
 
 thread_local! {
-    static BACKDROP_GEOMETRY_CACHE: RefCell<BackdropGeometryCache> =
-        RefCell::new(BackdropGeometryCache::new());
+    static BACKDROP_GEOMETRY_CACHE: RefCell<BoundedMeshLru<BackdropCacheKey, 8, Vec<Mesh>>> =
+        RefCell::new(BoundedMeshLru::new());
+    static MORPHED_BACKDROP_LRU: RefCell<BoundedMeshLru<MorphedBackdropCacheKey, 16, Vec<Mesh>>> =
+        RefCell::new(BoundedMeshLru::new());
+    static BACKDROP_WAVE_CONTOURS_LRU: RefCell<BoundedMeshLru<BackdropWaveKey, 16, [Vec<Pos2>; 5]>> =
+        RefCell::new(BoundedMeshLru::new());
 }
 
 #[inline]
@@ -1787,7 +1799,7 @@ fn backdrop_x(x: f32, flip_x: bool) -> f32 {
     if flip_x { BACKDROP_VIEWBOX.x - x } else { x }
 }
 
-fn backdrop_wave_contours(p: OpaqueBackdropParams) -> [Vec<Pos2>; 5] {
+fn compute_backdrop_wave_contours(p: OpaqueBackdropParams) -> [Vec<Pos2>; 5] {
     use super::art_geometry::{PathSegment::Cubic, sample_path};
 
     let mut top = sample_path(
@@ -1838,6 +1850,24 @@ fn backdrop_wave_contours(p: OpaqueBackdropParams) -> [Vec<Pos2>; 5] {
         }
     }
     waves
+}
+
+fn backdrop_wave_contours(p: OpaqueBackdropParams) -> [Vec<Pos2>; 5] {
+    let key = BackdropWaveKey {
+        flip_x: p.flip_x,
+        tier_count: p.tier_count,
+        dy_bits: [
+            f32_canon_bits(p.dy1),
+            f32_canon_bits(p.dy2),
+            f32_canon_bits(p.dy3),
+            f32_canon_bits(p.dy4),
+        ],
+    };
+    BACKDROP_WAVE_CONTOURS_LRU.with(|cell| {
+        cell.borrow_mut()
+            .get_or_build(key, || compute_backdrop_wave_contours(p))
+            .clone()
+    })
 }
 
 fn wave_anchor(index: usize) -> f32 {
@@ -2073,25 +2103,24 @@ pub fn paint_opaque_hct_backdrop(
     let base_col = opaque_backdrop_base(palette, is_dark);
     clipped.rect_filled(rect, rounding, base_col);
 
-    let q = |v: f32| v.round().clamp(-32768.0, 32767.0) as i32;
     let key = BackdropCacheKey {
-        origin_x_q: q(rect.left()),
-        origin_y_q: q(rect.top()),
-        w_q: q(rect.width()),
-        h_q: q(rect.height()),
+        w_bits: f32_canon_bits(rect.width()),
+        h_bits: f32_canon_bits(rect.height()),
         rounding,
         seed,
         is_dark,
         palette_hash,
     };
 
-    let shapes = BACKDROP_GEOMETRY_CACHE.with(|cell| {
-        cell.borrow_mut().get_or_build(key, || {
+    BACKDROP_GEOMETRY_CACHE.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        let cached = lru.get_or_build(key, || {
             use super::art_geometry::{Polygon, rounded_rect};
 
-            let (_, layers) = build_opaque_backdrop_layers(rect, palette, seed);
+            let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
+            let (_, layers) = build_opaque_backdrop_layers(local_rect, palette, seed);
             let clip = rounded_rect(
-                rect,
+                local_rect,
                 [
                     f32::from(rounding.nw),
                     f32::from(rounding.ne),
@@ -2104,16 +2133,21 @@ pub fn paint_opaque_hct_backdrop(
             for layer in layers {
                 let mesh = Polygon::new(layer.points).mesh(|pt| pt, &clip, layer.color);
                 if !mesh.indices.is_empty() {
-                    out.push(Shape::mesh(mesh));
+                    out.push(mesh);
                 }
             }
             out
-        })
-    });
+        });
 
-    for shape in shapes {
-        clipped.add(shape);
-    }
+        let offset = rect.min.to_vec2();
+        for mesh in cached {
+            let mut translated = mesh.clone();
+            if offset != Vec2::ZERO {
+                translated.translate(offset);
+            }
+            clipped.add(Shape::mesh(translated));
+        }
+    });
 }
 
 /// Paints the live seed transition with the cached backdrop's cover mapping and layer geometry.
@@ -2128,34 +2162,62 @@ pub(super) fn paint_morphed_opaque_hct_backdrop(
     t: f32,
     overlay_tint_a: u8,
 ) {
-    use super::art_geometry::{Polygon, rounded_rect};
-
     if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
     }
     let clipped = painter.with_clip_rect(clip_rect.intersect(painter.clip_rect()));
-    let (is_dark, _) = hash_backdrop_palette(palette);
+    let (is_dark, palette_hash) = hash_backdrop_palette(palette);
     let tint = |color| mix_rgb(color, palette.surface, f32::from(overlay_tint_a) / 255.0);
     let base = tint(opaque_backdrop_base(palette, is_dark));
     clipped.rect_filled(clip_rect, CornerRadius::ZERO, base);
-    let clip_poly = rounded_rect(clip_rect, [0.0; 4]);
-    let paint_layers = |layers: Vec<OpaqueBackdropLayer>| {
-        for layer in layers {
-            let mesh = Polygon::new(layer.points).mesh(|pt| pt, &clip_poly, tint(layer.color));
-            if !mesh.indices.is_empty() {
-                clipped.add(Shape::mesh(mesh));
-            }
-        }
+
+    let t_clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let key = MorphedBackdropCacheKey {
+        rect_x_bits: f32_canon_bits(rect.left()),
+        rect_y_bits: f32_canon_bits(rect.top()),
+        rect_w_bits: f32_canon_bits(rect.width()),
+        rect_h_bits: f32_canon_bits(rect.height()),
+        clip_x_bits: f32_canon_bits(clip_rect.left()),
+        clip_y_bits: f32_canon_bits(clip_rect.top()),
+        clip_w_bits: f32_canon_bits(clip_rect.width()),
+        clip_h_bits: f32_canon_bits(clip_rect.height()),
+        from_seed,
+        to_seed,
+        t_bits: f32_canon_bits(t_clamped),
+        is_dark,
+        palette_hash,
+        overlay_tint_a,
     };
 
-    let p0 = resolve_opaque_backdrop_params(from_seed);
-    let p1 = resolve_opaque_backdrop_params(to_seed);
-    let c0 = backdrop_role_colors(palette, p0.role_perm, is_dark);
-    let c1 = backdrop_role_colors(palette, p1.role_perm, is_dark);
-    let (origin, scale) = backdrop_cover(rect);
-    let mut layers = morph_backdrop_geometry(p0, p1, c0, c1, t, rect.width() / scale);
-    map_backdrop_layers(&mut layers, origin, scale);
-    paint_layers(layers);
+    MORPHED_BACKDROP_LRU.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        let cached = lru.get_or_build(key, || {
+            use super::art_geometry::{Polygon, rounded_rect};
+
+            let clip_poly = rounded_rect(clip_rect, [0.0; 4]);
+            let p0 = resolve_opaque_backdrop_params(from_seed);
+            let p1 = resolve_opaque_backdrop_params(to_seed);
+            let c0 = backdrop_role_colors(palette, p0.role_perm, is_dark);
+            let c1 = backdrop_role_colors(palette, p1.role_perm, is_dark);
+            let (origin, scale) = backdrop_cover(rect);
+            let mut layers =
+                morph_backdrop_geometry(p0, p1, c0, c1, t_clamped, rect.width() / scale);
+            map_backdrop_layers(&mut layers, origin, scale);
+
+            let mut out = Vec::with_capacity(layers.len());
+            for layer in layers {
+                let mesh = Polygon::new(layer.points).mesh(|pt| pt, &clip_poly, tint(layer.color));
+                if !mesh.indices.is_empty() {
+                    out.push(mesh);
+                }
+            }
+            out
+        });
+
+        for mesh in cached {
+            clipped.add(Shape::mesh(mesh.clone()));
+        }
+    });
 }
 
 /// Paints the locked Bản 1 (`100% Opaque HCT`) app backdrop over `viewport_rect`.
@@ -2767,6 +2829,29 @@ struct ClippedShapeCacheKey {
     rot_q: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ClippedPolygonCacheKey {
+    poly_hash_lo: u64,
+    poly_hash_hi: u64,
+    off_x_q: i32,
+    off_y_q: i32,
+    shape_w_q: i32,
+    shape_h_q: i32,
+    clip_width_bits: u32,
+    clip_height_bits: u32,
+    corners: [u8; 4],
+    rot_q: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PolygonTriCacheKey {
+    poly_hash_lo: u64,
+    poly_hash_hi: u64,
+    lod: u16,
+    half_w_q: i32,
+    half_h_q: i32,
+}
+
 type ClippedMeshParts = (Vec<[f32; 2]>, Vec<[f32; 2]>, Option<[f32; 2]>, Vec<[u32; 3]>);
 
 struct CachedMesh<T> {
@@ -2785,6 +2870,17 @@ impl<K: Copy + Eq + std::hash::Hash, const MAX: usize, T> BoundedMeshLru<K, MAX,
             entries: HashMap::with_capacity(MAX),
             tick: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.tick = 0;
     }
 
     pub(super) fn get_or_build(&mut self, key: K, build: impl FnOnce() -> T) -> &T {
@@ -2814,6 +2910,10 @@ impl<K: Copy + Eq + std::hash::Hash, const MAX: usize, T> BoundedMeshLru<K, MAX,
 
 thread_local! {
     static CLIPPED_SHAPE_LRU: RefCell<BoundedMeshLru<ClippedShapeCacheKey, 128, Mesh>> =
+        RefCell::new(BoundedMeshLru::new());
+    static CLIPPED_POLYGON_LRU: RefCell<BoundedMeshLru<ClippedPolygonCacheKey, 128, Mesh>> =
+        RefCell::new(BoundedMeshLru::new());
+    static POLYGON_TRI_LRU: RefCell<BoundedMeshLru<PolygonTriCacheKey, 128, Vec<[u32; 3]>>> =
         RefCell::new(BoundedMeshLru::new());
 }
 
@@ -2998,17 +3098,50 @@ pub fn paint_rounded_clipped_polygon_rotated(
     } else {
         0.0
     };
-    let mut mesh =
-        build_clipped_mesh_geometry_from_polygon(clip_rect, shape_rect, poly, rot_norm, corner_radius);
-    if !mesh.indices.is_empty() {
-        mesh.translate(clip_rect.min.to_vec2());
-        for vertex in &mut mesh.vertices {
-            if vertex.color == Color32::WHITE {
-                vertex.color = fill;
+    let q_half = |v: f32| (v * 2.0).round().clamp(-32768.0, 32767.0) as i32;
+    let lod = polygon_lod_points(shape_rect.width().max(shape_rect.height()));
+    let stride = (SHAPE_POINTS / lod).max(1);
+    let (poly_hash_lo, poly_hash_hi) = hash_polygon_lod(poly, stride);
+    let key = ClippedPolygonCacheKey {
+        poly_hash_lo,
+        poly_hash_hi,
+        off_x_q: q_half(shape_rect.center().x - clip_rect.left()),
+        off_y_q: q_half(shape_rect.center().y - clip_rect.top()),
+        shape_w_q: q_half(shape_rect.width()),
+        shape_h_q: q_half(shape_rect.height()),
+        clip_width_bits: clip_rect.width().to_bits(),
+        clip_height_bits: clip_rect.height().to_bits(),
+        corners: [
+            corner_radius.nw,
+            corner_radius.ne,
+            corner_radius.sw,
+            corner_radius.se,
+        ],
+        rot_q: (rot_norm * 1000.0).round() as i32,
+    };
+
+    CLIPPED_POLYGON_LRU.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        let cached = lru.get_or_build(key, || {
+            build_clipped_mesh_geometry_from_polygon(
+                clip_rect,
+                shape_rect,
+                poly,
+                rot_norm,
+                corner_radius,
+            )
+        });
+        if !cached.indices.is_empty() {
+            let mut mesh = cached.clone();
+            mesh.translate(clip_rect.min.to_vec2());
+            for vertex in &mut mesh.vertices {
+                if vertex.color == Color32::WHITE {
+                    vertex.color = fill;
+                }
             }
+            painter.add(Shape::mesh(mesh));
         }
-        painter.add(Shape::mesh(mesh));
-    }
+    });
 }
 
 /// Paints a rotated, filled M3E `MaterialShape` clipped strictly inside `(card_rect, corner_radius)`
@@ -3165,9 +3298,22 @@ fn build_polygon_mesh_shape(
             ]);
         }
     } else {
-        for [a, b, c] in ear_clip_triangulate(&inner_pos[..lod]) {
-            mesh.indices.extend_from_slice(&[a, b, c]);
-        }
+        let (poly_hash_lo, poly_hash_hi) = hash_polygon_lod(poly, stride);
+        let q_half = |v: f32| (v * 2.0).round().clamp(-32768.0, 32767.0) as i32;
+        let key = PolygonTriCacheKey {
+            poly_hash_lo,
+            poly_hash_hi,
+            lod: lod as u16,
+            half_w_q: q_half(half_w),
+            half_h_q: q_half(half_h),
+        };
+        POLYGON_TRI_LRU.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            let tris = lru.get_or_build(key, || ear_clip_triangulate(&inner_pos[..lod]));
+            for &[a, b, c] in tris {
+                mesh.indices.extend_from_slice(&[a, b, c]);
+            }
+        });
     }
 
     for i in 0..lod {
@@ -3418,60 +3564,75 @@ fn paint_four_point_star(painter: &Painter, star_c: Pos2, sr: f32, star_color: C
     painter.add(Shape::mesh(star_mesh));
 }
 
-fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color32) {
-    // True concave crescent polygon (zero background cutout circle / halo artifacts).
-    let moon_c = pos2(center.x - r * 0.10, center.y + r * 0.04);
-    let outer_r = r * 0.54;
-    let inner_r = outer_r * 0.80;
-    let d = outer_r * 0.50;
-    let ix = (outer_r * outer_r + d * d - inner_r * inner_r) / (2.0 * d);
-    let iy = (outer_r * outer_r - ix * ix).max(0.0).sqrt();
-    let a0 = iy.atan2(ix);
-    let b_top = (-iy).atan2(ix - d);
-    let b_bot = iy.atan2(ix - d) - TAU;
-    let (st, ct) = (-0.68_f32).sin_cos();
-    let xform = |lx: f32, ly: f32| pos2(moon_c.x + lx * ct - ly * st, moon_c.y + lx * st + ly * ct);
+type CrescentGeometry = (Vec<Vec2>, Vec<Vec2>, Vec<[u32; 3]>);
 
-    let mut crescent = Vec::with_capacity(36);
-    for step in 0..=20 {
-        let ang = a0 + (TAU - 2.0 * a0) * (step as f32 / 20.0);
-        let (s, c) = ang.sin_cos();
-        crescent.push(xform(c * outer_r, s * outer_r));
-    }
-    for step in 1..16 {
-        let ang = b_top + (b_bot - b_top) * (step as f32 / 16.0);
-        let (s, c) = ang.sin_cos();
-        crescent.push(xform(d + c * inner_r, s * inner_r));
-    }
-    let tris = ear_clip_triangulate(&crescent);
-    let cn = crescent.len();
-    if !tris.is_empty() && cn >= 3 {
-        let mut moon_mesh = Mesh::default();
-        moon_mesh.vertices.reserve(2 * cn);
-        moon_mesh.indices.reserve(tris.len() * 3 + cn * 6);
-        for &pt in &crescent {
-            moon_mesh.vertices.push(Vertex {
-                pos: pt,
-                uv: WHITE_UV,
-                color: icon_color,
-            });
+fn cached_night_crescent() -> &'static CrescentGeometry {
+    static CRESCENT: OnceLock<CrescentGeometry> = OnceLock::new();
+    CRESCENT.get_or_init(|| {
+        let outer_r = 0.54_f32;
+        let inner_r = outer_r * 0.80;
+        let d = outer_r * 0.50;
+        let ix = (outer_r * outer_r + d * d - inner_r * inner_r) / (2.0 * d);
+        let iy = (outer_r * outer_r - ix * ix).max(0.0).sqrt();
+        let a0 = iy.atan2(ix);
+        let b_top = (-iy).atan2(ix - d);
+        let b_bot = iy.atan2(ix - d) - TAU;
+        let (st, ct) = (-0.68_f32).sin_cos();
+        let xform = |lx: f32, ly: f32| vec2(lx * ct - ly * st, lx * st + ly * ct);
+
+        let mut unit_pts = Vec::with_capacity(36);
+        for step in 0..=20 {
+            let ang = a0 + (TAU - 2.0 * a0) * (step as f32 / 20.0);
+            let (s, c) = ang.sin_cos();
+            unit_pts.push(xform(c * outer_r, s * outer_r));
         }
+        for step in 1..16 {
+            let ang = b_top + (b_bot - b_top) * (step as f32 / 16.0);
+            let (s, c) = ang.sin_cos();
+            unit_pts.push(xform(d + c * inner_r, s * inner_r));
+        }
+        let cn = unit_pts.len();
+        let mut unit_normals = Vec::with_capacity(cn);
         for i in 0..cn {
-            let p_prev = crescent[(i + cn - 1) % cn];
-            let p_curr = crescent[i];
-            let p_next = crescent[(i + 1) % cn];
+            let p_prev = unit_pts[(i + cn - 1) % cn];
+            let p_curr = unit_pts[i];
+            let p_next = unit_pts[(i + 1) % cn];
             let e0 = p_curr - p_prev;
             let e1 = p_next - p_curr;
             let n0 = vec2(e0.y, -e0.x).normalized();
             let n1 = vec2(e1.y, -e1.x).normalized();
-            let out_n = (n0 + n1).normalized();
+            unit_normals.push((n0 + n1).normalized());
+        }
+        let unit_pos: Vec<Pos2> = unit_pts.iter().map(|&v| Pos2::ZERO + v).collect();
+        let tris = ear_clip_triangulate(&unit_pos);
+        (unit_pts, unit_normals, tris)
+    })
+}
+
+fn paint_night_emblem(painter: &Painter, center: Pos2, r: f32, icon_color: Color32) {
+    // True concave crescent polygon (zero background cutout circle / halo artifacts).
+    let moon_c = pos2(center.x - r * 0.10, center.y + r * 0.04);
+    let (unit_pts, unit_normals, tris) = cached_night_crescent();
+    let cn = unit_pts.len();
+    if r > 0.0 && r.is_finite() && !tris.is_empty() && cn >= 3 {
+        let mut moon_mesh = Mesh::default();
+        moon_mesh.vertices.reserve(2 * cn);
+        moon_mesh.indices.reserve(tris.len() * 3 + cn * 6);
+        for &u in unit_pts {
             moon_mesh.vertices.push(Vertex {
-                pos: p_curr + out_n * 0.75,
+                pos: moon_c + u * r,
+                uv: WHITE_UV,
+                color: icon_color,
+            });
+        }
+        for (&u, &out_n) in unit_pts.iter().zip(unit_normals) {
+            moon_mesh.vertices.push(Vertex {
+                pos: moon_c + u * r + out_n * 0.75,
                 uv: WHITE_UV,
                 color: Color32::TRANSPARENT,
             });
         }
-        for &[a, b, c] in &tris {
+        for &[a, b, c] in tris {
             moon_mesh.indices.extend_from_slice(&[a, b, c]);
         }
         let cn_u = cn as u32;
@@ -5305,5 +5466,319 @@ mod tests {
         assert!((c_bot - c_top) > (pinch_bot - pinch_top) + 12.0, "expected distinct pinch waist");
         assert!(shuf_top <= 4.0 && shuf_bot >= h - 4.0, "Shuffle/Repeat must fit inside central swell: top={shuf_top}, bot={shuf_bot}");
         assert!(8.0 - shuf_top >= 4.0 && shuf_bot - (h - 8.0) >= 4.0, "expected >= 4px margin around transport controls");
+    }
+
+    fn make_non_star_crescent_polygon(phase: f32) -> ShapePolygon {
+        // Concave C-ring shifted off the origin so is_origin_star_shaped_lod() is guaranteed false.
+        let half = SHAPE_POINTS / 2;
+        let mut pts = [[0.0_f32; 2]; SHAPE_POINTS];
+        let offset_x = 0.28 + 0.02 * phase.sin();
+        for (i, slot) in pts.iter_mut().take(half).enumerate() {
+            let t = i as f32 / (half - 1) as f32;
+            let a = -2.3 + t * 4.6 + phase * 0.05;
+            *slot = [offset_x + 0.68 * a.cos(), 0.68 * a.sin()];
+        }
+        for i in 0..half {
+            let t = i as f32 / (half - 1) as f32;
+            let a = 2.3 - t * 4.6 + phase * 0.05;
+            pts[half + i] = [offset_x + 0.42 * a.cos(), 0.42 * a.sin()];
+        }
+        ShapePolygon { points: pts }
+    }
+
+    #[test]
+    fn cached_shapes_geometry_matches_uncached_and_eliminates_repeat_ear_clipping() {
+        BACKDROP_WAVE_CONTOURS_LRU.with(|c| c.borrow_mut().clear());
+        BACKDROP_GEOMETRY_CACHE.with(|c| c.borrow_mut().clear());
+        MORPHED_BACKDROP_LRU.with(|c| c.borrow_mut().clear());
+        CLIPPED_POLYGON_LRU.with(|c| c.borrow_mut().clear());
+        POLYGON_TRI_LRU.with(|c| c.borrow_mut().clear());
+
+        // 1. Wave contours cache matches uncached computation bit-for-bit for both orientations.
+        let seed_unflipped = (1..100).find(|&s| !resolve_opaque_backdrop_params(s).flip_x).unwrap();
+        let seed_flipped = (1..100).find(|&s| resolve_opaque_backdrop_params(s).flip_x).unwrap();
+        for seed in [seed_unflipped, seed_flipped] {
+            let params = resolve_opaque_backdrop_params(seed);
+            let uncached = compute_backdrop_wave_contours(params);
+            let miss = backdrop_wave_contours(params);
+            let hit = backdrop_wave_contours(params);
+            assert_eq!(miss, uncached);
+            assert_eq!(hit, uncached);
+        }
+
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let vp = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0));
+        let card_rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(260.0, 160.0));
+        let card_r = CornerRadius::same(24);
+        let shape_rect = Rect::from_center_size(pos2(250.0, 175.0), Vec2::splat(112.0));
+        let morphed_poly = morph_shapes(
+            M3eShapeKind::Heart.polygon(),
+            M3eShapeKind::Ghostish.polygon(),
+            0.42,
+        );
+        let non_star_poly = make_non_star_crescent_polygon(0.0);
+        assert!(
+            !non_star_poly.is_origin_star_shaped_lod(1),
+            "test fixture must exercise the ear_clip_triangulate path"
+        );
+
+        // Compute uncached reference mesh for paint_rounded_clipped_polygon_rotated.
+        let mut expected_clipped = build_clipped_mesh_geometry_from_polygon(
+            card_rect.shrink(0.5),
+            shape_rect,
+            &morphed_poly,
+            0.37,
+            card_r,
+        );
+        expected_clipped.translate(card_rect.shrink(0.5).min.to_vec2());
+        for v in &mut expected_clipped.vertices {
+            if v.color == Color32::WHITE {
+                v.color = palette.primary;
+            }
+        }
+
+        let run_frame = |scroll: Vec2| {
+            let shifted_card = card_rect.translate(scroll);
+            let shifted_shape = shape_rect.translate(scroll);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(-200.0, -200.0), vec2(2000.0, 1600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_morphed_opaque_hct_backdrop(
+                            ui.painter(),
+                            vp,
+                            vp,
+                            &palette,
+                            seed_unflipped,
+                            seed_flipped,
+                            0.35,
+                            24,
+                        );
+                        paint_opaque_hct_backdrop(ui.painter(), shifted_card, card_r, &palette, seed_flipped);
+                        paint_rounded_clipped_polygon_rotated(
+                            ui.painter(),
+                            shifted_shape,
+                            &morphed_poly,
+                            0.37,
+                            shifted_card,
+                            card_r,
+                            palette.primary,
+                        );
+                        paint_morphed_artwork(
+                            ui.painter(),
+                            shifted_shape,
+                            &non_star_poly,
+                            None,
+                            palette.secondary,
+                            Color32::WHITE,
+                        );
+                        paint_night_emblem(ui.painter(), shifted_shape.center(), 18.0, palette.tertiary);
+                    });
+                },
+            )
+            .shapes
+        };
+
+        // Frame 1 primes caches; verify clipped polygon matches uncached reference exactly.
+        let frame1 = run_frame(Vec2::ZERO);
+        let found_clipped = frame1.iter().any(|cs| {
+            if let Shape::Mesh(mesh) = &cs.shape {
+                mesh.indices == expected_clipped.indices && mesh.vertices == expected_clipped.vertices
+            } else {
+                false
+            }
+        });
+        assert!(found_clipped, "cached clipped polygon mesh must match uncached geometry exactly");
+
+        // Frame 2 with identical parameters must emit identical shapes with ZERO ear-clipping.
+        reset_ear_clip_call_count();
+        let frame2 = run_frame(Vec2::ZERO);
+        assert_eq!(
+            ear_clip_call_count(),
+            0,
+            "repeated morphed backdrop, clipped polygon, non-star artwork, and night emblem must hit caches"
+        );
+        assert_eq!(format!("{frame1:?}"), format!("{frame2:?}"));
+
+        // Frame 3 scrolled by a translation delta must also hit all caches with ZERO ear-clipping.
+        reset_ear_clip_call_count();
+        let _frame3 = run_frame(vec2(17.0, -33.0));
+        assert_eq!(
+            ear_clip_call_count(),
+            0,
+            "translated/scrolled frames must reuse local-space geometry caches with zero ear-clipping"
+        );
+    }
+
+    #[test]
+    fn geometry_caches_stay_strictly_bounded_under_randomized_seeds_and_inputs() {
+        BACKDROP_WAVE_CONTOURS_LRU.with(|c| c.borrow_mut().clear());
+        BACKDROP_GEOMETRY_CACHE.with(|c| c.borrow_mut().clear());
+        MORPHED_BACKDROP_LRU.with(|c| c.borrow_mut().clear());
+        CLIPPED_POLYGON_LRU.with(|c| c.borrow_mut().clear());
+        POLYGON_TRI_LRU.with(|c| c.borrow_mut().clear());
+
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let vp = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
+        let card_rect = Rect::from_min_size(pos2(16.0, 16.0), vec2(220.0, 140.0));
+        let card_r = CornerRadius::same(20);
+        let mut rng = SplitMix64::new(0xB13B_2026_CAFE_BABEu64);
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for i in 0..40_u64 {
+                    let seed_a = rng.next_u64().max(1);
+                    let seed_b = rng.next_u64().max(1);
+                    let t = ((i % 19) as f32 + 0.5) / 20.0;
+                    let _ = backdrop_wave_contours(resolve_opaque_backdrop_params(seed_a));
+                    paint_opaque_hct_backdrop(ui.painter(), vp, CornerRadius::same(16), &palette, seed_a);
+                    paint_morphed_opaque_hct_backdrop(
+                        ui.painter(),
+                        vp,
+                        vp,
+                        &palette,
+                        seed_a,
+                        seed_b,
+                        t,
+                        16,
+                    );
+                }
+
+                for i in 0..160_usize {
+                    let phase = rng.range(0.0, TAU);
+                    let poly = make_non_star_crescent_polygon(phase + i as f32 * 0.031);
+                    let shape_rect = Rect::from_center_size(
+                        pos2(140.0 + rng.range(-30.0, 30.0), 90.0 + rng.range(-20.0, 20.0)),
+                        Vec2::splat(64.0 + rng.range(0.0, 40.0)),
+                    );
+                    paint_rounded_clipped_polygon_rotated(
+                        ui.painter(),
+                        shape_rect,
+                        &poly,
+                        phase,
+                        card_rect,
+                        card_r,
+                        palette.primary,
+                    );
+                    paint_morphed_artwork(
+                        ui.painter(),
+                        shape_rect,
+                        &poly,
+                        None,
+                        palette.secondary,
+                        Color32::WHITE,
+                    );
+                }
+            });
+        });
+
+        BACKDROP_WAVE_CONTOURS_LRU.with(|c| assert!(c.borrow().len() <= 16));
+        BACKDROP_GEOMETRY_CACHE.with(|c| assert!(c.borrow().len() <= 8));
+        MORPHED_BACKDROP_LRU.with(|c| assert!(c.borrow().len() <= 16));
+        CLIPPED_POLYGON_LRU.with(|c| assert!(c.borrow().len() <= 128));
+        POLYGON_TRI_LRU.with(|c| assert!(c.borrow().len() <= 128));
+    }
+
+    #[test]
+    fn cached_flip_x_mirror_and_rounded_clip_bounds_remain_exact() {
+        BACKDROP_WAVE_CONTOURS_LRU.with(|c| c.borrow_mut().clear());
+        BACKDROP_GEOMETRY_CACHE.with(|c| c.borrow_mut().clear());
+        CLIPPED_POLYGON_LRU.with(|c| c.borrow_mut().clear());
+
+        // 1. flip_x mirror-flip stays exact across cache miss and cache hit.
+        let mut p_normal = resolve_opaque_backdrop_params(13);
+        p_normal.flip_x = false;
+        let mut p_flipped = p_normal;
+        p_flipped.flip_x = true;
+
+        let normal_waves = backdrop_wave_contours(p_normal);
+        let flipped_miss = backdrop_wave_contours(p_flipped);
+        let flipped_hit = backdrop_wave_contours(p_flipped);
+        assert_eq!(flipped_miss, flipped_hit);
+        for (a, b) in normal_waves.iter().zip(&flipped_hit) {
+            assert_eq!(a.len(), b.len());
+            for (pa, pb) in a.iter().zip(b.iter().rev()) {
+                assert!(
+                    (pa.x + pb.x - BACKDROP_VIEWBOX.x).abs() < 1e-3,
+                    "flip_x mirror X mismatch: pa={pa:?}, pb={pb:?}"
+                );
+                assert!(
+                    (pa.y - pb.y).abs() < 1e-3,
+                    "flip_x mirror Y mismatch: pa={pa:?}, pb={pb:?}"
+                );
+            }
+        }
+
+        // 2. Cached rounded-clipped polygon & rounded backdrop meshes stay strictly inside clip bounds.
+        let ctx = egui::Context::default();
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let card_rect = Rect::from_min_size(pos2(48.0, 64.0), vec2(260.0, 170.0));
+        let card_r = CornerRadius::same(28);
+        let shape_rect = Rect::from_center_size(card_rect.right_bottom(), Vec2::splat(140.0));
+        let poly = morph_shapes(
+            M3eShapeKind::Cookie9.polygon(),
+            M3eShapeKind::Heart.polygon(),
+            0.5,
+        );
+
+        for scroll in [Vec2::ZERO, vec2(-19.5, 42.25)] {
+            let shifted_card = card_rect.translate(scroll);
+            let shifted_shape = shape_rect.translate(scroll);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(-200.0, -200.0), vec2(2000.0, 1600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_opaque_hct_backdrop(ui.painter(), shifted_card, card_r, &palette, 13);
+                        paint_rounded_clipped_polygon_rotated(
+                            ui.painter(),
+                            shifted_shape,
+                            &poly,
+                            0.61,
+                            shifted_card,
+                            card_r,
+                            palette.primary,
+                        );
+                    });
+                },
+            );
+            let mut mesh_count = 0usize;
+            for cs in &output.shapes {
+                if let Shape::Mesh(mesh) = &cs.shape {
+                    mesh_count += 1;
+                    for v in &mesh.vertices {
+                        let sdf = rounded_rect_sdf_per_corner(shifted_card, card_r, v.pos);
+                        assert!(
+                            sdf <= 0.05,
+                            "cached mesh vertex leaked outside rounded clip_rect: pos={:?}, sdf={sdf}",
+                            v.pos
+                        );
+                    }
+                }
+            }
+            assert!(mesh_count >= 2, "expected backdrop + clipped polygon meshes");
+        }
     }
 }
