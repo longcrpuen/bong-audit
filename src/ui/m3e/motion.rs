@@ -37,7 +37,7 @@ impl SpringSpec {
         }
     }
 
-    /// M3E Expressive slow spatial sheet spring (`k = 140.0, zeta = 0.80`, ~1.5% micro-bounce at settle).
+    /// M3E Expressive slow spatial sheet spring (`k = 95.0, zeta = 0.82`, ~1.1% micro-bounce at settle).
     #[inline]
     pub const fn focus_sheet(_preset: M3eMotionPreset) -> Self {
         SHEET_SLIDE
@@ -63,8 +63,18 @@ pub const SLOW_EFFECTS: SpringSpec = SpringSpec::new(800.0, 1.0);
 pub const LOADING_MORPH: SpringSpec = SpringSpec::new(200.0, 0.60);
 /// Silky deceleration slide spring (~480–520 ms) for Action Island & Settings Accordion.
 pub const PANEL_SLIDE: SpringSpec = SpringSpec::new(180.0, 0.92);
-/// M3E Expressive slow spatial sheet spring (~1.5% micro-bounce at settle) for Focus Sheet & Queue Drawers.
-pub const SHEET_SLIDE: SpringSpec = SpringSpec::new(140.0, 0.80);
+/// M3E Expressive slow spatial sheet spring (`k = 95.0, zeta = 0.82`, ~1.1% micro-bounce at settle) for Focus Sheet & Queue Drawers.
+pub const SHEET_SLIDE: SpringSpec = SpringSpec::new(95.0, 0.82);
+
+/// Returns the per-frame animation `dt` on pass 0, or `0.0` on multi-pass `egui` reruns
+/// (`num_completed_passes > 0`) so springs and disc rotation never double-step.
+#[inline]
+pub fn frame_animation_dt(ctx: &egui::Context) -> f32 {
+    if ctx.output(|o| o.num_completed_passes > 0) {
+        return 0.0;
+    }
+    ctx.input(|i| i.stable_dt).clamp(0.0, 1.0 / 30.0)
+}
 
 /// 1D damped harmonic spring with frame-rate-independent fixed sub-stepping and
 /// deterministic zero-idle settling.
@@ -187,6 +197,27 @@ impl Spring1D {
         } else {
             true
         }
+    }
+
+    /// Steps the spring while capping the first wake-from-idle frame from rest to `wake_dt`
+    /// (`[0.001, 1/60]`). When `dt <= 0.0` (e.g. pass `>= 1` of a multi-pass frame), returns
+    /// `!self.is_settled()` without advancing physics or clearing repaint need.
+    pub fn step_waking(&mut self, dt: f32, wake_dt: f32) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return !self.is_settled();
+        }
+        let effective_dt =
+            if self.velocity == 0.0 && (self.value - self.target).abs() > SETTLE_POS_EPS {
+                let wake_cap = if wake_dt.is_finite() {
+                    wake_dt.clamp(0.001, 1.0 / 60.0)
+                } else {
+                    1.0 / 60.0
+                };
+                dt.min(wake_cap)
+            } else {
+                dt
+            };
+        self.step(effective_dt)
     }
 }
 
@@ -383,8 +414,8 @@ mod tests {
         for preset in M3eMotionPreset::ALL {
             let spec = SpringSpec::focus_sheet(preset);
             assert_eq!(spec, SHEET_SLIDE);
-            assert_eq!(spec.stiffness, 140.0);
-            assert_eq!(spec.damping_ratio, 0.80);
+            assert_eq!(spec.stiffness, 95.0);
+            assert_eq!(spec.damping_ratio, 0.82);
 
             let mut open = Spring1D::new(0.0, spec);
             open.set_target(1.0);
@@ -397,8 +428,8 @@ mod tests {
                 }
             }
             assert!(
-                max_open > 1.0 && max_open < 1.04,
-                "{preset:?} SHEET_SLIDE open must have gentle positive overshoot in (1.0, 1.04), got {max_open}"
+                max_open > 1.0 && max_open < 1.03,
+                "{preset:?} SHEET_SLIDE open must have gentle positive overshoot in (1.0, 1.03), got {max_open}"
             );
             assert!(open.is_settled());
             assert_eq!(open.value, 1.0);
@@ -414,7 +445,7 @@ mod tests {
                 }
             }
             assert!(
-                min_close > -0.04,
+                min_close > -0.03,
                 "{preset:?} SHEET_SLIDE close undershot bounds: {min_close}"
             );
             assert!(open.is_settled());
@@ -470,11 +501,63 @@ mod tests {
                 fs_ms_99 > 300.0 && fs_ms_99 < 900.0,
                 "focus_sheet 99% arrive time {fs_ms_99:.1}ms out of expected range"
             );
-            assert!(peak > 1.0 && peak < 1.04, "SHEET_SLIDE peak {peak} out of gentle bounce range");
+            assert!(peak > 1.0 && peak < 1.03, "SHEET_SLIDE peak {peak} out of gentle bounce range");
             assert!(fs.is_settled());
             assert_eq!(fs.value, 1.0);
             assert!(!fs.step(dt), "settled focus_sheet must not request repaint");
         }
+    }
+
+    #[test]
+    fn step_waking_caps_first_wake_frame_and_preserves_repaint_on_zero_dt() {
+        let wake_dt = 1.0 / 144.0;
+        let mut waking = Spring1D::new(0.0, SHEET_SLIDE);
+        waking.set_target(1.0);
+        let mut ref_spring = Spring1D::new(0.0, SHEET_SLIDE);
+        ref_spring.set_target(1.0);
+
+        // Frame 1 from rest with a large 50ms wake spike must cap to wake_dt.
+        assert!(waking.step_waking(0.05, wake_dt));
+        assert!(ref_spring.step(wake_dt));
+        assert!((waking.value - ref_spring.value).abs() < 1e-6);
+        assert!((waking.velocity - ref_spring.velocity).abs() < 1e-6);
+
+        // Pass >= 1 (dt == 0.0) must not advance physics and must preserve repaint need.
+        let val_before = waking.value;
+        let vel_before = waking.velocity;
+        assert!(waking.step_waking(0.0, wake_dt));
+        assert_eq!(waking.value, val_before);
+        assert_eq!(waking.velocity, vel_before);
+
+        // Once settled, dt == 0.0 must report false (zero-idle).
+        waking.snap(1.0);
+        assert!(!waking.step_waking(0.0, wake_dt));
+    }
+
+    #[test]
+    fn frame_animation_dt_returns_zero_on_multipass_reruns() {
+        let ctx = egui::Context::default();
+        let mut pass_dts = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                predicted_dt: 1.0 / 144.0,
+                ..Default::default()
+            },
+            |ctx| {
+                let dt = frame_animation_dt(ctx);
+                pass_dts.push(dt);
+                if pass_dts.len() == 1 {
+                    ctx.request_discard("multi-pass test");
+                }
+            },
+        );
+        assert_eq!(pass_dts.len(), 2, "expected 2 passes in multi-pass test");
+        assert!(
+            pass_dts[0] > 0.0 && pass_dts[0] <= 1.0 / 30.0,
+            "pass 0 dt should be positive and clamped: {}",
+            pass_dts[0]
+        );
+        assert_eq!(pass_dts[1], 0.0, "pass 1 dt must be 0.0 to prevent double-stepping");
     }
 
     #[test]

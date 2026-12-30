@@ -994,6 +994,18 @@ impl ExpressiveDiscMotion {
         (self.base_rotation_rad + self.burst_base_rad + burst_offset).rem_euclid(TAU)
     }
 
+    /// Synchronizes track identity and resets integration accumulators when a disc view
+    /// becomes visible so opening Focus starts spinning smoothly at base speed without
+    /// firing a stale track-change `+90°` wind-up burst.
+    pub fn sync_on_reveal(&mut self, track_id: Option<u64>) {
+        self.accum_secs = 0.0;
+        self.ema_dt = 0.0;
+        self.last_track_id = track_id;
+        let rot = self.total_rotation_rad();
+        self.prev_rotation_rad = rot;
+        self.curr_rotation_rad = rot;
+    }
+
     fn trigger_step_burst(&mut self) {
         if self.burst_active {
             let cur = eval_cubic_bezier(0.24, 0.0, 0.68, 0.91, self.burst_progress) * FRAC_PI_2;
@@ -1082,6 +1094,24 @@ impl ExpressiveDiscMotion {
         } else {
             0.0
         };
+        if self.target_kind.is_some() && raw_dt <= 0.0 {
+            let alpha = (self.accum_secs / Self::FIXED_DT).clamp(0.0, 1.0);
+            let interp_rot = lerp_angle_rad(self.prev_rotation_rad, self.curr_rotation_rad, alpha);
+            let interp_morph_t =
+                self.prev_morph_t + (self.curr_morph_t - self.prev_morph_t) * alpha;
+            let raw_poly =
+                morph_shapes_prealigned(&self.from_poly, &self.to_poly, interp_morph_t);
+            let rotated = rotate_polygon(&raw_poly, interp_rot);
+            let high_freq_moving = !self.morph_spring.is_settled()
+                || !self.hover_spring.is_settled()
+                || self.burst_active
+                || self.windup_active;
+            return (
+                rotated,
+                self.target_kind.unwrap_or(M3eShapeKind::Squircle),
+                high_freq_moving,
+            );
+        }
         let track_changed = self.target_kind.is_some()
             && track_id.is_some()
             && self.last_track_id.is_some()
@@ -5160,6 +5190,52 @@ mod tests {
             delta.abs() <= 0.03,
             "pause->resume jumped by {delta} rad (expected <= 0.03 rad)"
         );
+    }
+
+    #[test]
+    fn expressive_disc_motion_sync_on_reveal_suppresses_stale_track_burst_and_zero_dt_is_noop() {
+        let mut disc = ExpressiveDiscMotion::default();
+        // Prime playing state on track 1 so target_kind is initialized and disc is spinning.
+        for _ in 0..10 {
+            let _ = disc.step(true, Some(1), false, M3eMotionPreset::Expressive, 1.0 / 60.0);
+        }
+        assert!(!disc.burst_active && !disc.windup_active);
+
+        // Simulate track changing to 2 while Focus was hidden, then revealing Focus.
+        disc.sync_on_reveal(Some(2));
+        let rot_on_reveal = disc.curr_rotation_rad;
+        assert_eq!(disc.accum_secs, 0.0);
+        assert_eq!(disc.ema_dt, 0.0);
+        assert_eq!(disc.last_track_id, Some(2));
+        assert_eq!(disc.prev_rotation_rad, rot_on_reveal);
+
+        let (poly_p0, kind_p0, moving_p0) =
+            disc.step(true, Some(2), false, M3eMotionPreset::Expressive, 1.0 / 60.0);
+        assert!(
+            !disc.burst_active && !disc.windup_active,
+            "sync_on_reveal must suppress stale track-change wind-up burst on Focus reveal"
+        );
+        let accum_after_p0 = disc.accum_secs;
+
+        // Pass >= 1 (dt == 0.0) must preserve polygon/rotation and not advance accum_secs.
+        let (poly_p1, kind_p1, moving_p1) =
+            disc.step(true, Some(2), false, M3eMotionPreset::Expressive, 0.0);
+        assert_eq!(poly_p1, poly_p0);
+        assert_eq!(kind_p1, kind_p0);
+        assert_eq!(moving_p1, moving_p0);
+        assert_eq!(disc.accum_secs, accum_after_p0);
+
+        // A subsequent track change while visible must still trigger the +90 deg wind-up burst.
+        let (_, _, moving_burst) =
+            disc.step(true, Some(3), false, M3eMotionPreset::Expressive, 1.0 / 60.0);
+        assert!(
+            disc.burst_active && disc.windup_active && moving_burst,
+            "track change while Focus is visible must still trigger wind-up burst"
+        );
+        // Zero-dt pass during active burst must still report high_freq_moving == true.
+        let (_, _, moving_burst_p1) =
+            disc.step(true, Some(3), false, M3eMotionPreset::Expressive, 0.0);
+        assert!(moving_burst_p1);
     }
 
     #[test]

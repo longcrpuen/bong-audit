@@ -61,6 +61,7 @@ use crate::ui::m3e::focus::{
 use crate::ui::m3e::layers::{self, M3eLayer};
 use crate::ui::m3e::motion::{
     FAST_EFFECTS, FAST_SPATIAL, PANEL_SLIDE, SHEET_SLIDE, Spring1D, SpringSpec,
+    frame_animation_dt,
 };
 use crate::ui::m3e::queue_list::{
     QUEUE_LIST_TOP_PAD, QUEUE_ROW_GAP, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, QueueScrollFade,
@@ -525,6 +526,7 @@ pub struct M3eShellState {
     decor_curr_seed: Option<u64>,
     decor_morph_spring: Spring1D,
     focus_view_open: bool,
+    was_focus_visible: bool,
     focus_spring: Spring1D,
     focus_synced: bool,
     last_window_fullscreen: bool,
@@ -617,6 +619,7 @@ impl Default for M3eShellState {
             decor_curr_seed: None,
             decor_morph_spring: Spring1D::new(1.0, SpringSpec::new(240.0, 0.90)),
             focus_view_open: false,
+            was_focus_visible: false,
             focus_spring: Spring1D::new(0.0, SpringSpec::focus_sheet(bong::config::M3eMotionPreset::Expressive)),
             focus_synced: false,
             last_window_fullscreen: false,
@@ -1067,7 +1070,8 @@ impl M3eShellState {
             self.discarded_vibe_pass.take() == Some(pass_nr.saturating_sub(1));
         let now = Instant::now();
         self.last_frame_at = now;
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let dt = frame_animation_dt(ctx);
+        let wake_dt = ctx.input(|i| i.predicted_dt).clamp(0.001, 1.0 / 60.0);
         self.sync_decor_morph_seed(classic.appearance.m3e.block_decor_seed);
         let mut decor_repaint = if ctx.output(|o| o.num_completed_passes == 0) {
             self.decor_morph_spring.step(dt)
@@ -1230,10 +1234,17 @@ impl M3eShellState {
             }
         }
         self.focus_spring.set_target(if in_focus { 1.0 } else { 0.0 });
-        let focus_spring_repaint = self.focus_spring.step(dt);
+        let focus_spring_repaint = self.focus_spring.step_waking(dt, wake_dt);
         let focus_raw = self.focus_spring.value;
         let focus_t = focus_raw.clamp(0.0, 1.0);
         let focus_visible = in_focus || focus_t > 0.005;
+        let was_focus_visible = self.was_focus_visible;
+        if !was_focus_visible && focus_visible {
+            self.focus_state
+                .disc_motion
+                .sync_on_reveal(display_track.map(|t| t.id));
+        }
+        self.was_focus_visible = focus_visible;
 
         if in_focus {
             input.account.popover_open = false;
@@ -1986,7 +1997,8 @@ impl M3eShellState {
         self.queue_drawer_spring.set_spec(SHEET_SLIDE);
         self.queue_drawer_spring
             .set_target(if self.queue_drawer_open { 1.0 } else { 0.0 });
-        let is_animating = self.queue_drawer_spring.step(dt);
+        let wake_dt = ctx.input(|i| i.predicted_dt).clamp(0.001, 1.0 / 60.0);
+        let is_animating = self.queue_drawer_spring.step_waking(dt, wake_dt);
         let q_raw = self.queue_drawer_spring.value.clamp(0.0, 1.04);
         let q = q_raw.clamp(0.0, 1.0);
         if !self.queue_drawer_open && q <= 0.01 && !is_animating {

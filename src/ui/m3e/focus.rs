@@ -1095,11 +1095,17 @@ fn render_focus_stage(
             let h = stage.height().max(220.0);
             let gap = 24.0;
 
+            let pass_dt = if ui.ctx().output(|o| o.num_completed_passes > 0) {
+                0.0
+            } else {
+                dt
+            };
+            let wake_dt = ui.ctx().input(|i| i.predicted_dt).clamp(0.001, 1.0 / 60.0);
             focus_state.up_next_spring.set_spec(SHEET_SLIDE);
             focus_state
                 .up_next_spring
                 .set_target(if focus_state.up_next_open { 1.0 } else { 0.0 });
-            focus_out.needs_repaint |= focus_state.up_next_spring.step(dt);
+            focus_out.needs_repaint |= focus_state.up_next_spring.step_waking(pass_dt, wake_dt);
             let p = focus_state.up_next_spring.value.clamp(0.0, 1.0);
 
             let open_left_w = ((w - gap) * 0.47).floor().max(180.0);
@@ -1157,7 +1163,7 @@ fn render_focus_stage(
                             focus_state
                                 .art_hover_spring
                                 .set_target(if art_hovered { 1.0 } else { 0.0 });
-                            focus_out.needs_repaint |= focus_state.art_hover_spring.step(dt);
+                            focus_out.needs_repaint |= focus_state.art_hover_spring.step(pass_dt);
                         }
 
                         let playing_disc = input.state.is_playing && interactive && vis_t > 0.01;
@@ -1166,7 +1172,7 @@ fn render_focus_stage(
                             track.map(|t| t.id),
                             art_hovered,
                             motion,
-                            dt,
+                            pass_dt,
                         );
                         if disc_moving {
                             focus_out.needs_repaint = true;

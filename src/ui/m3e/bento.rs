@@ -44,7 +44,9 @@ use crate::ui::m3e::controls::{
     m3e_pill_volume_slider, m3e_squircle_icon_button, m3e_transport_button_group,
     optical_safe_pad_x, optical_safe_pad_y,
 };
-use crate::ui::m3e::motion::{FAST_SPATIAL, SLOW_EFFECTS, Spring1D, SpringSpec};
+use crate::ui::m3e::motion::{
+    FAST_SPATIAL, SLOW_EFFECTS, Spring1D, SpringSpec, frame_animation_dt,
+};
 use crate::ui::m3e::queue_list::{
     QUEUE_LIST_TOP_PAD, QUEUE_ROW_H, QUEUE_SCROLLBAR_GUTTER, QueueScrollFade, paint_queue_track_row,
     queue_row_responses, queue_row_rounding, queue_scroll_area,
@@ -2047,7 +2049,7 @@ pub fn render_bento_canvas(
     {
         bento.focus_up_next_card();
     }
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = frame_animation_dt(ui.ctx());
     if bento.up_next_flash.step(dt) {
         out.needs_repaint = true;
     }
@@ -2357,7 +2359,7 @@ fn render_living_album_disc(
         .and_then(|t| t.artwork_url.as_deref())
         .and_then(|url| input.artwork.get_or_request(ui.ctx(), url));
 
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = frame_animation_dt(ui.ctx());
     let is_playing = input.audio.is_playing;
 
     let inner_rect = zone_rect.shrink(12.0);
@@ -3877,7 +3879,7 @@ fn render_recent_recommended_card(
         optical_safe_pad_y(radius).max(16.0),
     ));
     let picks = collect_recent_and_recommended(input.history, input.home_feed, input.liked_tracks);
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = frame_animation_dt(ui.ctx());
     let edit_inset = if bento.edit_mode { 26.0 } else { 0.0 };
     let mut header_page_delta = 0.0_f32;
 

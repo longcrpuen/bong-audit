@@ -1827,6 +1827,7 @@ impl ApplicationHandler<UserEvent> for BongShellApp {
                 }
                 rt.wheel_glide.restore_phases(wheel_phases);
                 let predicted_dt = (1.0 / self.pacer.monitor_hz.max(1.0) as f32).clamp(0.001, 0.05);
+                raw_input.predicted_dt = predicted_dt;
                 let viewport_h = (size.height as f32 / rt.window.scale_factor().max(0.5) as f32)
                     .max(1.0);
                 let glide_active = rt.wheel_glide.filter(
