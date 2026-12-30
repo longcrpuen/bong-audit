@@ -63,8 +63,8 @@ pub const SLOW_EFFECTS: SpringSpec = SpringSpec::new(800.0, 1.0);
 pub const LOADING_MORPH: SpringSpec = SpringSpec::new(200.0, 0.60);
 /// Silky deceleration slide spring (~480–520 ms) for Action Island & Settings Accordion.
 pub const PANEL_SLIDE: SpringSpec = SpringSpec::new(180.0, 0.92);
-/// M3E Expressive slow spatial spring with ~3.2% overshoot for Focus Sheet & Queue Drawers.
-pub const SHEET_SLIDE: SpringSpec = SpringSpec::new(115.0, 0.74);
+/// M3E Expressive slow spatial spring with ~1.9% overshoot for Focus Sheet & Queue Drawers.
+pub const SHEET_SLIDE: SpringSpec = SpringSpec::new(115.0, 0.78);
 
 /// Returns the per-frame animation `dt` on pass 0, or `0.0` on multi-pass `egui` reruns
 /// (`num_completed_passes > 0`) so springs and disc rotation never double-step.
@@ -415,7 +415,7 @@ mod tests {
             let spec = SpringSpec::focus_sheet(preset);
             assert_eq!(spec, SHEET_SLIDE);
             assert_eq!(spec.stiffness, 115.0);
-            assert_eq!(spec.damping_ratio, 0.74);
+            assert_eq!(spec.damping_ratio, 0.78);
 
             let dt = 1.0 / 144.0;
             let mut open = Spring1D::new(0.0, spec);
@@ -429,8 +429,8 @@ mod tests {
                 }
             }
             assert!(
-                (1.025..=1.045).contains(&max_open),
-                "{preset:?} SHEET_SLIDE open must overshoot by 2.5–4.5%, got peak {max_open}"
+                (1.015..=1.025).contains(&max_open),
+                "{preset:?} SHEET_SLIDE open must overshoot by 1.5–2.5%, got peak {max_open}"
             );
             assert!(open.is_settled());
             assert_eq!(open.value, 1.0);
@@ -447,7 +447,7 @@ mod tests {
                 }
             }
             assert!(
-                (-0.045..=-0.025).contains(&min_close),
+                (-0.025..=-0.015).contains(&min_close),
                 "{preset:?} SHEET_SLIDE close undershot bounds: {min_close}"
             );
             assert!(open.is_settled());
@@ -501,10 +501,10 @@ mod tests {
             }
             let fs_ms_99 = fs_steps_99 as f32 * dt * 1000.0;
             assert!(
-                (250.0..350.0).contains(&fs_ms_99),
+                (350.0..400.0).contains(&fs_ms_99),
                 "focus_sheet 99% arrive time {fs_ms_99:.1}ms out of expected range"
             );
-            assert!((1.025..=1.045).contains(&peak), "SHEET_SLIDE peak {peak} out of overshoot range");
+            assert!((1.015..=1.025).contains(&peak), "SHEET_SLIDE peak {peak} out of overshoot range");
             assert!(fs.is_settled());
             assert_eq!(fs.value, 1.0);
             assert!(!fs.step(dt), "settled focus_sheet must not request repaint");

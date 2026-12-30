@@ -14,6 +14,8 @@ use egui::{
 
 #[cfg(test)]
 use crate::ui::artwork::ArtworkCache;
+use crate::ui::classic::now_playing::compute_now_playing_stage_layout;
+use crate::ui::classic::preset::ClassicPreset;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::classic::{ClassicFrameInput, ClassicFrameOutput, ClassicShell};
@@ -1066,6 +1068,59 @@ pub(super) fn render_focus_sheet_overlay(
     focus_out
 }
 
+struct FocusStageLayout {
+    left_w: f32,
+    right_left: f32,
+    right_w: f32,
+    panel_alpha: f32,
+    art_dim: f32,
+    top_pad: f32,
+    gap_after_art: f32,
+    title_max_w: f32,
+}
+
+fn focus_stage_layout(
+    w: f32,
+    h: f32,
+    classic: &ClassicPreset,
+    spring: &Spring1D,
+) -> FocusStageLayout {
+    let p_raw = spring.value;
+    let p_clamped = p_raw.clamp(0.0, 1.0);
+    let overshoot = (p_raw - 1.0).max(0.0);
+    let opening = spring.target > 0.5;
+    let gap = 24.0;
+    let open_left_w = ((w - gap) * 0.47).floor().max(180.0);
+    let left_w = egui::lerp(w..=open_left_w, p_clamped);
+    let open = compute_now_playing_stage_layout(open_left_w, h, classic, false);
+    let closed = compute_now_playing_stage_layout(w, h, classic, false);
+    let text_column_w = if opening || p_clamped > 0.01 {
+        open_left_w
+    } else {
+        left_w
+    };
+
+    FocusStageLayout {
+        left_w,
+        // Continue the panel's travel past its open position with a fixed width.
+        right_left: left_w + gap - overshoot * (w - open_left_w),
+        right_w: (w - open_left_w - gap).max(180.0),
+        panel_alpha: focus_panel_alpha(p_clamped, opening),
+        art_dim: egui::lerp(closed.art_dim..=open.art_dim, p_clamped),
+        top_pad: egui::lerp(closed.top_pad..=open.top_pad, p_clamped),
+        gap_after_art: egui::lerp(closed.gap_after_art..=open.gap_after_art, p_clamped),
+        title_max_w: (text_column_w - 24.0).max(120.0),
+    }
+}
+
+fn focus_track_label(ui: &Ui, text: RichText, max_width: f32) -> egui::Label {
+    // Resolve ellipsis before placing the label in the moving column.
+    let text = egui::WidgetText::from(text);
+    let mut job = text.into_layout_job(ui.style(), egui::FontSelection::Default, ui.text_valign());
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width);
+    egui::Label::new(ui.fonts(|fonts| fonts.layout_job(job)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_focus_stage(
     ui: &mut Ui,
@@ -1093,7 +1148,6 @@ fn render_focus_stage(
             let stage = base_stage.translate(vec2(0.0, slide_y));
             let w = stage.width().max(320.0);
             let h = stage.height().max(220.0);
-            let gap = 24.0;
 
             let pass_dt = if ui.ctx().output(|o| o.num_completed_passes > 0) {
                 0.0
@@ -1106,18 +1160,18 @@ fn render_focus_stage(
                 .up_next_spring
                 .set_target(if focus_state.up_next_open { 1.0 } else { 0.0 });
             focus_out.needs_repaint |= focus_state.up_next_spring.step_waking(pass_dt, wake_dt);
-            let p_raw = focus_state.up_next_spring.value.clamp(0.0, 1.08);
-
-            let open_left_w = ((w - gap) * 0.47).floor().max(180.0);
-            let open_right_w = (w - open_left_w - gap).max(180.0);
-            let left_w = (w + (open_left_w - w) * p_raw).max(0.0);
+            let FocusStageLayout {
+                left_w,
+                right_left,
+                right_w,
+                panel_alpha,
+                art_dim,
+                top_pad,
+                gap_after_art,
+                title_max_w,
+            } = focus_stage_layout(w, h, &classic.theme.classic, &focus_state.up_next_spring);
             let left_rect = Rect::from_min_size(stage.min, vec2(left_w, h));
-            let panel_alpha = focus_panel_alpha(p_raw, focus_state.up_next_open) * vis_t;
-            let right_rect = (p_raw > 0.005 && panel_alpha > 0.005).then(|| {
-                let right_left = stage.left() + left_w + gap;
-                let right_w = open_right_w.max(w - left_w - gap);
-                Rect::from_min_size(pos2(right_left, stage.top()), vec2(right_w, h))
-            });
+            let panel_alpha = panel_alpha * vis_t;
 
             // Left stage: large centered artwork + title + artist.
             ui.scope_builder(
@@ -1126,29 +1180,6 @@ fn render_focus_stage(
                     .max_rect(left_rect),
                 |ui| {
                     ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-                    let open_layout =
-                        crate::ui::classic::now_playing::compute_now_playing_stage_layout(
-                            open_left_w,
-                            h,
-                            &classic.theme.classic,
-                            false,
-                        );
-                    let closed_layout =
-                        crate::ui::classic::now_playing::compute_now_playing_stage_layout(
-                            w,
-                            h,
-                            &classic.theme.classic,
-                            false,
-                        );
-                    let art_dim = (closed_layout.art_dim
-                        + (open_layout.art_dim - closed_layout.art_dim) * p_raw)
-                        .max(0.0);
-                    let top_pad = (closed_layout.top_pad
-                        + (open_layout.top_pad - closed_layout.top_pad) * p_raw)
-                        .max(0.0);
-                    let gap_after_art = (closed_layout.gap_after_art
-                        + (open_layout.gap_after_art - closed_layout.gap_after_art) * p_raw)
-                        .max(0.0);
                     ui.vertical_centered(|ui| {
                         ui.add_space(top_pad);
                         let (art_base, art_resp) = ui.allocate_exact_size(
@@ -1263,36 +1294,33 @@ fn render_focus_stage(
                         let title_text = track
                             .map(|t| t.title.as_str())
                             .unwrap_or_else(|| i18n::m3e_text(lang, M3eTextKey::NoTrackPlaying));
-                        let title_w = (left_w - 24.0).max(120.0);
                         ui.allocate_ui_with_layout(
-                            vec2(title_w, 34.0),
+                            vec2(title_max_w, 34.0),
                             Layout::top_down(Align::Center),
                             |ui| {
-                                ui.set_max_width(title_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title_text)
-                                            .font(font_display(ui.ctx(), 24.0))
-                                            .color(unorm_tint(palette.on_surface, vis_t)),
-                                    )
-                                    .truncate(),
+                                let title = focus_track_label(
+                                    ui,
+                                    RichText::new(title_text)
+                                        .font(font_display(ui.ctx(), 24.0))
+                                        .color(unorm_tint(palette.on_surface, vis_t)),
+                                    title_max_w,
                                 );
+                                ui.add(title);
                             },
                         );
                         if let Some(t) = track {
-                            let art_lbl = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&t.artist)
-                                        .font(font_medium(ui.ctx(), 15.0))
-                                        .color(unorm_tint(palette.on_surface_variant, vis_t)),
-                                )
-                                .truncate()
-                                .sense(if interactive {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                }),
+                            let artist = focus_track_label(
+                                ui,
+                                RichText::new(&t.artist)
+                                    .font(font_medium(ui.ctx(), 15.0))
+                                    .color(unorm_tint(palette.on_surface_variant, vis_t)),
+                                title_max_w,
                             );
+                            let art_lbl = ui.add(artist.sense(if interactive {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            }));
                             let art_lbl = if interactive {
                                 art_lbl.on_hover_cursor(CursorIcon::PointingHand)
                             } else {
@@ -1309,7 +1337,9 @@ fn render_focus_stage(
             );
 
             // Right stage: tonal Up Next / Related card smoothly faded by `panel_alpha`.
-            if let Some(right_rect) = right_rect {
+            if panel_alpha > 0.005 {
+                let right_rect =
+                    Rect::from_min_size(stage.min + vec2(right_left, 0.0), vec2(right_w, h));
                 let outer_r_px = f32::from(card_r.nw);
                 let panel_interactive = interactive && panel_alpha > 0.25;
                 ui.scope_builder(
@@ -1324,7 +1354,7 @@ fn render_focus_stage(
                             .stroke(Stroke::NONE)
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
-                                let card_inner_w = (right_rect.width() - 28.0).max(120.0);
+                                let card_inner_w = (right_w - 28.0).max(120.0);
                                 let card_inner_h = (right_rect.height() - 28.0).max(120.0);
                                 ui.set_min_size(vec2(card_inner_w, card_inner_h));
                                 ui.set_max_size(vec2(card_inner_w, card_inner_h));
@@ -1724,6 +1754,45 @@ mod tests {
         let near_end = focus_panel_alpha(0.15, false);
         assert!(near_end > 0.01 && near_end < mid, "expected gradual tail decay, got {near_end}");
         assert!(focus_panel_alpha(0.01, false) <= 1e-5);
+    }
+
+    #[test]
+    fn focus_queue_overshoot_translates_only_the_panel_and_keeps_text_width_locked() {
+        let classic = ClassicShell::new(None);
+        let layout_at = |value, target| {
+            let mut spring = Spring1D::new(value, SHEET_SLIDE);
+            spring.set_target(target);
+            focus_stage_layout(900.0, 600.0, &classic.theme.classic, &spring)
+        };
+        let open = layout_at(1.0, 1.0);
+        let closed = layout_at(0.0, 0.0);
+        assert!(closed.left_w > open.left_w);
+        assert!(closed.art_dim > open.art_dim);
+        assert!(closed.title_max_w > open.title_max_w);
+
+        for (value, target) in [
+            (0.0, 1.0),
+            (0.25, 1.0),
+            (0.75, 1.0),
+            (0.75, 0.0),
+            (0.011, 0.0),
+        ] {
+            assert_eq!(layout_at(value, target).title_max_w, open.title_max_w);
+        }
+
+        for value in [1.005, 1.01, 1.02] {
+            let layout = layout_at(value, 1.0);
+            assert_eq!(layout.left_w, open.left_w);
+            assert_eq!(layout.art_dim, open.art_dim);
+            assert_eq!(layout.top_pad, open.top_pad);
+            assert_eq!(layout.gap_after_art, open.gap_after_art);
+            assert_eq!(layout.panel_alpha, open.panel_alpha);
+            assert_eq!(layout.right_w, open.right_w);
+            assert_eq!(layout.title_max_w, open.title_max_w);
+            let shift = open.right_left - layout.right_left;
+            assert!(shift > 0.0);
+            assert!((shift - (value - 1.0) * (closed.left_w - open.left_w)).abs() < 1e-4);
+        }
     }
 
     #[test]

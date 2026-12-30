@@ -12032,8 +12032,8 @@ mod tests {
             }
         }
         assert!(
-            (1.025..=1.045).contains(&max_q),
-            "expected 2.5–4.5% SHEET_SLIDE overshoot for queue drawer, got peak {max_q}"
+            (1.015..=1.025).contains(&max_q),
+            "expected 1.5–2.5% SHEET_SLIDE overshoot for queue drawer, got peak {max_q}"
         );
         assert!(checked_overshoot_flush);
         assert!(!h.shell.needs_repaint());
@@ -12045,7 +12045,8 @@ mod tests {
         let mut h = TestShellHarness::new(M3eDestination::Explore);
         h.classic.appearance.queue_drawer_width = 520.0;
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 800.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(845.0, 800.0));
+        let capped_w = screen.width() - 320.0;
         h.shell.toggle_queue_drawer();
 
         let mut saw_width_cap = false;
@@ -12055,8 +12056,8 @@ mod tests {
             let central = h.shell.last_central_panel_rect.expect("central panel beside queue");
             assert!(central.width() >= 320.0);
             assert!((central.right() - drawer.left()).abs() < 1.0);
-            if h.shell.queue_drawer_spring.value * 520.0 > 531.0 {
-                assert!((drawer.width() - 530.0).abs() < 1.0);
+            if h.shell.queue_drawer_spring.value * 520.0 > capped_w + 1.0 {
+                assert!((drawer.width() - capped_w).abs() < 1.0);
                 saw_width_cap = true;
             }
             if !h.shell.needs_repaint() {
