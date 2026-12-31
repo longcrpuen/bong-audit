@@ -314,7 +314,7 @@ impl EqParams {
     /// Prepare a device or decoder rate before it reaches the audio callback.
     pub fn prepare_rate(&self, rate: u32) {
         let rate = rate.max(1);
-        let settings = self.settings.lock().expect("EQ settings poisoned");
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         if self.targets(rate).is_some() {
             return;
         }
@@ -325,18 +325,16 @@ impl EqParams {
             .rates
             .iter()
             .find(|slot| slot.rate.load(Ordering::Relaxed) == 0)
-            .unwrap_or_else(|| {
-                self.rates
-                    .iter()
-                    .rev()
-                    .find(|slot| {
-                        ![active, 44_100, 48_000].contains(&slot.rate.load(Ordering::Relaxed))
-                    })
-                    .expect("EQ rate cache has a replaceable slot")
+            .or_else(|| {
+                self.rates.iter().rev().find(|slot| {
+                    ![active, 44_100, 48_000].contains(&slot.rate.load(Ordering::Relaxed))
+                })
             });
-        store_gains(&slot.gains, &gains);
-        slot.preamp.store(preamp.to_bits(), Ordering::Relaxed);
-        slot.rate.store(rate, Ordering::Relaxed);
+        if let Some(slot) = slot {
+            store_gains(&slot.gains, &gains);
+            slot.preamp.store(preamp.to_bits(), Ordering::Relaxed);
+            slot.rate.store(rate, Ordering::Relaxed);
+        }
         self.leave();
     }
 
@@ -348,7 +346,7 @@ impl EqParams {
     }
 
     pub fn set(&self, on: bool, gains: &Gains, no_clip: bool) {
-        let mut settings = self.settings.lock().expect("EQ settings poisoned");
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         let sliders = gains.map(|g| {
             if on && g.is_finite() {
                 g.clamp(-MAX_DB, MAX_DB)

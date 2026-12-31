@@ -90,8 +90,41 @@ pub fn action_label(lang: AppLanguage, action: HotkeyAction) -> &'static str {
     }
 }
 
-pub fn is_global_action(action: HotkeyAction) -> bool {
-    matches!(action, HotkeyAction::FocusSearch | HotkeyAction::ToggleFullscreen)
+fn is_global_action(action: HotkeyAction, binding: &HotkeyBinding) -> bool {
+    match action {
+        HotkeyAction::FocusSearch => true,
+        HotkeyAction::ToggleFullscreen => {
+            binding.ctrl
+                || binding.alt
+                || matches!(
+                    parse_egui_key(&binding.key),
+                    Some(
+                        Key::Escape
+                            | Key::F1
+                            | Key::F2
+                            | Key::F3
+                            | Key::F4
+                            | Key::F5
+                            | Key::F6
+                            | Key::F7
+                            | Key::F8
+                            | Key::F9
+                            | Key::F10
+                            | Key::F11
+                            | Key::F12
+                            | Key::F13
+                            | Key::F14
+                            | Key::F15
+                            | Key::F16
+                            | Key::F17
+                            | Key::F18
+                            | Key::F19
+                            | Key::F20
+                    )
+                )
+        }
+        _ => false,
+    }
 }
 
 pub fn parse_egui_key(name: &str) -> Option<Key> {
@@ -144,6 +177,15 @@ pub fn parse_egui_key(name: &str) -> Option<Key> {
         "F10" => Key::F10,
         "F11" => Key::F11,
         "F12" => Key::F12,
+        "F13" => Key::F13,
+        "F14" => Key::F14,
+        "F15" => Key::F15,
+        "F16" => Key::F16,
+        "F17" => Key::F17,
+        "F18" => Key::F18,
+        "F19" => Key::F19,
+        "F20" => Key::F20,
+        "Escape" => Key::Escape,
         "Space" => Key::Space,
         "Backtick" | "`" => Key::Backtick,
         "Comma" | "," => Key::Comma,
@@ -221,6 +263,14 @@ pub fn egui_key_to_name(key: Key) -> Option<&'static str> {
         Key::F10 => "F10",
         Key::F11 => "F11",
         Key::F12 => "F12",
+        Key::F13 => "F13",
+        Key::F14 => "F14",
+        Key::F15 => "F15",
+        Key::F16 => "F16",
+        Key::F17 => "F17",
+        Key::F18 => "F18",
+        Key::F19 => "F19",
+        Key::F20 => "F20",
         Key::Space => "Space",
         Key::Backtick => "Backtick",
         Key::Comma => "Comma",
@@ -409,12 +459,12 @@ pub fn consume_hotkey_actions(
     ctx.input_mut(|i| {
         let mut focus_search_fired = false;
         for action in ordered {
-            if !is_global_action(action)
-                && (wants_kb || search_owns_keyboard || focus_search_fired)
+            let binding = config.binding_for(action);
+            if (wants_kb || search_owns_keyboard || focus_search_fired)
+                && !is_global_action(action, &binding)
             {
                 continue;
             }
-            let binding = config.binding_for(action);
             let mut matched_idx = None;
             let mut matched_repeat = false;
             for (idx, event) in i.events.iter().enumerate() {
@@ -594,6 +644,59 @@ mod tests {
                         (HotkeyAction::PreviousTrack, false),
                         (HotkeyAction::OpenFullSettings, false),
                     ]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn fullscreen_f11_fires_while_keyboard_is_focused() {
+        let ctx = Context::default();
+        let config = HotkeyConfig::default();
+        let _ = ctx.run(
+            RawInput {
+                events: vec![key_event(Key::F11, Modifiers::NONE, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("text-edit")));
+                assert!(ctx.wants_keyboard_input());
+                assert_eq!(
+                    consume_hotkey_actions(ctx, &config, false, false),
+                    vec![(HotkeyAction::ToggleFullscreen, false)]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn fullscreen_plain_f_only_fires_without_keyboard_focus() {
+        let ctx = Context::default();
+        let mut config = HotkeyConfig::default();
+        assert_eq!(
+            rebind_or_swap(
+                &mut config,
+                HotkeyAction::ToggleFullscreen,
+                HotkeyBinding::plain("F"),
+            ),
+            Some(HotkeyAction::ToggleFocusView)
+        );
+        let _ = ctx.run(
+            RawInput {
+                events: vec![key_event(Key::F, Modifiers::NONE, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                let text_edit = egui::Id::new("text-edit");
+                ctx.memory_mut(|memory| memory.request_focus(text_edit));
+                assert!(ctx.wants_keyboard_input());
+                assert!(consume_hotkey_actions(ctx, &config, false, false).is_empty());
+
+                ctx.memory_mut(|memory| memory.surrender_focus(text_edit));
+                assert!(!ctx.wants_keyboard_input());
+                assert_eq!(
+                    consume_hotkey_actions(ctx, &config, false, false),
+                    vec![(HotkeyAction::ToggleFullscreen, false)]
                 );
             },
         );

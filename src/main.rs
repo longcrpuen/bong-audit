@@ -990,7 +990,11 @@ struct BongShellApp {
 
 fn reset_pointer_input(ctx: &egui::Context, raw_input: &mut egui::RawInput) {
     // egui 0.31 leaves buttons held on PointerGone so drags can continue outside the viewport.
-    ctx.input_mut(|input| input.pointer = egui::PointerState::default());
+    ctx.input_mut(|input| {
+        input.pointer = egui::PointerState::default();
+        input.modifiers = egui::Modifiers::NONE;
+    });
+    raw_input.modifiers = egui::Modifiers::NONE;
     raw_input.events.insert(0, egui::Event::PointerGone);
 }
 
@@ -2700,6 +2704,24 @@ fn effective_close_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_reset_clears_held_modifiers() {
+        let ctx = egui::Context::default();
+        let held = egui::Modifiers::ALT | egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let mut raw_input = egui::RawInput {
+            modifiers: held,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            assert_eq!(ctx.input(|input| input.modifiers), held);
+        });
+
+        reset_pointer_input(&ctx, &mut raw_input);
+
+        assert_eq!(ctx.input(|input| input.modifiers), egui::Modifiers::NONE);
+        assert_eq!(raw_input.modifiers, egui::Modifiers::NONE);
+    }
 
     #[test]
     fn pointer_reset_clears_held_button_before_focus_return_events() {
