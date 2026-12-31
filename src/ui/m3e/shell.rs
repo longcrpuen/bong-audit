@@ -6703,9 +6703,9 @@ fn render_detail_header(
             const GAP: f32 = 12.0;
             const ART_SIZE: f32 = 64.0;
             const BACK_SIZE: f32 = 36.0;
+            const TEXT_GAP: f32 = 2.0;
             let width = ui.available_width();
             ui.set_width(width);
-            ui.spacing_mut().item_spacing.x = GAP;
             let labels = [
                 i18n::m3e_text(lang, M3eTextKey::PlayAll),
                 i18n::tr(lang, "Thêm vào hàng đợi", "Add to Queue"),
@@ -6743,6 +6743,28 @@ fn render_detail_header(
             } else {
                 text_room
             };
+            let text_width = text_width.max(1.0);
+            let title_font = font_display(ui.ctx(), 22.0);
+            let body_font = font_body(ui.ctx(), 13.0);
+            let ink = palette.on_primary_container;
+            let layout_line = |line: &str, font| {
+                let mut job = egui::text::LayoutJob::simple(line.to_owned(), font, ink, text_width);
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                ui.fonts(|fonts| fonts.layout_job(job))
+            };
+            let title = layout_line(header.title, title_font);
+            let body = [Some(header.subtitle), header.bio].map(|line| {
+                line.filter(|line| !line.is_empty())
+                    .map(|line| layout_line(line, body_font.clone()))
+            });
+            let text_h = title.size().y
+                + body
+                    .iter()
+                    .flatten()
+                    .map(|line| line.size().y + TEXT_GAP)
+                    .sum::<f32>();
+            let row_h = ART_SIZE.max(text_h);
             let mut draw_actions = |ui: &mut Ui| {
                 if buttons.is_empty() {
                     return;
@@ -6769,55 +6791,43 @@ fn render_detail_header(
                         Some((header.title.to_owned(), header.tracks.to_vec()));
                 }
             };
-            ui.horizontal(|ui| {
-                back_clicked = render_m3e_header_back_button(ui, palette, lang).clicked();
-                let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART_SIZE), Sense::hover());
-                paint_simple_thumb_rounded(
-                    ui,
-                    art_rect,
-                    header.artwork_radius,
-                    header.artwork_url,
-                    artwork,
-                    palette,
-                );
-                let text_width = text_width.max(1.0);
-                ui.allocate_ui_with_layout(
-                    vec2(text_width, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(text_width);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let ink = palette.on_primary_container;
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(header.title)
-                                    .font(font_display(ui.ctx(), 22.0))
-                                    .color(ink),
-                            )
-                            .truncate()
-                            .selectable(false),
-                        );
-                        for line in [Some(header.subtitle), header.bio].into_iter().flatten() {
-                            if !line.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(line)
-                                            .font(font_body(ui.ctx(), 13.0))
-                                            .color(ink),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
+            ui.allocate_ui_with_layout(
+                vec2(width, row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    back_clicked = render_m3e_header_back_button(ui, palette, lang).clicked();
+                    let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART_SIZE), Sense::hover());
+                    paint_simple_thumb_rounded(
+                        ui,
+                        art_rect,
+                        header.artwork_radius,
+                        header.artwork_url,
+                        artwork,
+                        palette,
+                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(text_width, text_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(text_width);
+                            ui.spacing_mut().item_spacing.y = TEXT_GAP;
+                            for line in std::iter::once(title).chain(body.into_iter().flatten()) {
+                                ui.add(egui::Label::new(line).selectable(false));
                             }
-                        }
-                    },
-                );
-                if inline_actions {
-                    draw_actions(ui);
-                }
-            });
+                        },
+                    );
+                    if inline_actions {
+                        draw_actions(ui);
+                    }
+                },
+            );
             if !inline_actions && !buttons.is_empty() {
-                ui.horizontal_wrapped(draw_actions);
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    draw_actions(ui);
+                });
             }
         });
     back_clicked
@@ -9157,6 +9167,79 @@ mod tests {
         shapes
             .iter()
             .find_map(|shape| find(&shape.shape, width, height, radius))
+    }
+
+    #[test]
+    fn detail_headers_center_artwork_text_and_inline_actions() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut artwork = ArtworkCache::new(reqwest::Client::new(), rt.handle().clone());
+        let palette = palette_for_preset(
+            M3eColorPreset::Indigo,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let tracks = [sample_track(1, "Track")];
+        let lang = AppLanguage::En;
+        for (title, subtitle, bio, radius, download_playlist) in [
+            ("Playlist Detail", "1 track", None, 16, true),
+            ("Artist Detail", "1 follower", Some("Artist bio"), 32, false),
+        ] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 300.0))),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_detail_header(
+                        ui,
+                        &palette,
+                        lang,
+                        CornerRadius::same(28),
+                        &mut artwork,
+                        DetailHeader {
+                            title,
+                            subtitle,
+                            bio,
+                            artwork_url: None,
+                            artwork_radius: CornerRadius::same(radius),
+                            tracks: &tracks,
+                            download_playlist,
+                        },
+                        &mut ViewsActions::default(),
+                    );
+                });
+            });
+
+            let shapes = &frame.shapes;
+            let back_y = shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Circle(circle) if circle.radius == 18.0 => Some(circle.center.y),
+                    _ => None,
+                })
+                .unwrap();
+            let art_y = find_discovery_card(shapes, 64.0, 64.0, radius).unwrap().center().y;
+            let text = [Some(title), Some(subtitle), bio]
+                .into_iter()
+                .flatten()
+                .map(|line| find_discovery_text(shapes, line).unwrap())
+                .reduce(Rect::union)
+                .unwrap();
+            let play_label = find_discovery_text(shapes, i18n::m3e_text(lang, M3eTextKey::PlayAll))
+                .unwrap();
+            let play_y = find_discovery_card(shapes, play_label.width() + 26.0, 36.0, 18)
+                .unwrap()
+                .center()
+                .y;
+            for (element, y) in [("back", back_y), ("text", text.center().y), ("Play All", play_y)] {
+                assert!((y - art_y).abs() <= 2.5, "{title}: {element} y={y}, artwork y={art_y}");
+            }
+        }
     }
 
     fn discovery_history(id: u64, title: &str) -> PlayHistoryEntry {
