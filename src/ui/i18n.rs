@@ -250,6 +250,8 @@ pub enum M3eTextKey {
     AllWidgetsVisible,
     EmptyQueue,
     NoTracksYet,
+    NoPlaylistsYet,
+    NoFollowingsYet,
     NoTrackPlaying,
     CodecStream,
     EqPreset,
@@ -314,7 +316,7 @@ pub enum M3eTextKey {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl M3eTextKey {
-    pub const ALL: [Self; 99] = [
+    pub const ALL: [Self; 101] = [
         Self::UiFamily,
         Self::DarkMode,
         Self::LightMode,
@@ -354,6 +356,8 @@ impl M3eTextKey {
         Self::AllWidgetsVisible,
         Self::EmptyQueue,
         Self::NoTracksYet,
+        Self::NoPlaylistsYet,
+        Self::NoFollowingsYet,
         Self::NoTrackPlaying,
         Self::CodecStream,
         Self::EqPreset,
@@ -477,6 +481,8 @@ pub fn m3e_text(lang: AppLanguage, key: M3eTextKey) -> &'static str {
         M3eTextKey::AllWidgetsVisible => tr(lang, "Tất cả thẻ đang hiển thị", "All widgets are visible"),
         M3eTextKey::EmptyQueue => tr(lang, "Hàng đợi trống", "Queue is empty"),
         M3eTextKey::NoTracksYet => tr(lang, "Chưa có bài hát nào", "No tracks available yet"),
+        M3eTextKey::NoPlaylistsYet => tr(lang, "Chưa có playlist nào", "No playlists yet"),
+        M3eTextKey::NoFollowingsYet => tr(lang, "Chưa theo dõi nghệ sĩ nào", "Not following anyone yet"),
         M3eTextKey::NoTrackPlaying => tr(lang, "Chưa phát bài nào", "Nothing playing"),
         M3eTextKey::CodecStream => tr(lang, "Luồng phát", "Stream"),
         M3eTextKey::EqPreset => "EQ",

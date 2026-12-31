@@ -496,6 +496,8 @@ pub struct M3eShellState {
     search_tab_group: DynamicButtonGroupState,
     suggestion_labels: Vec<CachedGalley<(FontId, Color32, f32)>>,
     library_tab_group: DynamicButtonGroupState,
+    artist_tab_group: DynamicButtonGroupState,
+    confirm_clear_downloads: bool,
     library_tracks: LibraryTracks,
     listening_stats: bong::db::ListeningStatsSnapshot,
     bento_state: BentoState,
@@ -592,6 +594,8 @@ impl Default for M3eShellState {
             search_tab_group: DynamicButtonGroupState::default(),
             suggestion_labels: Vec::new(),
             library_tab_group: DynamicButtonGroupState::default(),
+            artist_tab_group: DynamicButtonGroupState::default(),
+            confirm_clear_downloads: false,
             library_tracks: LibraryTracks::default(),
             listening_stats: bong::db::ListeningStatsSnapshot::default(),
             bento_state: BentoState::default(),
@@ -1261,6 +1265,14 @@ impl M3eShellState {
         let show_bento = self.destination == M3eDestination::Bento
             && input.playlist_page.is_none()
             && input.artist_page.is_none();
+        if self.destination != M3eDestination::Library
+            || classic.library_subtab != LibrarySubTab::Downloads
+            || input.playlist_page.is_some()
+            || input.artist_page.is_some()
+            || input.downloads.items.is_empty()
+        {
+            self.confirm_clear_downloads = false;
+        }
         let initial_loading = !show_bento && is_m3e_page_initial_loading(self.destination, &input);
         let bg_loading = !show_bento
             && !initial_loading
@@ -1510,21 +1522,15 @@ impl M3eShellState {
                     let reset_scroll = std::mem::take(&mut classic.pending_scroll_reset);
                     let card_r = card_corner_radius(&classic.appearance.m3e);
 
-                    let has_inline_skeleton = input.artist_page.is_some()
-                        || (input.playlist_page.is_none()
-                            && matches!(
-                                self.destination,
-                                M3eDestination::Explore
-                                    | M3eDestination::Library
-                                    | M3eDestination::Search
-                            ));
+                    let has_inline_skeleton = detail_open.0
+                        || detail_open.1
+                        || matches!(
+                            self.destination,
+                            M3eDestination::Explore | M3eDestination::Library | M3eDestination::Search
+                        );
 
                     if initial_loading && !has_inline_skeleton {
-                        let skel_kind = if input.playlist_page.is_some() {
-                            M3eSkeletonKind::Library
-                        } else {
-                            skeleton_kind_for(self.destination, input.explore_state.kind)
-                        };
+                        let skel_kind = skeleton_kind_for(self.destination, input.explore_state.kind);
                         Frame::new()
                             .inner_margin(Margin::symmetric(22, 8))
                             .fill(Color32::TRANSPARENT)
@@ -3989,7 +3995,7 @@ impl M3eShellState {
         }
 
         if let Some(artist_page) = input.artist_page {
-            render_artist_detail_view(
+            hover_repaint |= render_artist_detail_view(
                 ui,
                 palette,
                 lang,
@@ -3997,6 +4003,7 @@ impl M3eShellState {
                 card_r,
                 artist_page,
                 classic,
+                &mut self.artist_tab_group,
                 input,
                 queue_open,
                 reset_scroll,
@@ -4077,6 +4084,7 @@ impl M3eShellState {
                     reset_scroll,
                     &mut self.library_tab_group,
                     &mut self.library_tracks,
+                    &mut self.confirm_clear_downloads,
                     input,
                     &mut actions,
                     open_external_url,
@@ -6076,6 +6084,7 @@ fn render_library_tab(
     reset_scroll: bool,
     tab_group: &mut DynamicButtonGroupState,
     library_tracks: &mut LibraryTracks,
+    confirm_clear_downloads: &mut bool,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -6088,99 +6097,104 @@ fn render_library_tab(
         palette.bg_base,
         classic.appearance.m3e.player_bar_style,
         |ui| {
-        m3e_page_content_margin(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 14.0;
+            m3e_page_content_margin(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 14.0;
 
-            let subtabs = [
-                (LibrarySubTab::Liked, i18n::tr(lang, "Đã thích", "Liked")),
-                (LibrarySubTab::History, i18n::tr(lang, "Lịch sử", "History")),
-                (
-                    LibrarySubTab::Downloads,
-                    i18n::tr(lang, "Đã tải xuống", "Downloads"),
-                ),
-                (LibrarySubTab::Playlists, "Playlist"),
-                (
-                    LibrarySubTab::Followings,
-                    i18n::tr(lang, "Đang theo dõi", "Following"),
-                ),
-            ];
+                let subtabs = [
+                    (LibrarySubTab::Liked, i18n::tr(lang, "Đã thích", "Liked")),
+                    (LibrarySubTab::History, i18n::tr(lang, "Lịch sử", "History")),
+                    (
+                        LibrarySubTab::Downloads,
+                        i18n::tr(lang, "Đã tải xuống", "Downloads"),
+                    ),
+                    (
+                        LibrarySubTab::Playlists,
+                        i18n::tr(lang, "Playlist", "Playlists"),
+                    ),
+                    (
+                        LibrarySubTab::Followings,
+                        i18n::tr(lang, "Đang theo dõi", "Following"),
+                    ),
+                ];
 
-            // Top sub-tab pills remain 100% stationary when switching Library tabs.
-            let (picked_sub, sub_rep) = m3e_stationary_pill_tabs(
-                ui,
-                "m3e_library_tabs",
-                &subtabs,
-                classic.library_subtab,
-                36.0,
-                palette,
-                classic.appearance.m3e.motion_preset,
-                tab_group,
-            );
-            needs_repaint |= sub_rep;
-            if let Some(sub) = picked_sub {
-                if classic.library_subtab != sub {
-                    classic.library_subtab = sub;
+                // Top sub-tab pills remain 100% stationary when switching Library tabs.
+                let (picked_sub, sub_rep) = m3e_stationary_pill_tabs(
+                    ui,
+                    "m3e_library_tabs",
+                    &subtabs,
+                    classic.library_subtab,
+                    36.0,
+                    palette,
+                    classic.appearance.m3e.motion_preset,
+                    tab_group,
+                );
+                needs_repaint |= sub_rep;
+                if let Some(sub) = picked_sub {
+                    if classic.library_subtab != sub {
+                        classic.library_subtab = sub;
+                        *confirm_clear_downloads = false;
+                    }
+                    actions.switch_library_subtab = Some(sub);
                 }
-                actions.switch_library_subtab = Some(sub);
-            }
 
-            let has_items = match classic.library_subtab {
-                LibrarySubTab::Liked => !input.liked_tracks.is_empty(),
-                LibrarySubTab::History => !input.history.is_empty(),
-                LibrarySubTab::Downloads => !input.downloads.items.is_empty(),
-                LibrarySubTab::Playlists => !input.account.playlists.items.is_empty(),
-                LibrarySubTab::Followings => !input.account.followings.items.is_empty(),
-            };
-            let content_since = crate::ui::arrive::group(
-                ui,
-                (
-                    "m3e_library_content",
-                    std::mem::discriminant(&classic.library_subtab),
-                    has_items,
-                ),
-            );
-            let stable_min_h = (ui.available_height() - 16.0).clamp(260.0, 420.0);
-            Frame::new()
-                .fill(unorm_tint(palette.surface_container_low, 0.90))
-                .corner_radius(card_r)
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_min_height(stable_min_h);
+                let has_items = match classic.library_subtab {
+                    LibrarySubTab::Liked => !input.liked_tracks.is_empty(),
+                    LibrarySubTab::History => !input.history.is_empty(),
+                    LibrarySubTab::Downloads => !input.downloads.items.is_empty(),
+                    LibrarySubTab::Playlists => !input.account.playlists.items.is_empty(),
+                    LibrarySubTab::Followings => !input.account.followings.items.is_empty(),
+                };
+                let content_since = crate::ui::arrive::group(
+                    ui,
+                    (
+                        "m3e_library_content",
+                        std::mem::discriminant(&classic.library_subtab),
+                        has_items,
+                    ),
+                );
+                let stable_min_h = (ui.available_height() - 16.0).clamp(260.0, 420.0);
+                Frame::new()
+                    .fill(unorm_tint(palette.surface_container_low, 0.90))
+                    .corner_radius(card_r)
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(stable_min_h);
 
-                    let tracks_for_play_all = match classic.library_subtab {
-                        LibrarySubTab::Liked => input.liked_tracks,
-                        LibrarySubTab::History => library_tracks.history(input.history),
-                        LibrarySubTab::Downloads => library_tracks.downloads(&input.downloads.items),
-                        LibrarySubTab::Playlists | LibrarySubTab::Followings => &[],
-                    };
-
-                    ui.horizontal(|ui| {
-                        let title = subtabs
-                            .iter()
-                            .find(|(s, _)| *s == classic.library_subtab)
-                            .map_or("Library", |(_, l)| *l);
-                        let sub_count = match classic.library_subtab {
-                            LibrarySubTab::Liked => input.liked_tracks.len(),
-                            LibrarySubTab::History => input.history.len(),
-                            LibrarySubTab::Downloads => input.downloads.items.len(),
-                            LibrarySubTab::Playlists => input.account.playlists.items.len(),
-                            LibrarySubTab::Followings => input.account.followings.items.len(),
+                        let tracks_for_play_all = match classic.library_subtab {
+                            LibrarySubTab::Liked => input.liked_tracks,
+                            LibrarySubTab::History => library_tracks.history(input.history),
+                            LibrarySubTab::Downloads => {
+                                library_tracks.downloads(&input.downloads.items)
+                            }
+                            LibrarySubTab::Playlists | LibrarySubTab::Followings => &[],
                         };
-                        ui.label(
-                            RichText::new(title)
-                                .font(font_display_tall(ui.ctx(), 22.0))
-                                .color(palette.on_surface),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{sub_count} {}",
-                                i18n::tr(lang, "mục", "items")
-                            ))
-                            .font(font_body(ui.ctx(), 13.5))
-                            .color(palette.on_surface_variant),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+
+                        ui.horizontal_wrapped(|ui| {
+                            let title = subtabs
+                                .iter()
+                                .find(|(s, _)| *s == classic.library_subtab)
+                                .map_or("Library", |(_, l)| *l);
+                            let sub_count = match classic.library_subtab {
+                                LibrarySubTab::Liked => input.liked_tracks.len(),
+                                LibrarySubTab::History => input.history.len(),
+                                LibrarySubTab::Downloads => input.downloads.items.len(),
+                                LibrarySubTab::Playlists => input.account.playlists.items.len(),
+                                LibrarySubTab::Followings => input.account.followings.items.len(),
+                            };
+                            ui.label(
+                                RichText::new(title)
+                                    .font(font_display_tall(ui.ctx(), 22.0))
+                                    .color(palette.on_surface),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{sub_count} {}",
+                                    i18n::tr(lang, "mục", "items")
+                                ))
+                                .font(font_body(ui.ctx(), 13.5))
+                                .color(palette.on_surface_variant),
+                            );
                             if !tracks_for_play_all.is_empty()
                                 && m3e_pill_action_button(
                                     ui,
@@ -6197,10 +6211,48 @@ fn render_library_tab(
                                 actions.set_queue_and_play =
                                     Some((tracks_for_play_all.to_vec(), 0));
                             }
+                            match classic.library_subtab {
+                                LibrarySubTab::History => {
+                                    actions.refresh_history = tonal_action(
+                                        ui,
+                                        palette,
+                                        i18n::tr(lang, "Làm mới", "Refresh"),
+                                    );
+                                }
+                                LibrarySubTab::Downloads => {
+                                    actions.open_downloads_dir = tonal_action(
+                                        ui,
+                                        palette,
+                                        i18n::tr(lang, "Mở thư mục", "Open Folder"),
+                                    );
+                                    actions.cancel_all_downloads =
+                                        !input.downloads.active.is_empty()
+                                            && tonal_action(
+                                                ui,
+                                                palette,
+                                                i18n::tr(lang, "Hủy tất cả", "Cancel All"),
+                                            );
+                                    if !input.downloads.items.is_empty() {
+                                        let label = if *confirm_clear_downloads {
+                                            i18n::tr(
+                                                lang,
+                                                "Xác nhận xóa tất cả",
+                                                "Confirm Clear All",
+                                            )
+                                        } else {
+                                            i18n::tr(lang, "Xóa tất cả", "Clear All")
+                                        };
+                                        if tonal_action(ui, palette, label) {
+                                            actions.clear_all_downloads = *confirm_clear_downloads;
+                                            *confirm_clear_downloads = !*confirm_clear_downloads;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         });
-                    });
-                    ui.add_space(10.0);
-                    let rows_since = content_since;
+                        ui.add_space(10.0);
+                        let rows_since = content_since;
 
                         match classic.library_subtab {
                             LibrarySubTab::Liked
@@ -6243,7 +6295,7 @@ fn render_library_tab(
                                         RichText::new(if input.account.playlists.loading {
                                             i18n::tr(lang, "Đang tải...", "Loading...")
                                         } else {
-                                            i18n::m3e_text(lang, M3eTextKey::NoTracksYet)
+                                            i18n::m3e_text(lang, M3eTextKey::NoPlaylistsYet)
                                         })
                                         .font(font_body(ui.ctx(), 14.0))
                                         .color(palette.on_surface_variant),
@@ -6267,7 +6319,7 @@ fn render_library_tab(
                                         RichText::new(if input.account.followings.loading {
                                             i18n::tr(lang, "Đang tải...", "Loading...")
                                         } else {
-                                            i18n::m3e_text(lang, M3eTextKey::NoTracksYet)
+                                            i18n::m3e_text(lang, M3eTextKey::NoFollowingsYet)
                                         })
                                         .font(font_body(ui.ctx(), 14.0))
                                         .color(palette.on_surface_variant),
@@ -6285,10 +6337,59 @@ fn render_library_tab(
                                 }
                             }
                         }
+                        let (next_href, loading_more, load_more) = match classic.library_subtab {
+                            LibrarySubTab::Liked => (
+                                &input.account.likes_next_href,
+                                input.account.likes_loading_more,
+                                &mut actions.load_more_my_likes,
+                            ),
+                            LibrarySubTab::Playlists => (
+                                &input.account.playlists.next_href,
+                                input.account.playlists.loading_more,
+                                &mut actions.load_more_my_playlists,
+                            ),
+                            LibrarySubTab::Followings => (
+                                &input.account.followings.next_href,
+                                input.account.followings.loading_more,
+                                &mut actions.load_more_my_followings,
+                            ),
+                            LibrarySubTab::History | LibrarySubTab::Downloads => return,
+                        };
+                        *load_more =
+                            next_href.is_some() && load_more_pill(ui, palette, lang, loading_more);
                     });
-        });
-    });
+            });
+        },
+    );
     needs_repaint
+}
+
+fn tonal_action(ui: &mut Ui, palette: &M3ePalette, label: &str) -> bool {
+    m3e_pill_action_button(
+        ui,
+        label,
+        false,
+        palette.primary,
+        palette.on_primary,
+        palette.secondary_container,
+        palette.on_secondary_container,
+        36.0,
+    )
+    .clicked()
+}
+
+fn load_more_pill(ui: &mut Ui, palette: &M3ePalette, lang: AppLanguage, loading: bool) -> bool {
+    let label = if loading {
+        i18n::tr(lang, "Đang tải…", "Loading…")
+    } else {
+        i18n::tr(lang, "Tải thêm", "Load More")
+    };
+    ui.add_space(12.0);
+    ui.vertical_centered(|ui| {
+        ui.add_enabled_ui(!loading, |ui| tonal_action(ui, palette, label))
+            .inner
+    })
+    .inner
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6314,119 +6415,84 @@ fn render_playlist_detail_view(
         palette.bg_base,
         classic.appearance.m3e.player_bar_style,
         |ui| {
-        m3e_page_content_margin(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 14.0;
+            m3e_page_content_margin(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 14.0;
 
-            crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
-                Frame::new()
-                    .fill(palette.primary_container)
-                    .corner_radius(card_r)
-                    .inner_margin(Margin::same(20))
-                    .show(ui, |ui| {
-                        let header_w = ui.available_width().max(120.0);
-                        ui.set_width(header_w);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            if render_m3e_header_back_button(ui, palette, lang).clicked() {
-                                actions.close_playlist_page = true;
-                            }
-                            let play_all_lbl = i18n::m3e_text(lang, M3eTextKey::PlayAll);
-                            let play_all_w = if page.tracks.is_empty() {
-                                0.0
-                            } else {
-                                let g = ui.painter().layout_no_wrap(
-                                    play_all_lbl.to_string(),
-                                    font_semibold(ui.ctx(), 13.5),
-                                    palette.on_tertiary,
-                                );
-                                (g.size().x + 36.0).max(88.0) + 12.0
-                            };
-                            let text_w = (header_w - 36.0 - 12.0 - play_all_w).max(60.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(text_w, 46.0),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    ui.set_max_width(text_w);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&page.playlist.title)
-                                                .font(font_display(ui.ctx(), 22.0))
-                                                .color(palette.on_primary_container),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{} · {} {}",
-                                                page.playlist.creator,
-                                                page.tracks.len(),
-                                                i18n::tr(lang, "bài hát", "tracks")
-                                            ))
-                                            .font(font_body(ui.ctx(), 13.0))
-                                            .color(unorm_tint(
-                                                palette.on_primary_container,
-                                                0.85,
-                                            )),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                },
-                            );
-                            if !page.tracks.is_empty() {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if m3e_pill_action_button(
+                crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
+                    let loaded = page.tracks.len();
+                    let track_label = i18n::tr(lang, "bài hát", "tracks");
+                    let count = if page.total_expected > loaded {
+                        format!("{loaded}/{} {track_label}", page.total_expected)
+                    } else {
+                        format!("{loaded} {track_label}")
+                    };
+                    let mut subtitle = format!("{} · {count}", page.playlist.creator);
+                    if page.total_expected > loaded && page.is_hydrating_more {
+                        subtitle.push_str(i18n::tr(lang, " · Đang tải thêm…", " · Loading more…"));
+                    }
+                    actions.close_playlist_page = render_detail_header(
+                        ui,
+                        palette,
+                        lang,
+                        card_r,
+                        input.artwork,
+                        DetailHeader {
+                            title: &page.playlist.title,
+                            subtitle: &subtitle,
+                            bio: None,
+                            artwork_url: page.playlist.artwork_url.as_deref(),
+                            artwork_radius: CornerRadius::same(14),
+                            tracks: &page.tracks,
+                            download_playlist: true,
+                        },
+                        actions,
+                    );
+                });
+
+                crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
+                    Frame::new()
+                        .fill(unorm_tint(palette.surface_container_low, 0.90))
+                        .corner_radius(card_r)
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if page.tracks.is_empty() {
+                                if page.is_initial_loading {
+                                    render_two_column_track_skeleton(ui, palette);
+                                } else {
+                                    render_detail_empty_state(
                                         ui,
-                                        play_all_lbl,
-                                        true,
-                                        palette.primary,
-                                        palette.on_primary,
-                                        palette.primary,
-                                        palette.on_primary,
-                                        36.0,
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.set_queue_and_play = Some((page.tracks.clone(), 0));
-                                    }
-                                });
+                                        palette,
+                                        lang,
+                                        page.error_msg.as_deref(),
+                                        M3eTextKey::NoTracksYet,
+                                    );
+                                }
+                                return;
                             }
+                            render_spacious_track_rows(
+                                ui,
+                                &page.tracks,
+                                input.state.active_track.as_ref().map(|t| t.id),
+                                palette,
+                                lang,
+                                is_dark,
+                                queue_open,
+                                input.liked_ids,
+                                input.downloads,
+                                &classic.theme,
+                                input.artwork,
+                                input.row_drag,
+                                actions,
+                                open_external_url,
+                                "m3e_pl_tracks",
+                                None,
+                            );
                         });
-                    });
+                });
             });
-
-            crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
-                Frame::new()
-                    .fill(unorm_tint(palette.surface_container_low, 0.90))
-                    .corner_radius(card_r)
-                    .inner_margin(Margin::same(18))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        render_spacious_track_rows(
-                            ui,
-                            &page.tracks,
-                            input.state.active_track.as_ref().map(|t| t.id),
-                            palette,
-                            lang,
-                            is_dark,
-                            queue_open,
-                            input.liked_ids,
-                            input.downloads,
-                            &classic.theme,
-                            input.artwork,
-                            input.row_drag,
-                            actions,
-                            open_external_url,
-                            "m3e_pl_tracks",
-                            None,
-                        );
-                    });
-            });
-        });
-    });
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6438,13 +6504,14 @@ fn render_artist_detail_view(
     card_r: CornerRadius,
     page: &crate::ui::state::ArtistPageState,
     classic: &ClassicShell,
+    tab_group: &mut DynamicButtonGroupState,
     input: &mut ClassicFrameInput<'_>,
     queue_open: bool,
     reset_scroll: bool,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
-) {
-    let since = crate::ui::arrive::group(ui, ("m3e_art_detail", page.artist.id));
+) -> bool {
+    let mut needs_repaint = false;
     m3e_page_scroll(
         ui,
         "m3e_art_detail_scroll",
@@ -6452,141 +6519,322 @@ fn render_artist_detail_view(
         palette.bg_base,
         classic.appearance.m3e.player_bar_style,
         |ui| {
-        m3e_page_content_margin(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 14.0;
+            m3e_page_content_margin(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 14.0;
 
-            crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
+                let tracks = if page.active_tab == ArtistSubTab::Playlists {
+                    &[][..]
+                } else {
+                    page.active_tracks()
+                };
+                let artist = &page.artist;
+                let mut metadata = Vec::new();
+                if artist.followers_count > 0 {
+                    metadata.push(format!(
+                        "{} {}",
+                        artist.followers_count,
+                        i18n::tr(lang, "người theo dõi", "followers"),
+                    ));
+                }
+                if artist.track_count > 0 {
+                    metadata.push(format!(
+                        "{} {}",
+                        artist.track_count,
+                        i18n::tr(lang, "bài hát", "tracks"),
+                    ));
+                }
+                actions.close_artist_page = render_detail_header(
+                    ui,
+                    palette,
+                    lang,
+                    card_r,
+                    input.artwork,
+                    DetailHeader {
+                        title: &artist.username,
+                        subtitle: &metadata.join(" · "),
+                        bio: page.bio.as_deref().and_then(|bio| bio.lines().next()),
+                        artwork_url: artist.avatar_url.as_deref(),
+                        artwork_radius: CornerRadius::same(32),
+                        tracks,
+                        download_playlist: false,
+                    },
+                    actions,
+                );
+
+                let tabs = ArtistSubTab::ALL.map(|tab| (tab, i18n::artist_subtab_label(lang, tab)));
+                let (picked, repaint) = m3e_stationary_pill_tabs(
+                    ui,
+                    "m3e_artist_tabs",
+                    &tabs,
+                    page.active_tab,
+                    36.0,
+                    palette,
+                    classic.appearance.m3e.motion_preset,
+                    tab_group,
+                );
+                needs_repaint |= repaint;
+                actions.select_artist_tab = picked;
+
+                let has_art_items = if page.active_tab == ArtistSubTab::Playlists {
+                    !page.playlists.items.is_empty()
+                } else {
+                    !tracks.is_empty()
+                };
+                let (loading, next_href, loading_more) = match page.active_tab {
+                    ArtistSubTab::TopTracks => (
+                        page.is_profile_loading || page.top_tracks.loading,
+                        &page.top_tracks.next_href,
+                        page.top_tracks.loading_more,
+                    ),
+                    ArtistSubTab::LatestTracks => (
+                        page.latest_tracks.loading,
+                        &page.latest_tracks.next_href,
+                        page.latest_tracks.loading_more,
+                    ),
+                    ArtistSubTab::Playlists => (
+                        page.playlists.loading,
+                        &page.playlists.next_href,
+                        page.playlists.loading_more,
+                    ),
+                    ArtistSubTab::Reposts => (
+                        page.reposts.loading,
+                        &page.reposts.next_href,
+                        page.reposts.loading_more,
+                    ),
+                };
+                let content_since = crate::ui::arrive::group(
+                    ui,
+                    (
+                        "m3e_art_content",
+                        page.artist.id,
+                        std::mem::discriminant(&page.active_tab),
+                        has_art_items,
+                    ),
+                );
                 Frame::new()
-                    .fill(palette.primary_container)
+                    .fill(unorm_tint(palette.surface_container_low, 0.90))
                     .corner_radius(card_r)
-                    .inner_margin(Margin::same(20))
+                    .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let header_w = ui.available_width().max(120.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            if render_m3e_header_back_button(ui, palette, lang).clicked() {
-                                actions.close_artist_page = true;
+                        if !has_art_items {
+                            if loading {
+                                render_two_column_track_skeleton(ui, palette);
+                            } else {
+                                let empty_key = if page.active_tab == ArtistSubTab::Playlists {
+                                    M3eTextKey::NoPlaylistsYet
+                                } else {
+                                    M3eTextKey::NoTracksYet
+                                };
+                                render_detail_empty_state(
+                                    ui,
+                                    palette,
+                                    lang,
+                                    page.error_msg.as_deref(),
+                                    empty_key,
+                                );
                             }
-                            let text_w = (header_w - 36.0 - 12.0).max(60.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(text_w, 46.0),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    ui.set_max_width(text_w);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&page.artist.username)
-                                                .font(font_display(ui.ctx(), 22.0))
-                                                .color(palette.on_primary_container),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                    if let Some(bio) = &page.bio {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(bio.lines().next().unwrap_or(""))
-                                                    .font(font_body(ui.ctx(), 12.5))
-                                                    .color(unorm_tint(
-                                                        palette.on_primary_container,
-                                                        0.85,
-                                                    )),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
-                                        );
-                                    }
-                                },
+                        } else if page.active_tab == ArtistSubTab::Playlists {
+                            render_playlist_rows(
+                                ui,
+                                &page.playlists.items,
+                                palette,
+                                input.artwork,
+                                actions,
+                                "m3e_art_pl",
+                                content_since,
                             );
-                        });
+                        } else {
+                            render_spacious_track_rows(
+                                ui,
+                                tracks,
+                                input.state.active_track.as_ref().map(|t| t.id),
+                                palette,
+                                lang,
+                                is_dark,
+                                queue_open,
+                                input.liked_ids,
+                                input.downloads,
+                                &classic.theme,
+                                input.artwork,
+                                input.row_drag,
+                                actions,
+                                open_external_url,
+                                "m3e_art_tracks",
+                                content_since,
+                            );
+                        }
+                        if next_href.is_some() && load_more_pill(ui, palette, lang, loading_more) {
+                            actions.load_more_artist_tab = Some(page.active_tab);
+                        }
                     });
             });
+        },
+    );
+    needs_repaint
+}
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                for tab in ArtistSubTab::ALL {
-                    let active = page.active_tab == tab;
-                    if m3e_pill_action_button(
-                        ui,
-                        i18n::artist_subtab_label(lang, tab),
-                        active,
-                        palette.primary,
-                        palette.on_primary,
-                        palette.surface_container_high,
-                        palette.on_surface,
-                        32.0,
-                    )
-                    .clicked()
-                    {
-                        actions.select_artist_tab = Some(tab);
-                    }
+struct DetailHeader<'a> {
+    title: &'a str,
+    subtitle: &'a str,
+    bio: Option<&'a str>,
+    artwork_url: Option<&'a str>,
+    artwork_radius: CornerRadius,
+    tracks: &'a [Track],
+    download_playlist: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_detail_header(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    card_r: CornerRadius,
+    artwork: &mut ArtworkCache,
+    header: DetailHeader<'_>,
+    actions: &mut ViewsActions,
+) -> bool {
+    let mut back_clicked = false;
+    Frame::new()
+        .fill(palette.primary_container)
+        .corner_radius(card_r)
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            const GAP: f32 = 12.0;
+            const ART_SIZE: f32 = 64.0;
+            const BACK_SIZE: f32 = 36.0;
+            let width = ui.available_width();
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = GAP;
+            let labels = [
+                i18n::m3e_text(lang, M3eTextKey::PlayAll),
+                i18n::tr(lang, "Thêm vào hàng đợi", "Add to Queue"),
+                i18n::tr(lang, "Tải playlist", "Download Playlist"),
+            ];
+            let buttons = &labels[..if header.tracks.is_empty() {
+                0
+            } else if header.download_playlist {
+                3
+            } else {
+                2
+            }];
+            // Match the pill control's font and padding, including the leading gap.
+            let action_width: f32 = buttons
+                .iter()
+                .enumerate()
+                .map(|(idx, label)| {
+                    let ink = if idx == 0 {
+                        palette.on_primary
+                    } else {
+                        palette.on_secondary_container
+                    };
+                    let galley = ui.painter().layout_no_wrap(
+                        (*label).to_owned(),
+                        font_medium(ui.ctx(), 12.5),
+                        ink,
+                    );
+                    galley.size().x + 26.0 + GAP
+                })
+                .sum();
+            let text_room = width - BACK_SIZE - ART_SIZE - 2.0 * GAP;
+            let inline_actions = text_room - action_width >= 120.0;
+            let text_width = if inline_actions {
+                text_room - action_width
+            } else {
+                text_room
+            };
+            let mut draw_actions = |ui: &mut Ui| {
+                if buttons.is_empty() {
+                    return;
+                }
+                if m3e_pill_action_button(
+                    ui,
+                    labels[0],
+                    true,
+                    palette.primary,
+                    palette.on_primary,
+                    palette.primary,
+                    palette.on_primary,
+                    36.0,
+                )
+                .clicked()
+                {
+                    actions.set_queue_and_play = Some((header.tracks.to_vec(), 0));
+                }
+                if tonal_action(ui, palette, labels[1]) {
+                    actions.enqueue_all = Some(header.tracks.to_vec());
+                }
+                if header.download_playlist && tonal_action(ui, palette, labels[2]) {
+                    actions.download_playlist_tracks =
+                        Some((header.title.to_owned(), header.tracks.to_vec()));
+                }
+            };
+            ui.horizontal(|ui| {
+                back_clicked = render_m3e_header_back_button(ui, palette, lang).clicked();
+                let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART_SIZE), Sense::hover());
+                paint_simple_thumb_rounded(
+                    ui,
+                    art_rect,
+                    header.artwork_radius,
+                    header.artwork_url,
+                    artwork,
+                    palette,
+                );
+                let text_width = text_width.max(1.0);
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(text_width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let ink = palette.on_primary_container;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(header.title)
+                                    .font(font_display(ui.ctx(), 22.0))
+                                    .color(ink),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                        for line in [Some(header.subtitle), header.bio].into_iter().flatten() {
+                            if !line.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .font(font_body(ui.ctx(), 13.0))
+                                            .color(ink),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            }
+                        }
+                    },
+                );
+                if inline_actions {
+                    draw_actions(ui);
                 }
             });
-
-            let has_art_items = if page.active_tab == ArtistSubTab::Playlists {
-                !page.playlists.items.is_empty()
-            } else {
-                !page.active_tracks().is_empty()
-            };
-            let loading = match page.active_tab {
-                ArtistSubTab::TopTracks => page.is_profile_loading || page.top_tracks.loading,
-                ArtistSubTab::LatestTracks => page.latest_tracks.loading,
-                ArtistSubTab::Playlists => page.playlists.loading,
-                ArtistSubTab::Reposts => page.reposts.loading,
-            };
-            let content_since = crate::ui::arrive::group(
-                ui,
-                (
-                    "m3e_art_content",
-                    page.artist.id,
-                    std::mem::discriminant(&page.active_tab),
-                    has_art_items,
-                ),
-            );
-            Frame::new()
-                .fill(unorm_tint(palette.surface_container_low, 0.90))
-                .corner_radius(card_r)
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if loading && !has_art_items {
-                        render_two_column_track_skeleton(ui, palette);
-                    } else if page.active_tab == ArtistSubTab::Playlists {
-                        render_playlist_rows(
-                            ui,
-                            &page.playlists.items,
-                            palette,
-                            input.artwork,
-                            actions,
-                            "m3e_art_pl",
-                            content_since,
-                        );
-                    } else {
-                        let tracks = page.active_tracks();
-                        render_spacious_track_rows(
-                            ui,
-                            tracks,
-                            input.state.active_track.as_ref().map(|t| t.id),
-                            palette,
-                            lang,
-                            is_dark,
-                            queue_open,
-                            input.liked_ids,
-                            input.downloads,
-                            &classic.theme,
-                            input.artwork,
-                            input.row_drag,
-                            actions,
-                            open_external_url,
-                            "m3e_art_tracks",
-                            content_since,
-                        );
-                    }
-                });
+            if !inline_actions && !buttons.is_empty() {
+                ui.horizontal_wrapped(draw_actions);
+            }
         });
-    });
+    back_clicked
+}
+
+fn render_detail_empty_state(
+    ui: &mut Ui,
+    palette: &M3ePalette,
+    lang: AppLanguage,
+    error: Option<&str>,
+    empty_key: M3eTextKey,
+) {
+    ui.label(
+        RichText::new(error.unwrap_or_else(|| i18n::m3e_text(lang, empty_key)))
+            .font(font_body(ui.ctx(), 14.0))
+            .color(palette.on_surface_variant),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6660,14 +6908,18 @@ fn render_spacious_track_rows(
 
         let is_liked = liked_ids.contains(&track.id);
         let mut like_clicked = false;
-        let show_heart = is_liked || resp.hovered();
-        let heart_left = if show_heart {
-            let hr = Rect::from_center_size(
-                pos2((dur_x - 20.0).max(thumb_rect.right() + 24.0), row_rect.center().y),
-                vec2(26.0, 26.0),
-            );
+        let show_heart = is_liked || resp.contains_pointer();
+        let hr = Rect::from_center_size(
+            pos2((dur_x - 20.0).max(thumb_rect.right() + 24.0), row_rect.center().y),
+            vec2(26.0, 26.0),
+        );
+        if show_heart {
             let h_resp = ui
-                .interact(hr, ui.id().with((id_salt, "like", idx)), Sense::click())
+                .interact(
+                    hr,
+                    ui.id().with((id_salt, "like", idx, track.id)),
+                    Sense::click(),
+                )
                 .on_hover_cursor(CursorIcon::PointingHand);
             if h_resp.hovered() {
                 ui.painter().circle_filled(
@@ -6695,10 +6947,8 @@ fn render_spacious_track_rows(
                 actions.toggle_like = Some(track.clone());
                 like_clicked = true;
             }
-            hr.left() - 6.0
-        } else {
-            dur_x - 10.0
-        };
+        }
+        let heart_left = hr.left() - 6.0;
 
         let text_rect = Rect::from_min_max(
             pos2(thumb_rect.right() + 12.0, row_rect.top() + 6.0),
@@ -6711,7 +6961,7 @@ fn render_spacious_track_rows(
         crate::ui::classic::queue::child_no_advance(
             ui,
             UiBuilder::new()
-                .id_salt((id_salt, idx))
+                .id_salt((id_salt, idx, track.id))
                 .max_rect(text_rect)
                 .layout(Layout::top_down(Align::LEFT)),
             |ui| {
@@ -6816,7 +7066,8 @@ fn render_playlist_rows(
     for (idx, pl) in playlists.iter().enumerate() {
         crate::ui::arrive::item(ui, rows_since, idx, crate::ui::arrive::RISE, |ui| {
         let row_w = ui.available_width().max(60.0);
-        let (row_rect, row_hover_resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::hover());
+        let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 56.0), Sense::click());
+        let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
         if !ui.is_rect_visible(row_rect) {
             return;
         }
@@ -6835,19 +7086,12 @@ fn render_playlist_rows(
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        let text_resp = ui
-            .interact(
-                text_rect,
-                ui.id().with((id_salt, "txt", idx, pl.id)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
         if thumb_resp.clicked() {
             actions.play_playlist = Some(pl.clone());
-        } else if text_resp.clicked() {
+        } else if row_resp.clicked() {
             actions.open_playlist_detail = Some(pl.clone());
         }
-        if row_hover_resp.hovered() || thumb_resp.hovered() || text_resp.hovered() {
+        if row_resp.hovered() || thumb_resp.hovered() {
             ui.painter().rect_filled(
                 row_rect,
                 CornerRadius::same(14),
@@ -6931,7 +7175,14 @@ fn render_artist_rows(
             pos2(row_rect.left() + 26.0, row_rect.center().y),
             vec2(40.0, 40.0),
         );
-        paint_simple_thumb(ui, thumb_rect, art.avatar_url.as_deref(), artwork, palette);
+        paint_simple_thumb_rounded(
+            ui,
+            thumb_rect,
+            CornerRadius::same(20),
+            art.avatar_url.as_deref(),
+            artwork,
+            palette,
+        );
         let text_rect = Rect::from_min_max(
             pos2(thumb_rect.right() + 12.0, row_rect.top() + 6.0),
             pos2(row_rect.right() - 12.0, row_rect.bottom() - 6.0),
@@ -8304,6 +8555,8 @@ mod tests {
         explore_state: ExploreState,
         search_state: SearchState,
         playlist_page: Option<PlaylistPageState>,
+        artist_page: Option<crate::ui::state::ArtistPageState>,
+        liked_tracks: Vec<Track>,
         history: Vec<bong::models::PlayHistoryEntry>,
         wp_backdrop: WallpaperBackdrop,
         row_drag: Option<crate::ui::row_drag::RowDrag>,
@@ -8341,6 +8594,8 @@ mod tests {
                 explore_state: ExploreState::default(),
                 search_state: SearchState::default(),
                 playlist_page: None,
+                artist_page: None,
+                liked_tracks: Vec::new(),
                 history: Vec::new(),
                 wp_backdrop: WallpaperBackdrop::default(),
                 row_drag: None,
@@ -8397,7 +8652,7 @@ mod tests {
                             account: &mut self.account,
                             feed_state: &self.feed_state,
                             liked_ids: &self.liked_ids,
-                            liked_tracks: &[],
+                            liked_tracks: &self.liked_tracks,
                             history: &self.history,
                             home_feed: &self.home_feed,
                             np_related_tracks: &self.np_related_tracks,
@@ -8405,7 +8660,7 @@ mod tests {
                             np_related_loading: false,
                             explore_state: &self.explore_state,
                             search_state: &self.search_state,
-                            artist_page: None,
+                            artist_page: self.artist_page.as_ref(),
                             playlist_page: self.playlist_page.as_ref(),
                             is_searching: false,
                             status_msg: "",
@@ -13154,6 +13409,328 @@ mod tests {
         assert!(mid_bar.top() > open_bar.top() + 5.0);
     }
 
+    fn click_parity_label(
+        h: &mut TestShellHarness,
+        ctx: &egui::Context,
+        screen: Rect,
+        time: f64,
+        label: &str,
+    ) -> ViewsActions {
+        let (frame, _) = h.step(ctx, screen, time, Vec::new(), false);
+        let pos = find_discovery_text(&frame.shapes, label)
+            .unwrap_or_else(|| panic!("missing {label}: {}", collect_rendered_text(&frame.shapes)))
+            .center();
+        click_discovery(h, ctx, screen, pos, time + 0.05)
+    }
+
+    #[test]
+    fn library_pagination_and_history_refresh_emit_native_actions() {
+        let mut h = TestShellHarness::new(M3eDestination::Library);
+        h.classic.appearance.language = AppLanguage::En;
+        h.account.likes_next_href = Some("next-likes".to_owned());
+        h.account.playlists.next_href = Some("next-playlists".to_owned());
+        h.account.followings.next_href = Some("next-followings".to_owned());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        h.step(&ctx, screen, 0.0, Vec::new(), false);
+
+        for (idx, tab) in [
+            LibrarySubTab::Liked,
+            LibrarySubTab::Playlists,
+            LibrarySubTab::Followings,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            h.classic.library_subtab = tab;
+            let time = 1.0 + idx as f64;
+            let out = click_parity_label(&mut h, &ctx, screen, time, "Load More");
+            assert_eq!(out.load_more_my_likes, tab == LibrarySubTab::Liked);
+            assert_eq!(out.load_more_my_playlists, tab == LibrarySubTab::Playlists);
+            assert_eq!(
+                out.load_more_my_followings,
+                tab == LibrarySubTab::Followings
+            );
+        }
+        h.account.followings.loading_more = true;
+        let out = click_parity_label(&mut h, &ctx, screen, 4.0, "Loading…");
+        assert!(!out.load_more_my_followings);
+        h.account.followings.next_href = None;
+        let (frame, _) = h.step(&ctx, screen, 4.5, Vec::new(), false);
+        assert!(find_discovery_text(&frame.shapes, "Loading…").is_none());
+        assert!(find_discovery_text(&frame.shapes, "Not following anyone yet").is_some());
+
+        h.classic.library_subtab = LibrarySubTab::History;
+        assert!(click_parity_label(&mut h, &ctx, screen, 5.0, "Refresh").refresh_history);
+    }
+
+    #[test]
+    fn downloads_header_requires_two_clicks_and_disarms_on_tab_change() {
+        let mut h = TestShellHarness::new(M3eDestination::Library);
+        h.classic.appearance.language = AppLanguage::En;
+        h.classic.library_subtab = LibrarySubTab::Downloads;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        h.step(&ctx, screen, 0.0, Vec::new(), false);
+        let (empty, _) = h.step(&ctx, screen, 0.5, Vec::new(), false);
+        for hidden in ["Cancel All", "Clear All"] {
+            assert!(find_discovery_text(&empty.shapes, hidden).is_none());
+        }
+        assert!(click_parity_label(&mut h, &ctx, screen, 1.0, "Open Folder").open_downloads_dir);
+
+        h.downloads
+            .active
+            .push(crate::ui::state::ActiveDownloadInfo {
+                track: sample_track(9, "Downloading"),
+                bytes_downloaded: 0,
+                total_bytes: None,
+                progress: 0.0,
+                started: true,
+            });
+        h.downloads.items.push(DownloadedTrack {
+            track_id: 8,
+            title: "Downloaded".to_owned(),
+            artist: "Artist".to_owned(),
+            artist_url: None,
+            artwork_url: None,
+            duration_ms: 0,
+            audio_path: String::new(),
+            cover_path: None,
+            preset: None,
+            mime: None,
+            file_bytes: 0,
+            downloaded_at: 0,
+            playlist_id: None,
+        });
+        assert!(click_parity_label(&mut h, &ctx, screen, 2.0, "Cancel All").cancel_all_downloads);
+        assert!(!click_parity_label(&mut h, &ctx, screen, 3.0, "Clear All").clear_all_downloads);
+        assert!(h.shell.confirm_clear_downloads);
+
+        assert_eq!(
+            click_parity_label(&mut h, &ctx, screen, 4.0, "History").switch_library_subtab,
+            Some(LibrarySubTab::History),
+        );
+        assert!(!h.shell.confirm_clear_downloads);
+        click_parity_label(&mut h, &ctx, screen, 5.0, "Downloads");
+        assert!(!click_parity_label(&mut h, &ctx, screen, 6.0, "Clear All").clear_all_downloads);
+        assert!(
+            click_parity_label(&mut h, &ctx, screen, 7.0, "Confirm Clear All").clear_all_downloads
+        );
+        assert!(!h.shell.confirm_clear_downloads);
+    }
+
+    #[test]
+    fn playlist_detail_hydration_loading_empty_and_batch_actions() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.classic.appearance.language = AppLanguage::En;
+        h.playlist_page = Some(PlaylistPageState {
+            playlist: PlaylistSummary {
+                id: 9,
+                system_urn: None,
+                title: "Playlist Fixture".to_owned(),
+                creator: "Creator".to_owned(),
+                artwork_url: None,
+                permalink_url: String::new(),
+                track_count: 3,
+                is_album: false,
+            },
+            slots: Vec::new(),
+            tracks: Vec::new(),
+            hydrated_map: HashMap::new(),
+            total_expected: 3,
+            hydrated_count: 0,
+            is_initial_loading: true,
+            is_hydrating_more: false,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 1,
+        });
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        h.step(&ctx, screen, 0.0, Vec::new(), false);
+        let (loading, _) = h.step(&ctx, screen, 1.0, Vec::new(), false);
+        assert!(find_discovery_card(&loading.shapes, 42.0, 42.0, 10).is_some());
+        let empty_label = i18n::m3e_text(AppLanguage::En, M3eTextKey::NoTracksYet);
+        assert!(find_discovery_text(&loading.shapes, empty_label).is_none());
+
+        h.playlist_page.as_mut().unwrap().is_initial_loading = false;
+        let (empty, _) = h.step(&ctx, screen, 2.0, Vec::new(), false);
+        assert!(find_discovery_text(&empty.shapes, empty_label).is_some());
+        h.playlist_page.as_mut().unwrap().error_msg = Some("Playlist load failed".to_owned());
+        let (error, _) = h.step(&ctx, screen, 3.0, Vec::new(), false);
+        assert!(find_discovery_text(&error.shapes, "Playlist load failed").is_some());
+
+        let page = h.playlist_page.as_mut().unwrap();
+        page.error_msg = None;
+        page.tracks.push(sample_track(11, "Playlist Track"));
+        page.is_hydrating_more = true;
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 800.0));
+        let (partial, _) = h.step(&ctx, narrow, 4.0, Vec::new(), false);
+        assert!(find_discovery_card(&partial.shapes, 64.0, 64.0, 14).is_some());
+        let subtitle =
+            find_discovery_text(&partial.shapes, "Creator · 1/3 tracks · Loading more…").unwrap();
+        for label in ["Play All", "Add to Queue", "Download Playlist"] {
+            let button = find_discovery_text(&partial.shapes, label).unwrap();
+            assert!(narrow.contains_rect(button));
+            assert!(button.top() > subtitle.bottom());
+        }
+        let queued = click_parity_label(&mut h, &ctx, narrow, 5.0, "Add to Queue");
+        assert_eq!(queued.enqueue_all.unwrap()[0].id, 11);
+        let download = click_parity_label(&mut h, &ctx, narrow, 6.0, "Download Playlist");
+        let (title, tracks) = download.download_playlist_tracks.unwrap();
+        assert_eq!(title, "Playlist Fixture");
+        assert_eq!(tracks[0].id, 11);
+
+        let page = h.playlist_page.as_mut().unwrap();
+        page.total_expected = 1;
+        page.is_hydrating_more = false;
+        let (complete, _) = h.step(&ctx, screen, 7.0, Vec::new(), false);
+        assert!(find_discovery_text(&complete.shapes, "Creator · 1 tracks").is_some());
+    }
+
+    #[test]
+    fn artist_detail_stationary_tabs_empty_states_and_batch_actions() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.classic.appearance.language = AppLanguage::En;
+        let artist = crate::ui::state::ArtistPageState {
+            artist: ArtistSummary {
+                id: 42,
+                username: "Artist Fixture".to_owned(),
+                avatar_url: None,
+                permalink_url: String::new(),
+                followers_count: 15,
+                track_count: 2,
+            },
+            bio: Some("Artist bio".to_owned()),
+            active_tab: ArtistSubTab::TopTracks,
+            top_tracks: crate::ui::state::PagedListState {
+                items: vec![sample_track(21, "Artist Track")],
+                next_href: Some("next-top".to_owned()),
+                ..Default::default()
+            },
+            latest_tracks: crate::ui::state::PagedListState {
+                next_href: Some("next-latest".to_owned()),
+                ..Default::default()
+            },
+            playlists: crate::ui::state::PagedListState {
+                next_href: Some("next-playlists".to_owned()),
+                ..Default::default()
+            },
+            reposts: crate::ui::state::PagedListState {
+                next_href: Some("next-reposts".to_owned()),
+                ..Default::default()
+            },
+            is_profile_loading: false,
+            error_msg: None,
+            previous_nav: NavDestination::Home,
+            request_gen: 1,
+        };
+        h.artist_page = Some(artist);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        h.step(&ctx, screen, 0.0, Vec::new(), false);
+        let (before, _) = h.step(&ctx, screen, 0.5, Vec::new(), false);
+        assert!(find_discovery_card(&before.shapes, 64.0, 64.0, 32).is_some());
+        assert!(find_discovery_text(&before.shapes, "15 followers · 2 tracks").is_some());
+        let play = click_parity_label(&mut h, &ctx, screen, 1.0, "Play All");
+        let (tracks, index) = play.set_queue_and_play.unwrap();
+        assert_eq!((tracks[0].id, index), (21, 0));
+        let queue = click_parity_label(&mut h, &ctx, screen, 2.0, "Add to Queue");
+        assert_eq!(queue.enqueue_all.unwrap()[0].id, 21);
+
+        for (idx, tab) in ArtistSubTab::ALL.into_iter().enumerate() {
+            let t = 3.0 + idx as f64;
+            let label = i18n::artist_subtab_label(AppLanguage::En, tab);
+            if tab != ArtistSubTab::TopTracks {
+                assert_eq!(
+                    click_parity_label(&mut h, &ctx, screen, t - 0.3, label).select_artist_tab,
+                    Some(tab),
+                );
+                h.artist_page.as_mut().unwrap().active_tab = tab;
+            }
+            let (after, _) = h.step(&ctx, screen, t - 0.1, Vec::new(), false);
+            assert_eq!(
+                find_discovery_text(&before.shapes, label),
+                find_discovery_text(&after.shapes, label),
+            );
+            if tab != ArtistSubTab::TopTracks {
+                let key = if tab == ArtistSubTab::Playlists {
+                    M3eTextKey::NoPlaylistsYet
+                } else {
+                    M3eTextKey::NoTracksYet
+                };
+                assert!(
+                    find_discovery_text(&after.shapes, i18n::m3e_text(AppLanguage::En, key))
+                        .is_some()
+                );
+                assert!(find_discovery_text(&after.shapes, "Play All").is_none());
+            }
+            let more = click_parity_label(&mut h, &ctx, screen, t, "Load More");
+            assert_eq!(more.load_more_artist_tab, Some(tab));
+        }
+        let artist = h.artist_page.as_mut().unwrap();
+        artist.reposts.loading_more = true;
+        artist.error_msg = Some("Artist load failed".to_owned());
+        let out = click_parity_label(&mut h, &ctx, screen, 7.0, "Loading…");
+        assert!(out.load_more_artist_tab.is_none());
+        let (error, _) = h.step(&ctx, screen, 8.0, Vec::new(), false);
+        assert!(find_discovery_text(&error.shapes, "Artist load failed").is_some());
+    }
+
+    #[test]
+    fn track_title_clip_width_is_stable_when_hover_reveals_heart() {
+        let mut h = TestShellHarness::new(M3eDestination::Library);
+        h.classic.appearance.language = AppLanguage::En;
+        h.classic.library_subtab = LibrarySubTab::Liked;
+        h.liked_tracks
+            .push(sample_track(31, &"Track title ".repeat(30)));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        for frame in 0..32 {
+            h.step(&ctx, screen, frame as f64 * 0.016, Vec::new(), false);
+        }
+        let title_clip = |frame: &egui::FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Text(text) if text.galley.job.text.starts_with("Track title ") => {
+                        Some(entry.clip_rect)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (before, _) = h.step(&ctx, screen, 1.0, Vec::new(), false);
+        let clip = title_clip(&before);
+        let pointer = vec![egui::Event::PointerMoved(
+            clip.left_center() - vec2(30.0, 0.0),
+        )];
+        let (after, _) = h.step(&ctx, screen, 1.1, pointer, false);
+        assert_eq!(after.platform_output.cursor_icon, CursorIcon::PointingHand);
+        assert_eq!(clip, title_clip(&after));
+    }
+
+    #[test]
+    fn parity_empty_labels_are_localized() {
+        assert_eq!(
+            i18n::m3e_text(AppLanguage::Vi, M3eTextKey::NoPlaylistsYet),
+            "Chưa có playlist nào"
+        );
+        assert_eq!(
+            i18n::m3e_text(AppLanguage::En, M3eTextKey::NoPlaylistsYet),
+            "No playlists yet"
+        );
+        assert_eq!(
+            i18n::m3e_text(AppLanguage::Vi, M3eTextKey::NoFollowingsYet),
+            "Chưa theo dõi nghệ sĩ nào"
+        );
+        assert_eq!(
+            i18n::m3e_text(AppLanguage::En, M3eTextKey::NoFollowingsYet),
+            "Not following anyone yet"
+        );
+    }
+
     #[test]
     fn playlist_card_and_row_split_click_routes_art_to_play_and_title_to_detail() {
         let mut h = TestShellHarness::new(M3eDestination::Library);
@@ -13239,6 +13816,17 @@ mod tests {
             title_play.is_none(),
             "clicking playlist title must not auto-play"
         );
+
+        // Text starts 58 points from the row's left edge. Exercise the sliver
+        // outside the artwork and the padding above the text.
+        for (idx, pos) in [
+            pos2(title_r.left() - 56.0, title_r.center().y),
+            pos2(title_r.center().x, title_r.top() - 3.0),
+        ].into_iter().enumerate() {
+            let (play, detail) = click_view(pos, t + 0.1 * (idx + 1) as f64);
+            assert!(play.is_none());
+            assert_eq!(detail.map(|p| p.id), Some(777));
+        }
     }
 
     #[test]
