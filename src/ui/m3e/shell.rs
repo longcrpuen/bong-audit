@@ -4023,6 +4023,8 @@ impl M3eShellState {
                     card_r,
                     motion,
                     dt,
+                    self.decor_prev_seed
+                        .map(|ps| (ps, self.decor_morph_spring.value)),
                     classic,
                     queue_open,
                     reset_scroll,
@@ -7813,7 +7815,6 @@ mod tests {
 
     use bong::audio::AudioState;
     use bong::models::{CrossfadeStyle, EXPLORE_GENRES, EXPLORE_VIBES, PlaylistSummary, RepeatMode};
-    use crate::ui::m3e::shapes::M3eShapeKind;
     use egui::Shape;
 
     use super::*;
@@ -12511,69 +12512,59 @@ mod tests {
     }
 
     #[test]
-    fn home_hero_decorative_shapes_clip_strictly_inside_rounded_corners() {
+    fn home_hero_decor_morphs_between_seeds_inside_rounded_corners() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let card_rect = Rect::from_min_size(pos2(22.0, 62.0), vec2(1180.0, 154.0));
         let card_r = CornerRadius::same(28);
-        let fill = Color32::from_rgb(120, 90, 200);
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                let p = ctx.layer_painter(M3eLayer::Backdrop.layer_id());
-                shapes::paint_rounded_clipped_shape_rotated(
-                    &p,
-                    Rect::from_center_size(
-                        pos2(card_rect.right() - 48.0, card_rect.top() + 24.0),
-                        Vec2::splat(168.0),
-                    ),
-                    M3eShapeKind::SoftBurst,
-                    0.0,
-                    card_rect,
-                    card_r,
-                    fill,
-                );
-                shapes::paint_rounded_clipped_shape_rotated(
-                    &p,
-                    Rect::from_center_size(
-                        pos2(card_rect.left() + 62.0, card_rect.bottom() - 8.0),
-                        Vec2::splat(124.0),
-                    ),
-                    M3eShapeKind::Cookie9,
-                    0.0,
-                    card_rect,
-                    card_r,
-                    fill,
-                );
-            },
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
         );
-        let mut meshes = 0usize;
-        fn check_meshes(shape: &Shape, card: Rect, count: &mut usize) {
-            match shape {
-                Shape::Mesh(m) if m.vertices.len() > 32 => {
-                    *count += 1;
-                    for v in &m.vertices {
-                        assert!(
-                            v.pos.x >= card.left() - 2.0
-                                && v.pos.x <= card.right() + 2.0
-                                && v.pos.y >= card.top() - 2.0
-                                && v.pos.y <= card.bottom() + 2.0,
-                            "clipped vertex {:?} bled outside {card:?}",
-                            v.pos
-                        );
-                    }
-                }
-                Shape::Vec(v) => v.iter().for_each(|s| check_meshes(s, card, count)),
-                _ => {}
+        let paint = |seed, morph| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    super::super::decor_system::paint_home_hero_decor(
+                        &ctx.layer_painter(M3eLayer::Backdrop.layer_id()),
+                        card_rect,
+                        card_r,
+                        &palette,
+                        seed,
+                        morph,
+                    );
+                },
+            );
+            let meshes: Vec<_> = out
+                .shapes
+                .into_iter()
+                .filter_map(|cs| match cs.shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes.len(), 2);
+            for vertex in meshes.iter().flat_map(|mesh| &mesh.vertices) {
+                assert!(shapes::rounded_rect_sdf_per_corner(card_rect, card_r, vertex.pos) <= 0.0);
             }
+            meshes
+        };
+
+        let previous = paint(41, None);
+        let middle = paint(42, Some((41, 0.5)));
+        let current = paint(42, None);
+        assert_eq!(paint(42, Some((41, 0.0))), previous);
+        assert_eq!(paint(42, Some((41, 1.0))), current);
+        for i in 0..2 {
+            assert_ne!(previous[i], current[i]);
+            assert_ne!(middle[i], previous[i]);
+            assert_ne!(middle[i], current[i]);
         }
-        for cs in &out.shapes {
-            check_meshes(&cs.shape, card_rect, &mut meshes);
-        }
-        assert_eq!(meshes, 2);
     }
 
     #[test]

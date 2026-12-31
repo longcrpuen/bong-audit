@@ -1,6 +1,6 @@
-//! Curated Android 16 Material 3 Expressive (M3E) 192-point resampled shape engine (Wave UI-1d..2c).
+//! Curated Android 16 Material 3 Expressive (M3E) 240-point resampled shape engine (Wave UI-1d..2c).
 //!
-//! Every shape is precomputed once into a static 192-point unit polygon with:
+//! Every shape is precomputed once into a static 240-point unit polygon with:
 //! - Circular corner rounding where specified by MaterialShapes
 //! - Consistent clockwise screen-space winding (`signed_area > 0`)
 //! - Aligned 12 o'clock starting phase (`index 0` at `-PI / 2`)
@@ -22,8 +22,9 @@ use crate::ui::color::{mix_rgb, unorm_tint};
 use crate::ui::m3e::color::{M3ePalette, tone_to_oklch_l};
 use crate::ui::m3e::motion::{LOADING_MORPH, Spring1D, SpringSpec, eval_cubic_bezier};
 
-/// Fixed vertex count for every resampled M3E polygon (`>= 192` for smooth large morph discs).
-pub const SHAPE_POINTS: usize = 192;
+/// Fixed vertex count, divisible by the lobe counts of Boom, SoftBoom, Burst, and Flower.
+pub const SHAPE_POINTS: usize = 240;
+const TINY_SHAPE_POINTS: usize = SHAPE_POINTS / 2;
 
 #[cfg(test)]
 thread_local! {
@@ -728,36 +729,33 @@ impl M3eShapeKind {
         }
     }
 
-    /// Returns the precomputed, arc-length-uniform 192-point unit polygon for this shape.
+    /// Returns the precomputed, arc-length-uniform unit polygon for this shape.
     #[inline]
     pub fn polygon(self) -> &'static ShapePolygon {
         &cached_polygons()[self as usize]
     }
 
-    /// Returns the statically cached ear-clipped triangle index buffer for the requested LOD (`48`, `96`, or `192`).
+    /// Returns the statically cached ear-clipped triangle index buffer for the requested LOD.
     #[inline]
     pub fn triangles_for_lod(self, lod_pts: usize) -> &'static [[u32; 3]] {
         match lod_pts {
-            48 => &cached_shape_triangles_48()[self as usize],
-            96 => &cached_shape_triangles_96()[self as usize],
-            _ => &cached_shape_triangles_192()[self as usize],
+            TINY_SHAPE_POINTS => &cached_tiny_shape_triangles()[self as usize],
+            _ => &cached_full_shape_triangles()[self as usize],
         }
     }
 }
 
-/// Selects polygon vertex LOD (`48` / `96` / `192`) from the shape's pixel extent.
+/// Decimates only tiny shapes, preserving every sampled peak at Playbar and card sizes.
 #[inline]
 pub(crate) fn polygon_lod_points(max_dim_px: f32) -> usize {
-    if max_dim_px <= 96.0 {
-        48
-    } else if max_dim_px < 140.0 {
-        96
+    if max_dim_px <= 64.0 {
+        TINY_SHAPE_POINTS
     } else {
         SHAPE_POINTS
     }
 }
 
-/// 192-point unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
+/// Unit polygon centered at `(0.0, 0.0)` with radius `<= 1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapePolygon {
     pub points: [[f32; 2]; SHAPE_POINTS],
@@ -859,7 +857,7 @@ pub fn morph_shapes_prealigned(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> Sh
     ShapePolygon { points }
 }
 
-/// Smoothly morphs between two 192-point polygons with cyclic phase alignment and zero heap allocations.
+/// Smoothly morphs between two polygons with cyclic phase alignment and zero heap allocations.
 /// Supports spring overshoot (`t` safely clamped to `-0.15..=1.15`).
 pub fn morph_shapes(a: &ShapePolygon, b: &ShapePolygon, t: f32) -> ShapePolygon {
     if !t.is_finite() {
@@ -2739,19 +2737,14 @@ fn build_lod_tri_cache(lod_pts: usize) -> [Vec<[u32; 3]>; SHAPE_COUNT] {
     out
 }
 
-fn cached_shape_triangles_48() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
-    static TRI_CACHE_48: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
-    TRI_CACHE_48.get_or_init(|| build_lod_tri_cache(48))
+fn cached_tiny_shape_triangles() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
+    static TRI_CACHE_TINY: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
+    TRI_CACHE_TINY.get_or_init(|| build_lod_tri_cache(TINY_SHAPE_POINTS))
 }
 
-fn cached_shape_triangles_96() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
-    static TRI_CACHE_96: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
-    TRI_CACHE_96.get_or_init(|| build_lod_tri_cache(96))
-}
-
-fn cached_shape_triangles_192() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
-    static TRI_CACHE_192: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
-    TRI_CACHE_192.get_or_init(|| build_lod_tri_cache(SHAPE_POINTS))
+fn cached_full_shape_triangles() -> &'static [Vec<[u32; 3]>; SHAPE_COUNT] {
+    static TRI_CACHE_FULL: OnceLock<[Vec<[u32; 3]>; SHAPE_COUNT]> = OnceLock::new();
+    TRI_CACHE_FULL.get_or_init(|| build_lod_tri_cache(SHAPE_POINTS))
 }
 
 /// Signed distance to a rounded rectangle with per-corner radii (`<= 0.0` strictly inside).
@@ -4256,9 +4249,8 @@ mod tests {
     }
 
     #[test]
-    fn all_37_shapes_have_192_finite_points_unit_radius_cw_winding_and_top_phase() {
-        const { assert!(SHAPE_POINTS >= 192) };
-        const { assert!(SHAPE_POINTS == 192) };
+    fn all_37_shapes_have_240_finite_points_unit_radius_cw_winding_and_top_phase() {
+        const { assert!(SHAPE_POINTS == 240) };
         const { assert!(M3eShapeKind::ALL.len() == 37) };
 
         for &kind in M3eShapeKind::ALL {
@@ -4327,6 +4319,37 @@ mod tests {
                     && orient(a, b, c) * orient(a, b, d) <= 0.0
                     && orient(c, d, a) * orient(c, d, b) <= 0.0;
                 assert!(!intersects, "{kind:?} edges {i} and {j} intersect");
+            }
+        }
+    }
+
+    #[test]
+    fn sharp_shape_peaks_are_uniform_at_playbar_lod_and_full_resolution() {
+        for lod in [polygon_lod_points(88.0), SHAPE_POINTS] {
+            let stride = SHAPE_POINTS / lod;
+            for (kind, expected_peaks) in [
+                (M3eShapeKind::Boom, 15),
+                (M3eShapeKind::SoftBoom, 16),
+                (M3eShapeKind::Burst, 12),
+                (M3eShapeKind::Flower, 8),
+            ] {
+                let radii: Vec<_> = kind
+                    .polygon()
+                    .points
+                    .iter()
+                    .step_by(stride)
+                    .map(|&[x, y]| x.hypot(y))
+                    .collect();
+                let peaks: Vec<_> = (0..lod)
+                    .filter(|&i| {
+                        radii[i] > radii[(i + lod - 1) % lod] && radii[i] >= radii[(i + 1) % lod]
+                    })
+                    .map(|i| radii[i])
+                    .collect();
+                assert_eq!(peaks.len(), expected_peaks, "{kind:?} at LOD {lod}");
+                let min = peaks.iter().copied().fold(f32::INFINITY, f32::min);
+                let max = peaks.iter().copied().fold(0.0, f32::max);
+                assert!(max - min <= 0.02, "{kind:?} at LOD {lod}: {peaks:?}");
             }
         }
     }
@@ -5319,7 +5342,10 @@ mod tests {
             assert!(std::ptr::eq(kind.polygon(), kind.polygon()));
             assert_eq!(*kind.polygon(), build_shape_polygon(kind));
         }
-        assert_eq!(polygon_lod_points(96.0), 48);
+        assert_eq!(polygon_lod_points(32.0), 120);
+        assert_eq!(polygon_lod_points(64.0), 120);
+        assert_eq!(polygon_lod_points(64.01), SHAPE_POINTS);
+        assert_eq!(polygon_lod_points(96.0), SHAPE_POINTS);
         assert_eq!(polygon_lod_points(240.0), SHAPE_POINTS);
         let star = cached_four_point_star();
         assert!(std::ptr::eq(star, cached_four_point_star()));

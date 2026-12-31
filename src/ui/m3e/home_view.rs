@@ -186,6 +186,7 @@ pub(super) fn render_home_tab(
     card_r: CornerRadius,
     motion: bong::config::M3eMotionPreset,
     dt: f32,
+    decor_morph: Option<(u64, f32)>,
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
@@ -314,35 +315,13 @@ pub(super) fn render_home_tab(
                             );
                             let hero_visible = ui.is_rect_visible(hero_card_rect);
                             if hero_visible {
-                                shapes::paint_rounded_clipped_shape_rotated(
+                                super::decor_system::paint_home_hero_decor(
                                     ui.painter(),
-                                    Rect::from_center_size(
-                                        pos2(
-                                            hero_card_rect.right() - 48.0,
-                                            hero_card_rect.top() + 24.0,
-                                        ),
-                                        Vec2::splat(168.0),
-                                    ),
-                                    M3eShapeKind::SoftBurst,
-                                    0.0,
                                     hero_card_rect,
                                     card_r,
-                                    unorm_tint(palette.primary, 0.14),
-                                );
-                                shapes::paint_rounded_clipped_shape_rotated(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        pos2(
-                                            hero_card_rect.left() + 62.0,
-                                            hero_card_rect.bottom() - 8.0,
-                                        ),
-                                        Vec2::splat(124.0),
-                                    ),
-                                    M3eShapeKind::Cookie9,
-                                    0.0,
-                                    hero_card_rect,
-                                    card_r,
-                                    unorm_tint(palette.on_primary_container, 0.05),
+                                    palette,
+                                    classic.appearance.m3e.block_decor_seed,
+                                    decor_morph,
                                 );
                             }
 

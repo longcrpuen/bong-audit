@@ -183,18 +183,75 @@ pub fn paint_resolved_block_decor(
     );
 }
 
+fn distinct_decor_shapes(rng0: &mut u64, rng1: &mut u64) -> [M3eShapeKind; 2] {
+    let idx0 = (splitmix_next(rng0) % OFFICIAL_M3E_SHAPES.len() as u64) as usize;
+    let raw_idx1 = (splitmix_next(rng1) % (OFFICIAL_M3E_SHAPES.len() - 1) as u64) as usize;
+    let idx1 = if raw_idx1 >= idx0 { raw_idx1 + 1 } else { raw_idx1 };
+    [OFFICIAL_M3E_SHAPES[idx0], OFFICIAL_M3E_SHAPES[idx1]]
+}
+
+fn resolve_home_hero_decor(card_rect: Rect, seed: u64) -> [ResolvedBlockDecor; 2] {
+    let mut top_rng = fnv1a_block_seed("home_hero_top_right", seed);
+    let mut bottom_rng = fnv1a_block_seed("home_hero_bottom_left", seed);
+    let [top, bottom] = distinct_decor_shapes(&mut top_rng, &mut bottom_rng);
+    [
+        (
+            top,
+            BlockDecorAnchor::TopRight,
+            card_rect.right_top() + vec2(-48.0, 24.0),
+            168.0,
+            top_rng,
+        ),
+        (
+            bottom,
+            BlockDecorAnchor::BottomLeft,
+            card_rect.left_bottom() + vec2(62.0, -8.0),
+            124.0,
+            bottom_rng,
+        ),
+    ]
+    .map(|(shape, anchor, center, size, mut rng)| ResolvedBlockDecor {
+        shape,
+        anchor,
+        rect: Rect::from_center_size(center, Vec2::splat(size)),
+        rotation_rad: (splitmix_f32(&mut rng) - 0.5) * 0.72,
+        alpha_scale: 1.0,
+    })
+}
+
+pub(super) fn paint_home_hero_decor(
+    painter: &Painter,
+    card_rect: Rect,
+    card_r: CornerRadius,
+    palette: &M3ePalette,
+    seed: u64,
+    decor_morph: Option<(u64, f32)>,
+) {
+    let current = resolve_home_hero_decor(card_rect, seed);
+    let previous = decor_morph
+        .filter(|&(prev_seed, t)| prev_seed != seed && t < 0.999)
+        .map(|(prev_seed, t)| (resolve_home_hero_decor(card_rect, prev_seed), t));
+    for (i, (ink, alpha)) in [(palette.primary, 0.14), (palette.on_primary_container, 0.05)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some((from, t)) = previous {
+            paint_morphed_block_decor(painter, card_rect, card_r, from[i], current[i], t, ink, alpha);
+        } else {
+            paint_resolved_block_decor(painter, card_rect, card_r, current[i], ink, alpha);
+        }
+    }
+}
+
 /// Resolves 2 distinct low-contrast geometric shapes inside the Playbar container,
 /// driven by the shared `block_decor_seed`. Zero sine waves.
 pub fn resolve_playbar_decor(bar_rect: Rect, seed: u64) -> [ResolvedBlockDecor; 2] {
     let h = bar_rect.height().max(48.0);
     let mut rng0 = fnv1a_block_seed("playbar_decor_0", seed);
     let mut rng1 = fnv1a_block_seed("playbar_decor_1", seed);
-    let idx0 = (splitmix_next(&mut rng0) % OFFICIAL_M3E_SHAPES.len() as u64) as usize;
-    let raw_idx1 = (splitmix_next(&mut rng1) % (OFFICIAL_M3E_SHAPES.len() - 1) as u64) as usize;
-    let idx1 = if raw_idx1 >= idx0 { raw_idx1 + 1 } else { raw_idx1 };
+    let [shape0, shape1] = distinct_decor_shapes(&mut rng0, &mut rng1);
 
-    let make = |rng: &mut u64, idx: usize, nx_min: f32, nx_max: f32| {
-        let shape = OFFICIAL_M3E_SHAPES[idx];
+    let make = |rng: &mut u64, shape, nx_min: f32, nx_max: f32| {
         let nx = nx_min + splitmix_f32(rng) * (nx_max - nx_min);
         let ny = 0.16 + splitmix_f32(rng) * 0.68;
         let dim = h * (0.95 + splitmix_f32(rng) * 0.40);
@@ -209,8 +266,8 @@ pub fn resolve_playbar_decor(bar_rect: Rect, seed: u64) -> [ResolvedBlockDecor; 
         }
     };
     [
-        make(&mut rng0, idx0, 0.10, 0.34),
-        make(&mut rng1, idx1, 0.66, 0.92),
+        make(&mut rng0, shape0, 0.10, 0.34),
+        make(&mut rng1, shape1, 0.66, 0.92),
     ]
 }
 
