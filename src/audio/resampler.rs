@@ -32,7 +32,8 @@ impl StereoResampler {
     pub fn new(src_rate: u32, src_channels: usize, dst_rate: u32) -> Self {
         let safe_src = src_rate.max(1);
         let safe_dst = dst_rate.max(1);
-        let (half, table) = build_kernel(safe_src, safe_dst);
+        let mut table = Vec::with_capacity(MAX_HALF_TAPS * TABLE_RES + 2);
+        let half = build_kernel(safe_src, safe_dst, &mut table);
         let mut history = Vec::with_capacity(half * 2 + 2048);
         history.resize(half, [0.0; 2]);
         Self {
@@ -59,10 +60,8 @@ impl StereoResampler {
         self.src_rate = safe_src;
         self.src_channels = src_channels;
         self.step = f64::from(safe_src) / f64::from(self.dst_rate);
-        if rate_changed {
-            let (half, table) = build_kernel(safe_src, self.dst_rate);
-            self.half = half;
-            self.table = table;
+        if rate_changed && safe_src != self.dst_rate {
+            self.half = build_kernel(safe_src, self.dst_rate, &mut self.table);
         }
         self.history.clear();
         self.history.resize(self.half, [0.0; 2]);
@@ -87,6 +86,39 @@ impl StereoResampler {
         let estimated_out = ((frames_in as f64) / self.step).ceil() as usize + 8;
         out.reserve(estimated_out * 2);
 
+        self.append_input(input);
+        while let Some(frame) = self.next_frame() {
+            out.extend_from_slice(&frame);
+        }
+        self.discard_consumed();
+    }
+
+    /// Reserves space for bounded callback input plus the retained sinc history.
+    pub fn reserve_streaming_input(&mut self, frames: usize) {
+        self.history
+            .reserve(frames + 2 * MAX_HALF_TAPS + DRAIN_THRESHOLD);
+    }
+
+    /// Appends stereo input after the previous batch has been pulled as far as possible.
+    pub fn push_stereo(&mut self, input: &[f32]) {
+        self.history.extend_from_slice(input.as_chunks::<2>().0);
+    }
+
+    /// Pulls at most one device chunk. Unread frames stay in the sinc history.
+    pub fn pull_stereo(&mut self, out: &mut [f32]) -> usize {
+        let mut written = 0;
+        for output in out.as_chunks_mut::<2>().0 {
+            let Some(frame) = self.next_frame() else {
+                break;
+            };
+            *output = frame;
+            written += 2;
+        }
+        self.discard_consumed();
+        written
+    }
+
+    fn append_input(&mut self, input: &[f32]) {
         match self.src_channels {
             1 => self.history.extend(input.iter().map(|&s| [s, s])),
             2 => self.history.extend_from_slice(input.as_chunks::<2>().0),
@@ -94,16 +126,22 @@ impl StereoResampler {
                 .history
                 .extend(input.chunks_exact(ch).map(downmix_to_stereo)),
         }
+    }
 
+    fn next_frame(&mut self) -> Option<[f32; 2]> {
         let safe_limit = (self.history.len() as f64) - (self.half as f64);
-        while self.pos < safe_limit {
-            let frame = self.interpolate_at(self.pos);
-            out.push(frame[0]);
-            out.push(frame[1]);
-            self.pos += self.step;
+        if self.pos >= safe_limit {
+            return None;
         }
+        let frame = self.interpolate_at(self.pos);
+        self.pos += self.step;
+        Some(frame)
+    }
 
-        let done = (self.pos.floor() as usize).saturating_sub(self.half);
+    fn discard_consumed(&mut self) {
+        let done = (self.pos.floor() as usize)
+            .saturating_sub(self.half)
+            .min(self.history.len());
         if done >= DRAIN_THRESHOLD {
             self.history.drain(..done);
             self.pos -= done as f64;
@@ -169,13 +207,13 @@ impl StereoResampler {
     }
 }
 
-fn build_kernel(src_rate: u32, dst_rate: u32) -> (usize, Vec<f32>) {
+fn build_kernel(src_rate: u32, dst_rate: u32, table: &mut Vec<f32>) -> usize {
     let ratio_scale = (f64::from(dst_rate) / f64::from(src_rate)).min(1.0);
     let cutoff = 0.95 * ratio_scale;
     let width = (BASE_HALF_TAPS / ratio_scale).min(MAX_HALF_TAPS as f64);
     let half = (width.ceil() as usize).clamp(BASE_HALF_TAPS as usize, MAX_HALF_TAPS);
     let table_len = (half * TABLE_RES) + 2;
-    let mut table = Vec::with_capacity(table_len);
+    table.clear();
 
     for i in 0..table_len {
         let x = (i as f64) / (TABLE_RES as f64);
@@ -195,7 +233,7 @@ fn build_kernel(src_rate: u32, dst_rate: u32) -> (usize, Vec<f32>) {
         table.push(val);
     }
 
-    (half, table)
+    half
 }
 
 fn process_passthrough(src_channels: usize, input: &[f32], out: &mut Vec<f32>) {
@@ -277,6 +315,34 @@ pub fn downmix_to_stereo(frame: &[f32]) -> [f32; 2] {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn bounded_stereo_pull_reuses_storage_after_rate_changes() {
+        let mut resampler = StereoResampler::new(48_000, 2, 192_000);
+        resampler.reserve_streaming_input(4096);
+        let storage = (resampler.table.as_ptr(), resampler.history.as_ptr());
+        let input: Vec<_> = (0..4096 * 2).map(|i| (i as f32 * 0.013).sin()).collect();
+        let mut out = [0.0; 400];
+        for rate in [12_000, 48_000, 384_000] {
+            resampler.reconfigure(rate, 2);
+            let mut reference = StereoResampler::new(rate, 2, 192_000);
+            let mut expected = Vec::new();
+            reference.process(&input, &mut expected);
+            resampler.push_stereo(&input);
+            for samples in expected.chunks(out.len()) {
+                assert_eq!(
+                    resampler.pull_stereo(&mut out[..samples.len()]),
+                    samples.len()
+                );
+                assert_eq!(&out[..samples.len()], samples);
+            }
+            assert_eq!(resampler.pull_stereo(&mut out), 0);
+            assert_eq!(
+                (resampler.table.as_ptr(), resampler.history.as_ptr()),
+                storage
+            );
+        }
+    }
 
     #[test]
     fn equal_rate_passthrough() {

@@ -2591,6 +2591,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
 
@@ -2714,6 +2715,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
@@ -2917,6 +2919,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let related = vec![Track {
@@ -3127,6 +3130,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let theme = BongTheme::from_appearance(
@@ -3299,6 +3303,7 @@ mod tests {
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let liked = HashSet::new();
@@ -3496,6 +3501,7 @@ mod tests {
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let liked = HashSet::new();
@@ -3870,6 +3876,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let related = vec![Track {
@@ -4094,6 +4101,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let liked = HashSet::new();

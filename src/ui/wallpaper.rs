@@ -74,7 +74,12 @@ impl WallpaperBackdrop {
 
 fn prebake_wallpaper_image(path: Option<&str>) -> (ColorImage, [u8; 3]) {
     if let Some(raw_path) = path.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(img) = image::open(raw_path) {
+        if let Ok(img) = image::ImageReader::open(raw_path)
+            .map_err(image::ImageError::from)
+            .and_then(|reader| {
+                bong::downloads::decode_image(reader, bong::downloads::WALLPAPER_DECODE_BYTES)
+            })
+        {
             let resized = img.resize(1280, 720, image::imageops::FilterType::Triangle);
             let mut rgba = resized.to_rgba8();
             let w = rgba.width() as usize;

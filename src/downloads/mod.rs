@@ -1321,7 +1321,7 @@ impl DownloadManager {
             let part_clone = part.clone();
             let target_clone = target.clone();
             let saved = tokio::task::spawn_blocking(move || -> Result<(), ()> {
-                if image::load_from_memory(&bytes).is_err() {
+                if decode_image_bytes(&bytes, COVER_DECODE_BYTES).is_err() {
                     return Err(());
                 }
                 let mut guard = PartFileGuard::new(part_clone.clone());
@@ -1491,9 +1491,54 @@ fn ext_from_mime_and_preset(mime_type: &str, preset: Option<&str>) -> &'static s
     }
 }
 
+pub const COVER_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+pub const WALLPAPER_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+
+pub fn decode_image(
+    mut reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
+    max_alloc: u64,
+) -> image::ImageResult<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode()
+}
+
+pub fn decode_image_bytes(bytes: &[u8], max_alloc: u64) -> image::ImageResult<image::DynamicImage> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    decode_image(reader, max_alloc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_decode_accepts_jpeg_and_png_and_rejects_oversized_png() {
+        let image = image::DynamicImage::new_rgb8(8, 4);
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, format).unwrap();
+            let decoded = decode_image_bytes(bytes.get_ref(), COVER_DECODE_BYTES).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (8, 4));
+            assert!(matches!(
+                decode_image_bytes(bytes.get_ref(), 16),
+                Err(image::ImageError::Limits(_))
+            ));
+        }
+
+        // PNG signature and valid IHDR for a 20,000 x 20,000 RGBA image.
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 78, 32, 0, 0, 78,
+            32, 8, 6, 0, 0, 0, 227, 112, 70, 57,
+        ];
+        assert!(matches!(
+            decode_image_bytes(&png, WALLPAPER_DECODE_BYTES),
+            Err(image::ImageError::Limits(_))
+        ));
+    }
 
     #[test]
     fn explorer_select_arg_quotes_path() {

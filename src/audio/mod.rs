@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use ringbuf::traits::Consumer;
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -45,6 +46,7 @@ const SHORT_TRACK_MAX_CROSSFADE_PCT: u64 = 40;
 const AUDIO_HOST_STACK_BYTES: usize = 256 * 1024;
 const PREFETCH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const RAPID_SKIP_WINDOW: Duration = Duration::from_millis(800);
+const DUPLICATE_CLICK_DEDUP_WINDOW: Duration = Duration::from_millis(500);
 /// Deck B ignores the active-fill yield guard once this close (plus crossfade) to the end.
 const PREFETCH_URGENT_LEAD_MS: u64 = 30_000;
 const OUTRO_SILENCE_HOLD: Duration = Duration::from_millis(400);
@@ -203,11 +205,21 @@ pub struct AudioState {
     pub generation_id: u64,
     pub confirmed_generation_id: u64,
     pub active_voices: usize,
+    pub active_stream_preset: Option<String>,
     pub last_error: Option<String>,
 }
 
 /// Alias for [`AudioState`] matching UI/telemetry snapshot terminology.
 pub type PlaybackSnapshot = AudioState;
+
+#[inline]
+fn session_stream_preset(session: &TrackStreamSession) -> Option<String> {
+    if session.stream_info.url.is_empty() {
+        None
+    } else {
+        session.stream_info.preset.clone()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransitionKind {
@@ -450,6 +462,7 @@ fn next_queued_track_id(st: &EngineMutableState) -> Option<u64> {
 
 struct PendingLoad {
     generation_id: u64,
+    track_id: u64,
     cancel: CancellationToken,
 }
 
@@ -572,6 +585,37 @@ impl EngineMutableState {
             .is_some_and(|t| now.saturating_duration_since(t) < RAPID_SKIP_WINDOW);
         self.last_switch_at = Some(now);
         within_window || had_pending_load
+    }
+
+    /// Returns `true` when a manual play request repeats the same `track_id` that is already
+    /// pending load or started within `DUPLICATE_CLICK_DEDUP_WINDOW` (< 500 ms).
+    fn is_duplicate_manual_play(
+        &self,
+        track_id: u64,
+        telemetry: &MixerTelemetry,
+        now: Instant,
+    ) -> bool {
+        if self.desired_paused {
+            return false;
+        }
+        if self
+            .pending_load
+            .as_ref()
+            .is_some_and(|p| p.track_id == track_id)
+        {
+            return true;
+        }
+        self.snapshot
+            .active_track
+            .as_ref()
+            .is_some_and(|t| t.id == track_id)
+            && self.idle_restored_track().is_none()
+            && self.recoverable_silent_track(telemetry).is_none()
+            && (self.active_load.as_ref().is_some_and(|l| {
+                now.saturating_duration_since(l.committed_at) < DUPLICATE_CLICK_DEDUP_WINDOW
+            }) || self.last_switch_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < DUPLICATE_CLICK_DEDUP_WINDOW
+            }))
     }
 
     /// `Some(track)` while the Player Bar shows a startup-restored track that never started playback
@@ -699,6 +743,7 @@ impl Drop for EngineInner {
                 load.cancel.cancel();
             }
             st.active_session = None;
+            st.snapshot.active_stream_preset = None;
         }
         if let Ok(mut tx_opt) = self.host_tx.lock() {
             if let Some(tx) = tx_opt.take() {
@@ -893,6 +938,7 @@ impl AudioEngine {
             generation_id: 0,
             confirmed_generation_id: 0,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: init_error,
         };
 
@@ -1062,6 +1108,10 @@ impl AudioEngine {
     /// Replaces the queue with `track` and transitions smoothly into it once ready.
     pub fn play_track_now(&self, track: Track) {
         if let Ok(mut st) = self.inner.state.lock() {
+            let _ = sync_state_from_telemetry(&self.inner, &mut st);
+            if st.is_duplicate_manual_play(track.id, &self.inner.telemetry, Instant::now()) {
+                return;
+            }
             st.snapshot.queue = Arc::from([track.clone()]);
             st.snapshot.queue_index = Some(0);
             st.pending_queue_index = None;
@@ -1076,6 +1126,18 @@ impl AudioEngine {
 
     /// Plays the track at `index` in the current queue; promotes armed or in-flight arming Deck B without restarting.
     pub fn play_queue_index(&self, index: usize) {
+        {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return;
+            };
+            let _ = sync_state_from_telemetry(&self.inner, &mut st);
+            let target_id = st.snapshot.queue.get(index).map(|t| t.id);
+            if target_id.is_some_and(|id| {
+                st.is_duplicate_manual_play(id, &self.inner.telemetry, Instant::now())
+            }) {
+                return;
+            }
+        }
         if try_trigger_prefetched_transition(&self.inner, index, false, None) {
             return;
         }
@@ -1224,6 +1286,7 @@ impl AudioEngine {
         let cancel = CancellationToken::new();
         st.pending_load = Some(PendingLoad {
             generation_id: new_gen,
+            track_id: target_track.id,
             cancel: cancel.clone(),
         });
         let has_outgoing_deck = st.active_load.is_some() && st.snapshot.active_track.is_some();
@@ -1728,6 +1791,7 @@ impl AudioEngine {
         st.snapshot.queue = Arc::from([track.clone()]);
         st.snapshot.queue_index = Some(0);
         st.snapshot.active_track = Some(track);
+        st.snapshot.active_stream_preset = None;
         drop(st);
         notify_ui(&self.inner);
     }
@@ -2010,6 +2074,7 @@ impl AudioEngine {
                     generation_id: 0,
                     confirmed_generation_id: 0,
                     active_voices: 0,
+                    active_stream_preset: None,
                     last_error: Some("audio state lock poisoned".to_string()),
                 };
             };
@@ -2057,6 +2122,7 @@ impl AudioEngine {
                 .is_some_and(|sess| sess.track_id != track.id)
             {
                 st.active_session = None;
+                st.snapshot.active_stream_preset = None;
             }
 
             let is_rapid_skip = if kind == TransitionKind::ManualSwitch {
@@ -2078,6 +2144,7 @@ impl AudioEngine {
             let cancel = CancellationToken::new();
             st.pending_load = Some(PendingLoad {
                 generation_id: new_gen,
+                track_id: track.id,
                 cancel: cancel.clone(),
             });
 
@@ -2099,6 +2166,7 @@ impl AudioEngine {
                 st.pending_queue_index = None;
                 st.snapshot.duration_ms = track.duration_ms;
                 st.snapshot.position_ms = seek_ms;
+                st.snapshot.active_stream_preset = None;
             } else {
                 st.snapshot.loading_track = None;
                 st.pending_queue_index = None;
@@ -2190,6 +2258,7 @@ impl AudioEngine {
                             st.snapshot.loading_track = None;
                             st.snapshot.is_buffering = false;
                             st.snapshot.is_playing = false;
+                            st.snapshot.active_stream_preset = None;
                             st.snapshot.last_error = Some(err_msg);
                             let prev = st.active_load.take();
                             if prev.is_some() {
@@ -2284,6 +2353,7 @@ impl AudioEngine {
                 st.pending_load = None;
             }
             st.transition_gate = TransitionGate::Idle;
+            st.snapshot.active_stream_preset = session_stream_preset(&session);
             st.active_session = Some(session);
             let prev = st.active_load.replace(ActiveMixerLoad {
                 generation_id: new_gen,
@@ -2511,6 +2581,7 @@ fn sync_state_from_telemetry(
                     st.snapshot.is_buffering = false;
                     if tel.active_voice_count == 0 {
                         st.snapshot.is_playing = false;
+                        st.snapshot.active_stream_preset = None;
                     }
                     should_notify_ui = true;
                 }
@@ -2570,6 +2641,7 @@ fn sync_state_from_telemetry(
             if let Some(done_load) = st.active_load.take() {
                 done_load.cancel.cancel();
             }
+            st.snapshot.active_stream_preset = None;
             should_notify_ui = true;
         }
     }
@@ -3288,6 +3360,7 @@ fn try_trigger_prefetched_transition(
         voice.generation_id = new_gen;
 
         let prev_cancel = st.active_load.take().map(|l| l.cancel);
+        st.snapshot.active_stream_preset = session_stream_preset(&session);
         st.active_session = Some(session);
         st.active_load = Some(ActiveMixerLoad {
             generation_id: new_gen,
@@ -3525,6 +3598,7 @@ fn monitor_tick(inner: &Arc<EngineInner>) {
                 if notify {
                     st.snapshot.is_playing = false;
                     st.snapshot.is_crossfading = false;
+                    st.snapshot.active_stream_preset = None;
                 }
                 if !st.snapshot.is_playing
                     && st.active_load.is_none()
@@ -4018,6 +4092,7 @@ impl AudioOutputBackend for CpalAudioBackend {
 
         let try_open = |cfg: &StreamConfig| -> Result<cpal::Stream, String> {
             let mut mixer = take_mixer_from_slot(mixer_slot)?;
+            mixer.prepare_sample_rate(device_rate);
             if mixer.active_voice_count() == 0 && mixer.sample_rate() != device_rate {
                 mixer.reconfigure_sample_rate(device_rate);
             }
@@ -4114,6 +4189,8 @@ impl AudioOutputBackend for CpalAudioBackend {
 fn run_audio_host_loop<B: AudioOutputBackend>(
     mut controller: AudioHostController<B>,
     host_rx: mpsc::Receiver<AudioHostCmd>,
+    mut retired_voices: HeapCons<Box<Voice>>,
+    eq: &eq::EqParams,
 ) {
     loop {
         let timeout = controller.next_timeout();
@@ -4135,6 +4212,8 @@ fn run_audio_host_loop<B: AudioOutputBackend>(
             }
         }
         controller.handle_poll_tick();
+        while retired_voices.try_pop().is_some() {}
+        eq.prepare_requested_rate();
     }
 }
 
@@ -4194,15 +4273,12 @@ fn spawn_persistent_audio_host(
         .name("bong-audio-host".to_string())
         .stack_size(AUDIO_HOST_STACK_BYTES)
         .spawn(move || {
+            let eq = Arc::clone(&dsp.eq);
             let sample_rate = CpalAudioBackend::probe_default_sample_rate();
             active_sample_rate.store(sample_rate.max(1), Ordering::Relaxed);
-            let mixer = MultiVoiceMixer::new_with_dsp(
-                sample_rate,
-                cmd_rx,
-                telemetry,
-                initial_volume,
-                dsp,
-            );
+            let mut mixer =
+                MultiVoiceMixer::new_with_dsp(sample_rate, cmd_rx, telemetry, initial_volume, dsp);
+            let retired_voices = mixer.take_retired_consumer();
             let mixer_slot = Arc::new(Mutex::new(Some(mixer)));
             let _ = init_tx.send(Ok(sample_rate));
 
@@ -4216,7 +4292,7 @@ fn spawn_persistent_audio_host(
                 instant_pause,
                 ui_wakeup,
             );
-            run_audio_host_loop(controller, host_rx);
+            run_audio_host_loop(controller, host_rx, retired_voices, &eq);
         });
 
     if let Err(err) = spawn_res {
@@ -4238,94 +4314,55 @@ fn spawn_persistent_audio_host(
     }
 }
 
+const STREAM_CHUNK_FRAMES: usize = 4096;
+const MIXER_CHUNK_FRAMES: usize = STREAM_CHUNK_FRAMES * 4;
+
 struct StreamResampleState {
-    resampler: Option<StereoResampler>,
+    resampler: StereoResampler,
     last_mixer_rate: u32,
     device_rate: u32,
     mixer_scratch: Vec<f32>,
-    resampled_scratch: Vec<f32>,
-    pending_stereo: Vec<f32>,
 }
 
 impl StreamResampleState {
     fn new(mixer_rate: u32, device_rate: u32) -> Self {
-        let safe_device_rate = device_rate.max(1);
-        let safe_mixer_rate = mixer_rate.max(1);
-        let resampler = (safe_device_rate != safe_mixer_rate)
-            .then(|| StereoResampler::new(safe_mixer_rate, 2, safe_device_rate));
-        let (mixer_scratch, resampled_scratch, pending_stereo) = if resampler.is_some() {
-            let src_cap = ((((4096_u64 * u64::from(safe_mixer_rate)) / u64::from(safe_device_rate))
-                .max(4096) as usize)
-                + 16)
-                .min(16_384)
-                * 2;
-            let out_cap = (4096 + 64) * 2;
-            (
-                vec![0.0_f32; src_cap],
-                Vec::with_capacity(out_cap),
-                Vec::with_capacity(out_cap),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
+        let mut resampler = StereoResampler::new(mixer_rate, 2, device_rate);
+        resampler.reserve_streaming_input(MIXER_CHUNK_FRAMES);
         Self {
             resampler,
-            last_mixer_rate: safe_mixer_rate,
-            device_rate: safe_device_rate,
-            mixer_scratch,
-            resampled_scratch,
-            pending_stereo,
+            last_mixer_rate: mixer_rate.max(1),
+            device_rate: device_rate.max(1),
+            mixer_scratch: vec![0.0; MIXER_CHUNK_FRAMES * 2],
         }
     }
 
-    fn render_stereo(
-        &mut self,
-        mixer: &mut MultiVoiceMixer,
-        needed_samples: usize,
-        stereo_scratch: &mut Vec<f32>,
-    ) {
-        if stereo_scratch.len() < needed_samples {
-            stereo_scratch.resize(needed_samples, 0.0_f32);
+    fn render_stereo(&mut self, mixer: &mut MultiVoiceMixer, mut out: &mut [f32]) {
+        let mixer_rate = mixer.sample_rate();
+        if mixer_rate != self.last_mixer_rate {
+            self.resampler.reconfigure(mixer_rate, 2);
+            self.last_mixer_rate = mixer_rate;
         }
-        mixer.drain_commands();
-        let mixer_rate = mixer.sample_rate().max(1);
         if mixer_rate == self.device_rate {
-            self.resampler = None;
-            self.pending_stereo.clear();
-            self.last_mixer_rate = mixer_rate;
-            mixer.process(&mut stereo_scratch[..needed_samples]);
+            mixer.process_block(out);
             return;
         }
-        if self.resampler.is_none() || self.last_mixer_rate != mixer_rate {
-            self.pending_stereo.clear();
-            self.resampler = Some(StereoResampler::new(mixer_rate, 2, self.device_rate));
-            self.last_mixer_rate = mixer_rate;
-        }
-        let Some(resampler) = self.resampler.as_mut() else {
-            mixer.process(&mut stereo_scratch[..needed_samples]);
-            return;
-        };
-        let ratio_pad = ((mixer_rate / self.device_rate) as usize).max(4) + 4;
-        while self.pending_stereo.len() < needed_samples {
-            let missing_frames = (needed_samples - self.pending_stereo.len()) / 2;
-            let src_frames = ((missing_frames as u64 * u64::from(mixer_rate))
-                / u64::from(self.device_rate))
-            .max(1) as usize
-                + ratio_pad;
-            let src_samples = src_frames * 2;
-            if self.mixer_scratch.len() < src_samples {
-                self.mixer_scratch.resize(src_samples, 0.0_f32);
+
+        while !out.is_empty() {
+            let written = self.resampler.pull_stereo(out);
+            out = &mut out[written..];
+            if out.is_empty() {
+                break;
             }
-            mixer.process(&mut self.mixer_scratch[..src_samples]);
-            resampler.process(
-                &self.mixer_scratch[..src_samples],
-                &mut self.resampled_scratch,
-            );
-            self.pending_stereo
-                .extend_from_slice(&self.resampled_scratch);
+            let ratio_pad = u64::from(mixer_rate / self.device_rate).max(4) + 4;
+            let src_frames = (((out.len() / 2) as u64 * u64::from(mixer_rate)
+                / u64::from(self.device_rate))
+            .max(1)
+                + ratio_pad)
+                .min(MIXER_CHUNK_FRAMES as u64) as usize;
+            let input = &mut self.mixer_scratch[..src_frames * 2];
+            mixer.process_block(input);
+            self.resampler.push_stereo(input);
         }
-        stereo_scratch[..needed_samples].copy_from_slice(&self.pending_stereo[..needed_samples]);
-        self.pending_stereo.drain(..needed_samples);
     }
 }
 
@@ -4345,7 +4382,7 @@ where
         .as_ref()
         .map_or(device_rate, MultiVoiceMixer::sample_rate);
     let mut resample_state = StreamResampleState::new(mixer_rate, device_rate);
-    let mut stereo_scratch = vec![0.0_f32; 4096 * 2];
+    let mut stereo_scratch = vec![0.0_f32; STREAM_CHUNK_FRAMES * 2];
 
     device
         .build_output_stream(
@@ -4355,39 +4392,29 @@ where
                     data.fill(T::EQUILIBRIUM);
                     return;
                 };
-                let frames = data.len() / channels;
-                let needed = frames * 2;
-                resample_state.render_stereo(mixer, needed, &mut stereo_scratch);
+                mixer.drain_commands();
+                for data in data.chunks_mut(STREAM_CHUNK_FRAMES * channels) {
+                    let needed = (data.len() / channels) * 2;
+                    resample_state.render_stereo(mixer, &mut stereo_scratch[..needed]);
 
-                match channels {
-                    2 => {
-                        for (dst, src) in data
-                            .as_chunks_mut::<2>()
-                            .0
-                            .iter_mut()
-                            .zip(stereo_scratch[..needed].as_chunks::<2>().0)
-                        {
-                            dst[0] = T::from_sample(src[0]);
-                            dst[1] = T::from_sample(src[1]);
+                    let stereo = stereo_scratch[..needed].as_chunks::<2>().0;
+                    match channels {
+                        2 => {
+                            for (dst, src) in data.as_chunks_mut::<2>().0.iter_mut().zip(stereo) {
+                                dst[0] = T::from_sample(src[0]);
+                                dst[1] = T::from_sample(src[1]);
+                            }
                         }
-                    }
-                    1 => {
-                        for (dst, src) in data
-                            .iter_mut()
-                            .zip(stereo_scratch[..needed].as_chunks::<2>().0)
-                        {
-                            *dst = T::from_sample((src[0] + src[1]) * 0.5);
+                        1 => {
+                            for (dst, src) in data.iter_mut().zip(stereo) {
+                                *dst = T::from_sample((src[0] + src[1]) * 0.5);
+                            }
                         }
-                    }
-                    ch => {
-                        for (dst, src) in data
-                            .chunks_exact_mut(ch)
-                            .zip(stereo_scratch[..needed].as_chunks::<2>().0)
-                        {
-                            dst[0] = T::from_sample(src[0]);
-                            dst[1] = T::from_sample(src[1]);
-                            for extra in &mut dst[2..] {
-                                *extra = T::EQUILIBRIUM;
+                        ch => {
+                            for (dst, src) in data.chunks_exact_mut(ch).zip(stereo) {
+                                dst[0] = T::from_sample(src[0]);
+                                dst[1] = T::from_sample(src[1]);
+                                dst[2..].fill(T::EQUILIBRIUM);
                             }
                         }
                     }
@@ -6699,20 +6726,34 @@ mod tests {
 
         // Hot-swapped onto a 44.1 kHz output device while mixer runs at 48 kHz.
         let mut resample_state = StreamResampleState::new(48_000, 44_100);
-        let mut stereo_scratch = Vec::new();
+        let mut stereo_scratch = vec![0.0; 441 * 2];
+        mixer.drain_commands();
 
         for _ in 0..10 {
-            resample_state.render_stereo(
-                &mut mixer,
-                441 * 2, // 10 ms at 44.1 kHz
-                &mut stereo_scratch,
-            );
-            assert_eq!(stereo_scratch.len(), 441 * 2);
+            resample_state.render_stereo(&mut mixer, &mut stereo_scratch);
         }
         let rms: f32 = (stereo_scratch.iter().map(|s| s * s).sum::<f32>()
             / (stereo_scratch.len() as f32))
             .sqrt();
         assert!(rms > 0.25 && rms < 0.45, "unexpected resampled RMS: {rms}");
+    }
+
+    #[test]
+    fn burst_render_keeps_scratch_storage_across_rate_changes() {
+        let (_, rx) = HeapRb::new(8).split();
+        let mut mixer = MultiVoiceMixer::new(192_000, rx, Arc::new(MixerTelemetry::new()), 1.0);
+        let mut state = StreamResampleState::new(192_000, 192_000);
+        let scratch_storage = state.mixer_scratch.as_ptr();
+        let mut burst = vec![f32::NAN; STREAM_CHUNK_FRAMES * 2 * 5];
+        for rate in [192_000, 8_000, 44_100, 192_000] {
+            mixer.prepare_sample_rate(rate);
+            mixer.reconfigure_sample_rate(rate);
+            for chunk in burst.chunks_mut(STREAM_CHUNK_FRAMES * 2) {
+                state.render_stereo(&mut mixer, chunk);
+            }
+            assert_eq!(state.mixer_scratch.as_ptr(), scratch_storage);
+            assert!(burst.iter().all(|&sample| sample == 0.0));
+        }
     }
 
     #[test]
@@ -6747,7 +6788,7 @@ mod tests {
         let tel = Arc::new(MixerTelemetry::new());
         let mut mixer = MultiVoiceMixer::new(48_000, cmd_rx, tel, 1.0);
         let mut resample_state = StreamResampleState::new(48_000, 44_100);
-        assert!(resample_state.resampler.is_some());
+        assert_ne!(resample_state.last_mixer_rate, resample_state.device_rate);
 
         let rb = HeapRb::<f32>::new(1024);
         let (mut prod, cons) = rb.split();
@@ -6758,12 +6799,10 @@ mod tests {
         );
         assert!(cmd_tx.try_push(MixerCmd::AddVoice { voice, fade_in_ms: 0 }).is_ok());
 
-        let mut scratch = Vec::new();
-        resample_state.render_stereo(&mut mixer, 256, &mut scratch);
-        assert!(
-            resample_state.resampler.is_none(),
-            "native 44.1kHz voice on 44.1kHz device must bypass resampler cleanly"
-        );
+        let mut scratch = [0.0; 256];
+        mixer.drain_commands();
+        resample_state.render_stereo(&mut mixer, &mut scratch);
+        assert_eq!(resample_state.last_mixer_rate, resample_state.device_rate);
         assert_eq!(mixer.sample_rate(), 44_100);
     }
 
@@ -8341,5 +8380,311 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_manual_play_within_dedup_window_is_ignored_while_pending_and_after_commit() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let wav = Arc::new(make_test_wav_48k(0, 48_000 * 2, 440.0));
+            let gate_open = Arc::new(AtomicBool::new(false));
+            let gate_notify = Arc::new(tokio::sync::Notify::new());
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav_c = Arc::clone(&wav);
+            let gate_open_c = Arc::clone(&gate_open);
+            let gate_notify_c = Arc::clone(&gate_notify);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav_c = Arc::clone(&wav_c);
+                    let gate_open_c = Arc::clone(&gate_open_c);
+                    let gate_notify_c = Arc::clone(&gate_notify_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/track_1") {
+                                while !gate_open_c.load(Ordering::Acquire) {
+                                    gate_notify_c.notified().await;
+                                }
+                                let body = format!(r#"{{"url":"http://{addr}/media/1.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/1.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+
+            let track1 = Track {
+                id: 1,
+                title: "Dedup Track".into(),
+                artist: "Bông".into(),
+                duration_ms: 2_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: "https://soundcloud.com/bong/1".into(),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_1"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            engine.play_track_now(track1.clone());
+            let (pending_cancel, switch_t0) = {
+                let st = engine.inner.state.lock().expect("state lock");
+                let pending = st.pending_load.as_ref().expect("track 1 pending");
+                assert_eq!((pending.generation_id, pending.track_id), (1, 1));
+                (pending.cancel.clone(), st.last_switch_at.expect("switch_at"))
+            };
+
+            // Duplicate play_track_now & play_queue_index while pending must be ignored cleanly.
+            engine.play_track_now(track1.clone());
+            engine.play_queue_index(0);
+            {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 1);
+                assert_eq!(st.snapshot.generation_id, 1);
+                assert!(!pending_cancel.is_cancelled());
+                assert_eq!(st.last_switch_at, Some(switch_t0));
+            }
+
+            // Commit Track 1 and verify duplicate click right after commit is also ignored.
+            gate_open.store(true, Ordering::Release);
+            gate_notify.notify_waiters();
+            let mut committed = false;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if !snap.is_buffering && snap.confirmed_generation_id == 1 && snap.active_voices == 1 {
+                    committed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(committed, "track 1 failed to commit");
+
+            let switch_t1 = Instant::now();
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                if let Some(load) = st.active_load.as_mut() {
+                    load.committed_at = switch_t1;
+                }
+                st.last_switch_at = Some(switch_t1);
+            }
+
+            engine.play_track_now(track1.clone());
+            engine.play_queue_index(0);
+            {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 1);
+                assert!(st.pending_load.is_none());
+                assert_eq!(st.last_switch_at, Some(switch_t1));
+            }
+
+            // Failed / silent track retry must NEVER be blocked by duplicate-click dedup.
+            send_mixer_cmd(&engine.inner.cmd_tx, MixerCmd::StopAll { fade_out_ms: 0 });
+            for _ in 0..40 {
+                if engine.snapshot().active_voices == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                st.snapshot.last_error = Some("stream failed".into());
+            }
+            engine.play_track_now(track1);
+            assert_eq!(engine.inner.state.lock().expect("state lock").next_generation, 2);
+
+            srv_cancel.cancel();
+        });
+    }
+
+    #[test]
+    fn rapid_skip_across_different_tracks_still_advances_generation_and_marks_rapid_skip() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let addr = listener.local_addr().expect("local addr");
+            let wav3 = Arc::new(make_test_wav_48k(0, 48_000 * 2, 520.0));
+            let srv_cancel = CancellationToken::new();
+            let srv_cancel_bg = srv_cancel.clone();
+            let wav3_c = Arc::clone(&wav3);
+
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = srv_cancel_bg.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    let wav3_c = Arc::clone(&wav3_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/api/track_1") || path.starts_with("/api/track_2") {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                break;
+                            } else if path.starts_with("/api/track_3") {
+                                let body = format!(r#"{{"url":"http://{addr}/media/3.wav"}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if path.starts_with("/media/3.wav") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                                    wav3_c.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&wav3_c).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let db = Db::open_in_memory().expect("in-memory db");
+            db.set_cached_client_id("ValidCachedClientIdToken1234567890")
+                .expect("seed client_id");
+            let sc = ScClient::new(db.clone()).expect("sc");
+            let engine = AudioEngine::new_headless_for_test(sc, db, rt.handle().clone(), 48_000);
+
+            let make_track = |id: u64| Track {
+                id,
+                title: format!("Track {id}"),
+                artist: "Bông".into(),
+                duration_ms: 2_000,
+                artwork_url: None,
+                waveform_url: None,
+                permalink_url: format!("https://soundcloud.com/bong/{id}"),
+                transcodings: vec![Transcoding {
+                    url: format!("http://{addr}/api/track_{id}"),
+                    protocol: StreamProtocol::Progressive,
+                    mime_type: "audio/wav".into(),
+                    quality: "sq".into(),
+                    snipped: false,
+                    preset: None,
+                }],
+            };
+
+            let t1 = make_track(1);
+            let t2 = make_track(2);
+            let t3 = make_track(3);
+
+            engine.play_track_now(t1.clone());
+            let cancel1 = engine
+                .inner
+                .state
+                .lock()
+                .expect("state lock")
+                .pending_load
+                .as_ref()
+                .expect("t1 pending")
+                .cancel
+                .clone();
+
+            // Rapid skip to a different track via play_track_now (< 800 ms) must advance gen & cancel t1.
+            engine.play_track_now(t2);
+            assert!(cancel1.is_cancelled());
+            let cancel2 = {
+                let st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 2);
+                let p = st.pending_load.as_ref().expect("t2 pending");
+                assert_eq!((p.generation_id, p.track_id), (2, 2));
+                p.cancel.clone()
+            };
+
+            // Rapid skip via play_queue_index across different track_ids must advance gen & mark rapid_skip.
+            engine.enqueue(t1);
+            engine.enqueue(t3);
+            engine.play_queue_index(1);
+            assert!(cancel2.is_cancelled());
+            {
+                let mut st = engine.inner.state.lock().expect("state lock");
+                assert_eq!(st.next_generation, 3);
+                assert!(st.detect_and_mark_manual_switch(false));
+            }
+            engine.play_queue_index(2);
+
+            let mut played_3 = false;
+            for _ in 0..80 {
+                let snap = engine.snapshot();
+                if snap.active_track.as_ref().map(|t| t.id) == Some(3) && !snap.is_buffering {
+                    played_3 = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(played_3, "rapid-skip to track 3 did not finish loading");
+
+            srv_cancel.cancel();
+        });
     }
 }

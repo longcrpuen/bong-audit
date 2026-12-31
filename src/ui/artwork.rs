@@ -24,6 +24,7 @@ pub const SMALL_UNUSED: Duration = Duration::from_secs(60);
 /// On-disk thumbnail cache cap, trimmed oldest-first at startup.
 pub const DISK_BUDGET: u64 = 64 * 1024 * 1024;
 const DISK_MAX_FILE: usize = 256 * 1024;
+static DISK_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -933,8 +934,13 @@ async fn fetch_and_decode(
         let decoded = decode_square(&bytes);
         if decoded.is_some() && bytes.len() <= DISK_MAX_FILE {
             if let Some(file) = cache_file {
-                let tmp = file.with_extension("tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+                let pid = std::process::id();
+                let id = DISK_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+                let tmp = file.with_extension(format!("{pid}.{id}.tmp"));
+                if std::fs::write(&tmp, &bytes)
+                    .and_then(|()| std::fs::rename(&tmp, &file))
+                    .is_err()
+                {
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
@@ -948,7 +954,8 @@ async fn fetch_and_decode(
 }
 
 fn decode_square(bytes: &[u8]) -> Option<ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img =
+        bong::downloads::decode_image_bytes(bytes, bong::downloads::COVER_DECODE_BYTES).ok()?;
     let rgba = if img.width() == ARTWORK_DIM && img.height() == ARTWORK_DIM {
         img.into_rgba8()
     } else {

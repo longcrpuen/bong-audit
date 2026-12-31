@@ -16,7 +16,7 @@ pub const COAST: f32 = 0.25;
 const SPEED_WINDOW: f64 = 0.15;
 
 /// How far a touchpad's pixel delta scrolls, in points (`MAGIC_SCROLL_FACTOR`).
-pub const TOUCHPAD_SCALE: f32 = 2.5;
+pub const TOUCHPAD_SCALE: f32 = 1.5;
 /// The fastest a lift-off can coast at, points per second: a hard flick, 6000 touchpad
 /// units a second.
 const MAX_SPEED: f32 = 6000.0 * TOUCHPAD_SCALE;
@@ -384,6 +384,7 @@ mod tests {
 
     #[test]
     fn touchpad_swipe_scales_and_coasts_on_end() {
+        assert!(std::hint::black_box(TOUCHPAD_SCALE) <= 1.6);
         let mut g = kinetic_glide();
         let mut t = 0.016_f64;
 
@@ -393,7 +394,7 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert!(matches!(
             evs[0],
-            Event::MouseWheel { delta, .. } if (delta.y + 25.0).abs() < 1e-4
+            Event::MouseWheel { delta, .. } if (delta.y + 15.0).abs() < 1e-4
         ));
 
         t += 0.016;

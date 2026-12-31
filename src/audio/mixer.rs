@@ -2,8 +2,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
-use ringbuf::HeapCons;
-use ringbuf::traits::{Consumer, Observer};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::audio::eq::{Eq, EqParams};
 use crate::audio::limiter::Limiter;
@@ -1890,7 +1890,7 @@ impl MixerTelemetry {
 /// Incoming voice held while Deck A stays at unity gain (either awaiting first PCM frames
 /// on Hold-Until-Ready or counting down a `0..=450 ms` Auto DJ kick-onset phase alignment hold).
 struct PendingCrossfade {
-    voice: Voice,
+    voice: Box<Voice>,
     fade_frames: u64,
     style: CrossfadeStyle,
     align_delay_frames: u64,
@@ -1952,6 +1952,9 @@ impl DspParams {
     }
 }
 
+const MAX_ACTIVE_VOICES: usize = 16;
+const RETIRED_VOICE_CAPACITY: usize = 256;
+
 /// Lock-free multi-voice audio mixer executing on the `cpal` callback thread.
 pub struct MultiVoiceMixer {
     sample_rate: u32,
@@ -1959,7 +1962,11 @@ pub struct MultiVoiceMixer {
     auto_dj: AutoDjAdaptiveState,
     cmd_rx: HeapCons<MixerCmd>,
     telemetry: Arc<MixerTelemetry>,
-    voices: Vec<Voice>,
+    // Keep the command's allocation intact until the control thread can free it.
+    #[allow(clippy::vec_box)]
+    voices: Vec<Box<Voice>>,
+    retired_voices: HeapProd<Box<Voice>>,
+    retired_consumer: Option<HeapCons<Box<Voice>>>,
     pending_crossfade: Option<PendingCrossfade>,
     dsp: Arc<DspParams>,
     eq: Eq,
@@ -2020,13 +2027,16 @@ impl MultiVoiceMixer {
         let loudness = DynamicLoudness::new(Arc::clone(&dsp.loudness), rate);
         let late_night = LateNight::new(Arc::clone(&dsp.late_night), rate);
         let limiter = Limiter::new(Arc::clone(&dsp.limiter_on), rate, 2);
+        let (retired_voices, retired_consumer) = HeapRb::new(RETIRED_VOICE_CAPACITY).split();
         Self {
             sample_rate: rate,
             lr4_coeffs: Lr4Coeffs::new(rate, f64::from(AUTO_DJ_CROSSOVER_HZ)),
             auto_dj: AutoDjAdaptiveState::new(rate),
             cmd_rx,
             telemetry,
-            voices: Vec::with_capacity(6),
+            voices: Vec::with_capacity(MAX_ACTIVE_VOICES),
+            retired_voices,
+            retired_consumer: Some(retired_consumer),
             pending_crossfade: None,
             dsp,
             eq,
@@ -2070,6 +2080,10 @@ impl MultiVoiceMixer {
         self.voices.len()
     }
 
+    pub fn prepare_sample_rate(&self, rate: u32) {
+        self.dsp.eq.prepare_rate(rate);
+    }
+
     /// Reconfigures the mixer's internal sample rate and rate-dependent DSP constants.
     pub fn reconfigure_sample_rate(&mut self, new_rate: u32) {
         let rate = new_rate.max(1);
@@ -2084,10 +2098,10 @@ impl MultiVoiceMixer {
         self.resume_step = Self::ramp_step(rate, RESUME_FADE_MS.max(PAUSE_FADE_FLOOR_MS));
         self.instant_step = Self::ramp_step(rate, INSTANT_FADE_MS.max(1));
         self.volume_slew_step = 1.0 / slew_frames;
-        self.eq = Eq::new(Arc::clone(&self.dsp.eq), rate, 2);
-        self.loudness = DynamicLoudness::new(Arc::clone(&self.dsp.loudness), rate);
-        self.late_night = LateNight::new(Arc::clone(&self.dsp.late_night), rate);
-        self.limiter = Limiter::new(Arc::clone(&self.dsp.limiter_on), rate, 2);
+        self.eq.reconfigure_sample_rate(rate);
+        self.loudness.reconfigure_sample_rate(rate);
+        self.late_night.reconfigure_sample_rate(rate);
+        self.limiter.reconfigure_sample_rate(rate);
         if self.preroll_silence_frames > 0 {
             self.preroll_silence_frames = self.ms_to_frames(PREROLL_SILENCE_MS) as u32;
         }
@@ -2100,8 +2114,7 @@ impl MultiVoiceMixer {
         self.pause_gain = 0.0;
         self.preroll_silence_frames = 0;
         self.cold_reopen_armed = false;
-        self.voices
-            .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+        self.retain_voices(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
         self.promote_pending_while_paused();
         self.eq.reset_state();
         self.loudness.reset_state();
@@ -2170,19 +2183,64 @@ impl MultiVoiceMixer {
             })
     }
 
-    #[inline]
-    fn push_voice(&mut self, voice: Voice) {
-        self.last_committed_generation_id = self
-            .last_committed_generation_id
-            .max(voice.generation_id);
+    pub fn take_retired_consumer(&mut self) -> HeapCons<Box<Voice>> {
+        self.retired_consumer
+            .take()
+            .expect("retirement consumer already taken")
+    }
+
+    fn retire_voice(&mut self, voice: Box<Voice>) {
+        // Command admission reserves one retirement slot per owned voice.
+        let result = self.retired_voices.try_push(voice);
+        debug_assert!(
+            result.is_ok(),
+            "voice retirement exceeded its reserved slots"
+        );
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Some(pending) = self.pending_crossfade.take() {
+            self.retire_voice(pending.voice);
+        }
+    }
+
+    fn retain_voices(&mut self, mut keep: impl FnMut(&Voice) -> bool) {
+        let mut index = 0;
+        while index < self.voices.len() {
+            if keep(&self.voices[index]) {
+                index += 1;
+            } else {
+                let retired = self.voices.remove(index);
+                self.retire_voice(retired);
+            }
+        }
+    }
+
+    fn push_voice(&mut self, voice: Box<Voice>) {
+        if self.voices.len() == MAX_ACTIVE_VOICES {
+            let index = self
+                .voices
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| {
+                    (
+                        !matches!(v.fade, VoiceFadeState::FadeOut { .. }),
+                        v.generation_id,
+                    )
+                })
+                .map_or(0, |(index, _)| index);
+            let retired = self.voices.remove(index);
+            self.retire_voice(retired);
+        }
+        self.last_committed_generation_id =
+            self.last_committed_generation_id.max(voice.generation_id);
         self.voices.push(voice);
     }
 
     /// Arms a perceptual cold-start fade-in and silent DAC wake-up pre-roll when reopening a
     /// closed output stream, settling EQ off-callback and resetting DSP delay states to `0.0`.
     pub fn arm_cold_start_fade(&mut self) {
-        self.voices
-            .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+        self.retain_voices(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
         self.promote_pending_while_paused();
         let cold_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
         for v in &mut self.voices {
@@ -2203,10 +2261,10 @@ impl MultiVoiceMixer {
             return;
         };
         if pending.voice.generation_id < self.latest_generation_id {
+            self.retire_voice(pending.voice);
             return;
         }
-        self.voices
-            .retain(|v| v.generation_id == pending.voice.generation_id);
+        self.retain_voices(|v| v.generation_id == pending.voice.generation_id);
         let cold_start = self.ms_to_frames(COLD_START_FADE_MS).max(1);
         pending.voice.begin_cold_start_fade_in(cold_start);
         self.push_voice(pending.voice);
@@ -2302,7 +2360,7 @@ impl MultiVoiceMixer {
         audible_outgoing > 1 || any_fading
     }
 
-    fn commit_stacked_equal_power(&mut self, mut voice: Voice, fade_frames: u64) {
+    fn commit_stacked_equal_power(&mut self, mut voice: Box<Voice>, fade_frames: u64) {
         let rapid_cap_frames = self
             .ms_to_frames(RAPID_SKIP_CROSSFADE_MS)
             .max(self.ms_to_frames(MICRO_RAMP_MS))
@@ -2336,7 +2394,7 @@ impl MultiVoiceMixer {
 
     fn commit_auto_mix(
         &mut self,
-        mut voice: Voice,
+        mut voice: Box<Voice>,
         fade_frames: u64,
         style: CrossfadeStyle,
         beat_center_x: Option<f32>,
@@ -2370,6 +2428,7 @@ impl MultiVoiceMixer {
             return;
         };
         if pending.voice.generation_id < self.latest_generation_id {
+            self.retire_voice(pending.voice);
             return;
         }
         if !self.has_audible_outgoing_for(pending.voice.generation_id) {
@@ -2456,24 +2515,31 @@ impl MultiVoiceMixer {
     pub fn drain_commands(&mut self) {
         self.target_volume = volume_to_gain(self.dsp.master_volume());
         self.instant_pause = self.dsp.instant_pause();
-        while let Some(cmd) = self.cmd_rx.try_pop() {
+        // Leave enough space to retire every live voice, even if the host is stalled.
+        while self.retired_voices.vacant_len()
+            > self.voices.len() + usize::from(self.pending_crossfade.is_some())
+        {
+            let Some(cmd) = self.cmd_rx.try_pop() else {
+                break;
+            };
             match cmd {
                 MixerCmd::AddVoice {
                     mut voice,
                     fade_in_ms,
                 } => {
                     if voice.generation_id < self.latest_generation_id {
+                        self.retire_voice(voice);
                         continue;
                     }
-                    self.pending_crossfade = None;
+                    self.cancel_pending();
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
                     if voice.sample_rate > 0 && voice.sample_rate != self.sample_rate {
-                        self.voices.clear();
+                        self.retain_voices(|_| false);
                         self.reconfigure_sample_rate(voice.sample_rate);
                     }
                     let fade_frames = self.ms_to_frames(fade_in_ms);
                     voice.begin_fade_in(fade_frames);
-                    self.push_voice(*voice);
+                    self.push_voice(voice);
                 }
                 MixerCmd::BeginFadeOutOthers {
                     keep_generation,
@@ -2485,7 +2551,7 @@ impl MultiVoiceMixer {
                         .as_ref()
                         .is_some_and(|p| p.voice.generation_id != keep_generation)
                     {
-                        self.pending_crossfade = None;
+                        self.cancel_pending();
                     }
                     let fade_frames = self.ms_to_frames(fade_out_ms);
                     for v in &mut self.voices {
@@ -2499,15 +2565,16 @@ impl MultiVoiceMixer {
                     crossfade_ms,
                 } => {
                     if voice.generation_id < self.latest_generation_id {
+                        self.retire_voice(voice);
                         continue;
                     }
-                    self.pending_crossfade = None;
+                    self.cancel_pending();
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
 
                     let rate_mismatch =
                         voice.sample_rate > 0 && voice.sample_rate != self.sample_rate;
                     if rate_mismatch {
-                        self.voices.clear();
+                        self.retain_voices(|_| false);
                         self.reconfigure_sample_rate(voice.sample_rate);
                     }
 
@@ -2519,7 +2586,7 @@ impl MultiVoiceMixer {
                         }
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
-                        self.push_voice(*voice);
+                        self.push_voice(voice);
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let clamped_ms = crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS);
                         let fade_frames = self.ms_to_frames(clamped_ms).max(1);
@@ -2527,14 +2594,14 @@ impl MultiVoiceMixer {
                             || voice.eof.load(Ordering::Acquire);
                         if !has_pcm {
                             self.pending_crossfade = Some(PendingCrossfade {
-                                voice: *voice,
+                                voice,
                                 fade_frames,
                                 style: CrossfadeStyle::Smooth,
                                 align_delay_frames: 0,
                                 align_computed: false,
                             });
                         } else {
-                            self.commit_auto_mix(*voice, fade_frames, CrossfadeStyle::Smooth, None);
+                            self.commit_auto_mix(voice, fade_frames, CrossfadeStyle::Smooth, None);
                         }
                     } else {
                         for v in &mut self.voices {
@@ -2544,7 +2611,7 @@ impl MultiVoiceMixer {
                         }
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
-                        self.push_voice(*voice);
+                        self.push_voice(voice);
                         if self.cold_reopen_armed
                             || (!self.paused_target && self.can_snap_pause_gain_for_cold_start())
                         {
@@ -2560,15 +2627,16 @@ impl MultiVoiceMixer {
                     loudness_match: _,
                 } => {
                     if voice.generation_id < self.latest_generation_id {
+                        self.retire_voice(voice);
                         continue;
                     }
-                    self.pending_crossfade = None;
+                    self.cancel_pending();
                     self.latest_generation_id = self.latest_generation_id.max(voice.generation_id);
 
                     let rate_mismatch =
                         voice.sample_rate > 0 && voice.sample_rate != self.sample_rate;
                     if rate_mismatch {
-                        self.voices.clear();
+                        self.retain_voices(|_| false);
                         self.reconfigure_sample_rate(voice.sample_rate);
                     }
 
@@ -2580,7 +2648,7 @@ impl MultiVoiceMixer {
                         }
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
-                        self.push_voice(*voice);
+                        self.push_voice(voice);
                     } else if self.has_audible_outgoing_for(voice.generation_id) {
                         let clamped_ms = crossfade_ms.clamp(MICRO_RAMP_MS, MAX_CROSSFADE_MS);
                         let fade_frames = self.ms_to_frames(clamped_ms).max(1);
@@ -2589,30 +2657,30 @@ impl MultiVoiceMixer {
                         if !has_buffered_pcm && !is_eof {
                             // Hold-Until-Ready: keep Deck A at unity gain until Deck B has PCM.
                             self.pending_crossfade = Some(PendingCrossfade {
-                                voice: *voice,
+                                voice,
                                 fade_frames,
                                 style,
                                 align_delay_frames: 0,
                                 align_computed: false,
                             });
                         } else if !has_buffered_pcm && is_eof {
-                            self.commit_auto_mix(*voice, fade_frames, CrossfadeStyle::Smooth, None);
+                            self.commit_auto_mix(voice, fade_frames, CrossfadeStyle::Smooth, None);
                         } else if style == CrossfadeStyle::AutoDj && clamped_ms > MICRO_RAMP_MS {
                             let (align_delay, beat_center_x) =
                                 self.compute_auto_dj_align_delay(&voice, fade_frames);
                             if align_delay > 0 {
                                 self.pending_crossfade = Some(PendingCrossfade {
-                                    voice: *voice,
+                                    voice,
                                     fade_frames,
                                     style,
                                     align_delay_frames: align_delay,
                                     align_computed: true,
                                 });
                             } else {
-                                self.commit_auto_mix(*voice, fade_frames, style, beat_center_x);
+                                self.commit_auto_mix(voice, fade_frames, style, beat_center_x);
                             }
                         } else {
-                            self.commit_auto_mix(*voice, fade_frames, style, None);
+                            self.commit_auto_mix(voice, fade_frames, style, None);
                         }
                     } else {
                         for v in &mut self.voices {
@@ -2622,7 +2690,7 @@ impl MultiVoiceMixer {
                         }
                         let cold_start_frames = self.ms_to_frames(COLD_START_FADE_MS).max(1);
                         voice.begin_cold_start_fade_in(cold_start_frames);
-                        self.push_voice(*voice);
+                        self.push_voice(voice);
                         if self.cold_reopen_armed
                             || (!self.paused_target && self.can_snap_pause_gain_for_cold_start())
                         {
@@ -2650,7 +2718,7 @@ impl MultiVoiceMixer {
                     self.target_volume = volume_to_gain(vol);
                 }
                 MixerCmd::StopAll { fade_out_ms } => {
-                    self.pending_crossfade = None;
+                    self.cancel_pending();
                     let fade_frames = self.ms_to_frames(fade_out_ms);
                     for v in &mut self.voices {
                         v.begin_fade_out(fade_frames);
@@ -2660,10 +2728,18 @@ impl MultiVoiceMixer {
         }
     }
 
-    /// Renders interleaved stereo `f32` samples into `out`, draining queued commands first.
+    /// Renders stereo on a non-real-time caller and reclaims voices locally if
+    /// a separate control thread has not taken the retirement consumer.
     pub fn process(&mut self, out: &mut [f32]) {
         self.drain_commands();
+        self.process_block(out);
+        if let Some(retired) = &mut self.retired_consumer {
+            while retired.try_pop().is_some() {}
+        }
+    }
 
+    /// Renders a block at the rate established by the callback's command drain.
+    pub fn process_block(&mut self, out: &mut [f32]) {
         for frame in out.as_chunks_mut::<2>().0 {
             if (self.current_volume - self.target_volume).abs() <= self.volume_slew_step {
                 self.current_volume = self.target_volume;
@@ -2676,8 +2752,7 @@ impl MultiVoiceMixer {
             if self.paused_target && self.pause_gain <= 0.0 {
                 // While fully paused (0.0 master gain), drop any fading-out voices immediately
                 // and promote any pending voice so skipping/seeking into pause never strands it.
-                self.voices
-                    .retain(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
+                self.retain_voices(|v| !matches!(v.fade, VoiceFadeState::FadeOut { .. }));
                 self.promote_pending_while_paused();
                 self.push_rms_frame(0.0, 0.0);
                 let eq_out = [self.eq.process(0.0, 0), self.eq.process(0.0, 1)];
@@ -2788,7 +2863,8 @@ impl MultiVoiceMixer {
                 if keep {
                     idx += 1;
                 } else {
-                    self.voices.swap_remove(idx);
+                    let retired = self.voices.swap_remove(idx);
+                    self.retire_voice(retired);
                 }
             }
 
@@ -3095,7 +3171,7 @@ mod tests {
         }
         assert!(mixer.auto_dj.current_window().0 < 0.01);
         mixer.commit_auto_mix(
-            *make_dc_voice(2, 1, 0.6),
+            make_dc_voice(2, 1, 0.6),
             u64::from(rate),
             CrossfadeStyle::AutoDj,
             None,
@@ -5098,6 +5174,44 @@ mod tests {
     }
 
     #[test]
+    fn rapid_voice_pushes_bound_storage_and_defer_retirement() {
+        let (mut commands, rx) = HeapRb::new(RETIRED_VOICE_CAPACITY * 2).split();
+        let mut mixer = MultiVoiceMixer::new(48_000, rx, Arc::new(MixerTelemetry::new()), 1.0);
+        let mut retired = mixer.take_retired_consumer();
+        let storage = mixer.voices.as_ptr();
+        for generation in 1..=(RETIRED_VOICE_CAPACITY as u64 + 1) {
+            let voice = make_dc_voice(generation, 8, 0.1);
+            assert!(commands
+                .try_push(MixerCmd::AddVoice {
+                    voice,
+                    fade_in_ms: 0
+                })
+                .is_ok());
+        }
+        mixer.drain_commands();
+        assert_eq!(mixer.voices.len(), MAX_ACTIVE_VOICES);
+        assert_eq!(mixer.voices.as_ptr(), storage);
+        assert_eq!(
+            mixer.last_committed_generation_id,
+            RETIRED_VOICE_CAPACITY as u64
+        );
+        for generation in 1..=(RETIRED_VOICE_CAPACITY - MAX_ACTIVE_VOICES) as u64 {
+            assert_eq!(retired.try_pop().unwrap().generation_id, generation);
+        }
+        assert!(retired.try_pop().is_none());
+        mixer.drain_commands();
+        assert_eq!(
+            retired.try_pop().unwrap().generation_id,
+            (RETIRED_VOICE_CAPACITY - MAX_ACTIVE_VOICES + 1) as u64
+        );
+        assert_eq!(
+            mixer.last_committed_generation_id,
+            RETIRED_VOICE_CAPACITY as u64 + 1
+        );
+        assert_eq!(mixer.voices.as_ptr(), storage);
+    }
+
+    #[test]
     fn cold_start_220ms_fade_in_and_hotswap_dsp_chain_preserve_params() {
         let rate = 48_000u32;
         let (mut cmd_tx, cmd_rx) = HeapRb::<MixerCmd>::new(16).split();
@@ -5119,6 +5233,28 @@ mod tests {
             Arc::clone(&telemetry),
             0.3,
             Arc::clone(&dsp),
+        );
+
+        let handles = (
+            Arc::strong_count(&dsp.eq),
+            Arc::strong_count(&dsp.loudness),
+            Arc::strong_count(&dsp.late_night),
+            Arc::strong_count(&dsp.limiter_on),
+        );
+        mixer.prepare_sample_rate(192_000);
+        mixer.reconfigure_sample_rate(192_000);
+        assert_eq!(mixer.limiter.lookahead_frames(), 384);
+        let mut silence = [f32::NAN; 1024];
+        mixer.process(&mut silence);
+        assert!(silence.iter().all(|sample| *sample == 0.0));
+        assert_eq!(
+            handles,
+            (
+                Arc::strong_count(&dsp.eq),
+                Arc::strong_count(&dsp.loudness),
+                Arc::strong_count(&dsp.late_night),
+                Arc::strong_count(&dsp.limiter_on),
+            )
         );
 
         // 1. Hot-swap 48 kHz -> 44.1 kHz -> 48 kHz keeps all Arc<DspParams> active at target without pop/NaN.

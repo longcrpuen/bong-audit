@@ -45,26 +45,40 @@ pub struct Limiter {
 impl Limiter {
     pub fn new(on: Arc<AtomicBool>, sample_rate: u32, channels: u16) -> Self {
         let channels = channels.max(1) as usize;
-        let lookahead = (u64::from(sample_rate.max(1)) * u64::from(LOOKAHEAD_MS) / 1000).max(2);
-        // Down within the lookahead: after it, less than 0.3% of the way is left.
-        let attack = 1.0 - (-6.0 / (lookahead - 1) as f32).exp();
-        let release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
-        let initially_on = on.load(Ordering::Relaxed);
-        Self {
+        // Reserve headroom for device changes, including 192 kHz and higher.
+        let capacity = Self::lookahead_at(sample_rate.max(768_000)) as usize;
+        let mut limiter = Self {
             on,
             boost_until: 0,
             channels,
-            delay: vec![0.0; lookahead as usize * channels],
+            delay: Vec::with_capacity(capacity * channels),
             at: 0,
-            peaks: VecDeque::with_capacity(lookahead as usize + 2),
+            peaks: VecDeque::with_capacity(capacity + 2),
             frame: 0,
-            lookahead,
+            lookahead: 0,
             peak: 0.0,
             gain: 1.0,
-            attack,
-            release,
-            idle: !initially_on,
-        }
+            attack: 0.0,
+            release: 0.0,
+            idle: true,
+        };
+        limiter.reconfigure_sample_rate(sample_rate);
+        limiter
+    }
+
+    fn lookahead_at(sample_rate: u32) -> u64 {
+        (u64::from(sample_rate) * u64::from(LOOKAHEAD_MS) / 1000).max(2)
+    }
+
+    pub fn reconfigure_sample_rate(&mut self, sample_rate: u32) {
+        let max_frames = (self.delay.capacity() / self.channels).min(self.peaks.capacity() - 2);
+        self.lookahead = Self::lookahead_at(sample_rate).min(max_frames as u64);
+        self.delay
+            .resize(self.lookahead as usize * self.channels, 0.0);
+        // Down within the lookahead: after it, less than 0.3% of the way is left.
+        self.attack = 1.0 - (-6.0 / (self.lookahead - 1) as f32).exp();
+        self.release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
+        self.reset();
     }
 
     /// Returns the fixed lookahead latency in frames.

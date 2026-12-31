@@ -14,6 +14,8 @@ use crate::ui::classic::preset::{PresetId, VectorIcon};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKey {
     Gear,
+    Equalizer,
+    Keyboard,
     SpeakerMuted,
     SpeakerLow,
     SpeakerHigh,
@@ -36,11 +38,19 @@ pub enum IconKey {
     Prev,
     Next,
     Shuffle,
+    Randomize,
+    BentoGrid,
+    Tune,
+    MinimizeWindow,
+    MaximizeWindow,
     Repeat,
     RepeatOne,
     UpNext,
     Hamburger,
     Close,
+    Layers,
+    Palette,
+    Clock,
     Trash,
     ChevronUp,
     ChevronDown,
@@ -55,16 +65,26 @@ pub enum IconKey {
     Folder,
     MiniPlayer,
     RestoreWindow,
+    NavVibeOutline,
+    NavVibeFilled,
+    NavHomeOutline,
+    NavHomeFilled,
+    NavExploreOutline,
+    NavExploreFilled,
+    NavLibraryOutline,
+    NavLibraryFilled,
 }
 
 #[cfg(test)]
 impl IconKey {
-    pub const ALL_CORE: [IconKey; 31] = [
+    pub const ALL_CORE: [IconKey; 41] = [
         Self::Home,
         Self::Explore,
         Self::Feed,
         Self::Library,
         Self::Gear,
+        Self::Equalizer,
+        Self::Keyboard,
         Self::Search,
         Self::Hamburger,
         Self::Reload,
@@ -75,6 +95,11 @@ impl IconKey {
         Self::Prev,
         Self::Next,
         Self::Shuffle,
+        Self::Randomize,
+        Self::BentoGrid,
+        Self::Tune,
+        Self::MinimizeWindow,
+        Self::MaximizeWindow,
         Self::Repeat,
         Self::RepeatOne,
         Self::UpNext,
@@ -85,6 +110,9 @@ impl IconKey {
         Self::HeartFilled,
         Self::Trash,
         Self::Close,
+        Self::Layers,
+        Self::Palette,
+        Self::Clock,
         Self::MoreVert,
         Self::MoreHoriz,
         Self::FullscreenEnter,
@@ -134,8 +162,8 @@ const ICON_SPEAKER_HIGH: [VectorIcon; 2] = [
 ];
 
 const ICON_HEART_OUTLINE: [VectorIcon; 1] = [stroke24(
-    "M 12 20.4 C 12 20.4 3.5 14.6 3.5 8.6 C 3.5 5.6 5.9 3.6 8.5 3.6 C 10.2 3.6 11.4 4.5 12 5.6 C 12.6 4.5 13.8 3.6 15.5 3.6 C 18.1 3.6 20.5 5.6 20.5 8.6 C 20.5 14.6 12 20.4 12 20.4 Z",
-    1.9,
+    "M 10.6 19.8 C 7.5 17.5 3.8 13.5 3.8 8.9 C 3.8 6.0 5.8 4.0 8.5 4.0 C 10.0 4.0 11.0 4.7 11.5 5.5 C 11.7 5.8 12.3 5.8 12.5 5.5 C 13.0 4.7 14.0 4.0 15.5 4.0 C 18.2 4.0 20.2 6.0 20.2 8.9 C 20.2 13.5 16.5 17.5 13.4 19.8 C 12.4 20.5 11.6 20.5 10.6 19.8 Z",
+    2.35,
 )];
 
 const ICON_HEART_FILLED: [VectorIcon; 1] = [fill24(
@@ -253,7 +281,31 @@ const ICON_HAMBURGER: [VectorIcon; 1] =
     [stroke24("M 4 6.5 L 20 6.5 M 4 12 L 20 12 M 4 17.5 L 20 17.5", 2.0)];
 
 const ICON_CLOSE: [VectorIcon; 1] =
-    [stroke24("M 5 5 L 19 19 M 19 5 L 5 19", 2.0)];
+    [stroke24("M 6.2 6.2 L 17.8 17.8 M 17.8 6.2 L 6.2 17.8", 2.35)];
+
+const ICON_LAYERS: [VectorIcon; 2] = [
+    stroke24(
+        "M 10.7 4.4 Q 12 3.5 13.3 4.4 L 19.1 8.4 Q 20.6 9.5 19.1 10.6 L 13.3 14.6 Q 12 15.5 10.7 14.6 L 4.9 10.6 Q 3.4 9.5 4.9 8.4 Z",
+        2.35,
+    ),
+    stroke24("M 4.2 14.4 L 10.7 19.0 Q 12 19.9 13.3 19.0 L 19.8 14.4", 2.35),
+];
+
+const ICON_PALETTE: [VectorIcon; 5] = [
+    stroke24(
+        "M 12 3.2 C 7.0 3.2 3.2 7.0 3.2 12.0 C 3.2 16.9 7.1 20.8 12.0 20.8 C 13.5 20.8 14.5 19.8 14.5 18.6 C 14.5 18.0 14.2 17.5 13.9 17.1 C 13.5 16.7 13.3 16.2 13.3 15.7 C 13.3 14.6 14.2 13.8 15.3 13.8 H 17.2 C 19.3 13.8 20.8 12.2 20.8 10.1 C 20.8 6.1 16.9 3.2 12.0 3.2 Z",
+        2.1,
+    ),
+    fill24("M 7.6 10.15 A 1.25 1.25 0 1 1 7.6 12.65 A 1.25 1.25 0 1 1 7.6 10.15 Z"),
+    fill24("M 9.8 6.35 A 1.25 1.25 0 1 1 9.8 8.85 A 1.25 1.25 0 1 1 9.8 6.35 Z"),
+    fill24("M 14.2 6.35 A 1.25 1.25 0 1 1 14.2 8.85 A 1.25 1.25 0 1 1 14.2 6.35 Z"),
+    fill24("M 16.8 9.15 A 1.25 1.25 0 1 1 16.8 11.65 A 1.25 1.25 0 1 1 16.8 9.15 Z"),
+];
+
+const ICON_CLOCK: [VectorIcon; 2] = [
+    stroke24("M 12 3.4 A 8.6 8.6 0 1 1 12 20.6 A 8.6 8.6 0 1 1 12 3.4 Z", 2.15),
+    stroke24("M 12 7.4 V 12.2 L 15.4 14.6", 2.15),
+];
 
 const ICON_TRASH: [VectorIcon; 1] = [stroke24(
     "M 3 6 L 21 6 M 19 6 L 19 20 C 19 21 18 22 17 22 L 7 22 C 6 22 5 21 5 20 L 5 6 M 8 6 L 8 4 C 8 3 9 2 10 2 L 14 2 C 15 2 16 3 16 4 L 16 6 M 10 11 L 10 17 M 14 11 L 14 17",
@@ -310,13 +362,86 @@ const ICON_MINI_PLAYER: [VectorIcon; 2] = [
 ];
 
 const ICON_RESTORE_WINDOW: [VectorIcon; 2] = [
-    stroke24("M 9.5 5.5 L 18.5 5.5 L 18.5 14.5", 2.0),
-    stroke24("M 18.2 5.8 L 5.8 18.2", 2.0),
+    stroke24("M 10 6 L 16 6 Q 18 6 18 8 L 18 14", 2.35),
+    stroke24("M 17.2 6.8 L 6.5 17.5", 2.35),
+];
+
+// Material 3 Expressive Nav Tab Icons: bold rounded outlines (inactive) and solid silhouettes (active).
+const ICON_NAV_VIBE_OUTLINE: [VectorIcon; 3] = [
+    stroke24("M 10 16.5 L 10 6.2 Q 10 5.1 11.1 4.9 L 18 3.6 Q 19 3.4 19 4.5 L 19 14.5", 2.05),
+    stroke24("M 7.5 19.8 A 2.8 2.8 0 1 1 7.5 14.2 A 2.8 2.8 0 1 1 7.5 19.8 Z", 2.0),
+    stroke24("M 16.2 17.8 A 2.8 2.8 0 1 1 16.2 12.2 A 2.8 2.8 0 1 1 16.2 17.8 Z", 2.0),
+];
+
+const ICON_NAV_VIBE_FILLED: [VectorIcon; 3] = [
+    fill24("M 9.4 5.2 Q 9.4 4.1 10.5 3.9 L 18.8 2.4 Q 20 2.2 20 3.4 L 20 14.6 H 17.6 V 7.2 L 11.8 8.3 V 17 H 9.4 Z"),
+    fill24("M 7.4 20.6 A 3.4 3.4 0 1 1 7.4 13.8 A 3.4 3.4 0 1 1 7.4 20.6 Z"),
+    fill24("M 16.6 18.6 A 3.4 3.4 0 1 1 16.6 11.8 A 3.4 3.4 0 1 1 16.6 18.6 Z"),
+];
+
+const ICON_NAV_HOME_OUTLINE: [VectorIcon; 1] = [stroke24(
+    "M 4 10.2 L 12 3.8 L 20 10.2 V 18.6 Q 20 20 18.6 20 H 14.5 V 14.2 Q 14.5 13 13.3 13 H 10.7 Q 9.5 13 9.5 14.2 V 20 H 5.4 Q 4 20 4 18.6 Z",
+    2.05,
+)];
+
+const ICON_NAV_HOME_FILLED: [VectorIcon; 1] = [fill24(
+    "M 3.2 10.2 L 11.2 3.4 Q 12 2.7 12.8 3.4 L 20.8 10.2 Q 21.3 10.7 20.6 11.1 H 19.6 V 18.8 Q 19.6 20.4 18 20.4 H 14.3 V 14.5 Q 14.3 13.3 13.1 13.3 H 10.9 Q 9.7 13.3 9.7 14.5 V 20.4 H 6 Q 4.4 20.4 4.4 18.8 V 11.1 H 3.4 Q 2.7 10.7 3.2 10.2 Z",
+)];
+
+const ICON_NAV_EXPLORE_OUTLINE: [VectorIcon; 2] = [
+    stroke24("M 12 3.4 A 8.6 8.6 0 1 1 12 20.6 A 8.6 8.6 0 1 1 12 3.4 Z", 2.05),
+    fill24("M 16.4 7.6 L 13.7 13.7 L 7.6 16.4 L 10.3 10.3 Z"),
+];
+
+const ICON_NAV_EXPLORE_FILLED: [VectorIcon; 1] = [fill24(
+    "M 12 2.6 A 9.4 9.4 0 1 1 12 21.4 A 9.4 9.4 0 1 1 12 2.6 Z M 16.6 7.4 L 10.1 10.1 L 7.4 16.6 L 13.9 13.9 Z",
+)];
+
+const ICON_NAV_LIBRARY_OUTLINE: [VectorIcon; 2] = [
+    stroke24("M 4.4 6 Q 4.4 4.6 5.8 4.6 H 8.6 Q 10 4.6 10 6 V 18.2 Q 10 19.6 8.6 19.6 H 5.8 Q 4.4 19.6 4.4 18.2 Z", 2.0),
+    stroke24("M 13.4 5.5 L 15.8 4.8 Q 17 4.4 17.4 5.6 L 20.4 17.4 Q 20.8 18.6 19.6 19 L 17.2 19.7 Q 16 20.1 15.6 18.9 L 12.6 7.1 Q 12.2 5.9 13.4 5.5 Z", 2.0),
+];
+
+const ICON_NAV_LIBRARY_FILLED: [VectorIcon; 2] = [
+    fill24("M 3.6 5.4 Q 3.6 3.8 5.2 3.8 H 9 Q 10.6 3.8 10.6 5.4 V 18.8 Q 10.6 20.4 9 20.4 H 5.2 Q 3.6 20.4 3.6 18.8 Z"),
+    fill24("M 13.1 4.6 L 16.2 3.8 Q 17.7 3.4 18.1 4.9 L 21.2 17.8 Q 21.6 19.3 20.1 19.7 L 17 20.5 Q 15.5 20.9 15.1 19.4 L 12 6.5 Q 11.6 5 13.1 4.6 Z"),
+];
+
+const ICON_RANDOMIZE: [VectorIcon; 4] = [
+    stroke24("M 12 4 H 5.5 Q 3 4 3 6.5 V 18.5 Q 3 21 5.5 21 H 17.5 Q 20 21 20 18.5 V 12", 2.0),
+    fill24("M 8 7.5 A 1.5 1.5 0 1 1 8 10.5 A 1.5 1.5 0 1 1 8 7.5 Z"),
+    fill24("M 15 14.5 A 1.5 1.5 0 1 1 15 17.5 A 1.5 1.5 0 1 1 15 14.5 Z"),
+    fill24("M 17.5 2 Q 18 1 18.5 2 L 19.5 4.5 L 22 5.5 Q 23 6 22 6.5 L 19.5 7.5 L 18.5 10 Q 18 11 17.5 10 L 16.5 7.5 L 14 6.5 Q 13 6 14 5.5 L 16.5 4.5 Z"),
+];
+const ICON_BENTO_GRID: [VectorIcon; 4] = [
+    fill24("M 5 3 H 9 Q 11 3 11 5 V 9 Q 11 11 9 11 H 5 Q 3 11 3 9 V 5 Q 3 3 5 3 Z"),
+    fill24("M 15 3 H 19 Q 21 3 21 5 V 9 Q 21 11 19 11 H 15 Q 13 11 13 9 V 5 Q 13 3 15 3 Z"),
+    fill24("M 5 13 H 9 Q 11 13 11 15 V 19 Q 11 21 9 21 H 5 Q 3 21 3 19 V 15 Q 3 13 5 13 Z"),
+    fill24("M 15 13 H 19 Q 21 13 21 15 V 19 Q 21 21 19 21 H 15 Q 13 21 13 19 V 15 Q 13 13 15 13 Z"),
+];
+const ICON_TUNE: [VectorIcon; 3] = [
+    stroke24("M 4 6 H 10 M 10 3.5 V 8.5 M 10 6 H 20", 2.0),
+    stroke24("M 4 12 H 15 M 15 9.5 V 14.5 M 15 12 H 20", 2.0),
+    stroke24("M 4 18 H 12 M 12 15.5 V 20.5 M 12 18 H 20", 2.0),
+];
+const ICON_MINIMIZE_WINDOW: [VectorIcon; 1] = [stroke24("M 5 12 H 19", 2.0)];
+const ICON_MAXIMIZE_WINDOW: [VectorIcon; 1] = [
+    stroke24("M 6 4.5 H 18 Q 19.5 4.5 19.5 6 V 18 Q 19.5 19.5 18 19.5 H 6 Q 4.5 19.5 4.5 18 V 6 Q 4.5 4.5 6 4.5 Z", 1.8),
+];
+
+const ICON_EQUALIZER: [VectorIcon; 1] = [
+    stroke24("M 5 20 V 10 M 12 20 V 4 M 19 20 V 13", 2.6),
+];
+const ICON_KEYBOARD: [VectorIcon; 2] = [
+    stroke24("M 4 5 H 20 Q 22 5 22 7 V 17 Q 22 19 20 19 H 4 Q 2 19 2 17 V 7 Q 2 5 4 5 Z", 1.8),
+    stroke24("M 6 9 H 6.1 M 10 9 H 10.1 M 14 9 H 14.1 M 18 9 H 18.1 M 6 13 H 6.1 M 10 13 H 14 M 18 13 H 18.1", 1.9),
 ];
 
 fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
     match key {
         IconKey::Gear => &ICON_GEAR,
+        IconKey::Equalizer => &ICON_EQUALIZER,
+        IconKey::Keyboard => &ICON_KEYBOARD,
         IconKey::SpeakerMuted => &ICON_SPEAKER_MUTED,
         IconKey::SpeakerLow => &ICON_SPEAKER_LOW,
         IconKey::SpeakerHigh => &ICON_SPEAKER_HIGH,
@@ -339,11 +464,19 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Prev => &ICON_PREV,
         IconKey::Next => &ICON_NEXT,
         IconKey::Shuffle => &ICON_SHUFFLE,
+        IconKey::Randomize => &ICON_RANDOMIZE,
+        IconKey::BentoGrid => &ICON_BENTO_GRID,
+        IconKey::Tune => &ICON_TUNE,
+        IconKey::MinimizeWindow => &ICON_MINIMIZE_WINDOW,
+        IconKey::MaximizeWindow => &ICON_MAXIMIZE_WINDOW,
         IconKey::Repeat => &ICON_REPEAT,
         IconKey::RepeatOne => &ICON_REPEAT_ONE,
         IconKey::UpNext => &ICON_UP_NEXT,
         IconKey::Hamburger => &ICON_HAMBURGER,
         IconKey::Close => &ICON_CLOSE,
+        IconKey::Layers => &ICON_LAYERS,
+        IconKey::Palette => &ICON_PALETTE,
+        IconKey::Clock => &ICON_CLOCK,
         IconKey::Trash => &ICON_TRASH,
         IconKey::ChevronUp => &ICON_CHEVRON_UP,
         IconKey::ChevronDown => &ICON_CHEVRON_DOWN,
@@ -358,6 +491,14 @@ fn fallback_layers(key: IconKey) -> &'static [VectorIcon] {
         IconKey::Folder => &ICON_FOLDER,
         IconKey::MiniPlayer => &ICON_MINI_PLAYER,
         IconKey::RestoreWindow => &ICON_RESTORE_WINDOW,
+        IconKey::NavVibeOutline => &ICON_NAV_VIBE_OUTLINE,
+        IconKey::NavVibeFilled => &ICON_NAV_VIBE_FILLED,
+        IconKey::NavHomeOutline => &ICON_NAV_HOME_OUTLINE,
+        IconKey::NavHomeFilled => &ICON_NAV_HOME_FILLED,
+        IconKey::NavExploreOutline => &ICON_NAV_EXPLORE_OUTLINE,
+        IconKey::NavExploreFilled => &ICON_NAV_EXPLORE_FILLED,
+        IconKey::NavLibraryOutline => &ICON_NAV_LIBRARY_OUTLINE,
+        IconKey::NavLibraryFilled => &ICON_NAV_LIBRARY_FILLED,
     }
 }
 
@@ -1085,6 +1226,11 @@ pub fn paint_icon_for_preset(
     if !size.is_finite() || size <= 0.0 {
         return;
     }
+    if key == IconKey::Tune {
+        use crate::ui::m3e::shapes::{MaterialSymbol, paint_material_symbol};
+        paint_material_symbol(painter, MaterialSymbol::Tune, center, size, color);
+        return;
+    }
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point().max(1.0);
     let draw_px = (size * ppp).round().max(1.0);
@@ -1474,5 +1620,43 @@ mod tests {
                 .any(|cs| matches!(&cs.shape, egui::Shape::Mesh(_))),
             "rebuilt IconAtlas must emit textured icon mesh on restore"
         );
+    }
+
+    #[test]
+    fn m3e_nav_filled_icons_have_more_ink_than_bold_outlines() {
+        let pairs = [
+            (IconKey::NavVibeOutline, IconKey::NavVibeFilled),
+            (IconKey::NavHomeOutline, IconKey::NavHomeFilled),
+            (IconKey::NavExploreOutline, IconKey::NavExploreFilled),
+            (IconKey::NavLibraryOutline, IconKey::NavLibraryFilled),
+        ];
+        for (outline, filled) in pairs {
+            let ink = |key| -> u64 {
+                rasterize_icon_for_preset(PresetId::Fluent, key, 32)
+                    .pixels
+                    .iter()
+                    .map(|p| u64::from(p.a()))
+                    .sum()
+            };
+            let o = ink(outline);
+            let f = ink(filled);
+            assert!(o > 0, "{outline:?} must rasterize non-zero ink");
+            assert!(f > o, "{filled:?} ({f}) must be heavier than {outline:?} ({o})");
+        }
+    }
+
+    #[test]
+    fn palette_and_clock_icons_are_in_all_core_and_rasterize_distinctly() {
+        assert!(IconKey::ALL_CORE.contains(&IconKey::Palette));
+        assert!(IconKey::ALL_CORE.contains(&IconKey::Clock));
+        let palette = rasterize_icon_for_preset(PresetId::Fluent, IconKey::Palette, 32);
+        let clock = rasterize_icon_for_preset(PresetId::Fluent, IconKey::Clock, 32);
+        let layers = rasterize_icon_for_preset(PresetId::Fluent, IconKey::Layers, 32);
+        let bento = rasterize_icon_for_preset(PresetId::Fluent, IconKey::BentoGrid, 32);
+        let ink = |img: &ColorImage| -> u64 { img.pixels.iter().map(|p| u64::from(p.a())).sum() };
+        assert!(ink(&palette) > 0 && ink(&clock) > 0);
+        assert_ne!(palette.pixels, clock.pixels);
+        assert_ne!(palette.pixels, layers.pixels);
+        assert_ne!(clock.pixels, bento.pixels);
     }
 }

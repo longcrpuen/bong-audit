@@ -4,12 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bong::downloads::DownloadEvent;
-#[cfg(test)]
-use bong::models::ExploreVibe;
 use bong::models::{
     AccountProfile, ArtistSummary, ChartKind, CrossfadeStyle, DownloadedTrack, EXPLORE_GENRES,
-    EXPLORE_VIBES, ExploreGenre, FeedItem, MixedSelection, PlayHistoryEntry, PlaylistSummary,
-    Track, UnifiedSearchResults,
+    EXPLORE_VIBES, ExploreGenre, ExploreVibe, FeedItem, MixedSelection, PlayHistoryEntry,
+    PlaylistSummary, Track, UnifiedSearchResults,
 };
 use winit::window::ResizeDirection;
 
@@ -569,6 +567,8 @@ pub struct ExploreState {
     pub selected_vibe_id: &'static str,
     pub tracks_by_vibe: HashMap<&'static str, Vec<Track>>,
     pub loading_vibe: Option<&'static str>,
+    pub vibe_request_gen: u64,
+    pub vibe_error_msg: Option<String>,
     pub error_msg: Option<String>,
 }
 
@@ -584,6 +584,8 @@ impl Default for ExploreState {
             selected_vibe_id: EXPLORE_VIBES[0].id,
             tracks_by_vibe: HashMap::new(),
             loading_vibe: None,
+            vibe_request_gen: 0,
+            vibe_error_msg: None,
             error_msg: None,
         }
     }
@@ -632,7 +634,6 @@ impl ExploreState {
             .unwrap_or(&EXPLORE_GENRES[0])
     }
 
-    #[cfg(test)]
     pub fn selected_vibe(&self) -> &'static ExploreVibe {
         EXPLORE_VIBES
             .iter()
@@ -714,6 +715,7 @@ pub struct PlayerBarActions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastUndoAction {
     RestoreLike { track: Track, was_liked: bool },
+    RestoreQueueTrack { index: usize, track: Track },
 }
 
 #[derive(Debug, Default)]
@@ -814,6 +816,7 @@ pub struct ViewsActions {
     pub open_artist_detail: Option<ArtistSummary>,
     pub open_artist_by_name: Option<(String, String)>,
     pub open_playlist_detail: Option<PlaylistSummary>,
+    pub play_playlist: Option<PlaylistSummary>,
     pub close_playlist_page: bool,
     pub close_search_detail: bool,
     pub close_artist_page: bool,

@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use bong::config::M3eFontPairing;
 use egui::{FontData, FontDefinitions, FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +48,38 @@ static INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.t
 static INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
 static INTER_EXTRABOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf");
+static GSF_BODY: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-Body.ttf");
+static GSF_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-Medium.ttf");
+static GSF_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-SemiBold.ttf");
+static GSF_ITALIC: &[u8] = include_bytes!("../../assets/fonts/GoogleSansFlex-Italic.ttf");
+static GSF_DISPLAY_ROUND: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayRound.ttf");
+static GSF_DISPLAY_TALL: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayTall.ttf");
+static GSF_DISPLAY_SLANT: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplaySlant.ttf");
+static GSF_DISPLAY_WIDE: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayWide.ttf");
+static GSF_DISPLAY_ULTRA_TALL: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayUltraTall.ttf");
+static GSF_DISPLAY_TALL_THIN: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayTallThin.ttf");
+static GSF_DISPLAY_BLACK_ROUND: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayBlackRound.ttf");
+static GSF_DISPLAY_LIGHT: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplayLight.ttf");
+static GSF_DISPLAY_SLANT_BOLD: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-DisplaySlantBold.ttf");
+static GSF_ALARM_HOURS: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmHours.ttf");
+static GSF_ALARM_MINUTES: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmMinutes.ttf");
+static GSF_ALARM_WIDE_HOURS: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmWideHours.ttf");
+static GSF_ALARM_WIDE_MINUTES: &[u8] =
+    include_bytes!("../../assets/fonts/GoogleSansFlex-AlarmWideMinutes.ttf");
+static GSC_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Medium.ttf");
+static GSC_BOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSansCode-Bold.ttf");
 static LUCIDE: &[u8] = include_bytes!("../../assets/fonts/lucide.ttf");
 static JETBRAINS_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 
@@ -79,6 +112,179 @@ pub fn display_font_id(size: f32) -> FontId {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn icon_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_body(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_body".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_medium".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_semibold".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_round(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_round".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_tall(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_tall".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_slant(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_slant".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_wide(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_wide".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_ultra_tall(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_ultra_tall".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_black_round(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_black_round".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_light(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_light".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_display_slant_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_display_slant_bold".into()))
+}
+
+#[inline]
+fn resolve_m3e_display_axis(ctx: &egui::Context, family_name: &'static str, size: f32) -> FontId {
+    let has_fam = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name(family_name.into()))
+    });
+    if has_fam {
+        return FontId::new(size, FontFamily::Name(family_name.into()));
+    }
+    let has_display = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("m3e_display".into()))
+    });
+    if has_display {
+        return m3e_display(size);
+    }
+    let has_bold = ctx.fonts(|f| {
+        f.families()
+            .iter()
+            .any(|fam| *fam == FontFamily::Name("bold".into()))
+    });
+    if has_bold {
+        bold(size)
+    } else {
+        FontId::new(size, FontFamily::Proportional)
+    }
+}
+
+/// Context-aware `GoogleSansFlex-DisplayRound` font helper with graceful fallback in headless tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_round(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_round", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayTall` font helper with graceful fallback in headless tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_tall(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_tall", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplaySlant` font helper with graceful fallback in headless tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_slant(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_slant", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayWide` (`wdth=125, wght=1000, ROND=50, opsz=144`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_wide(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_wide", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayUltraTall` (`wdth=32, wght=750, opsz=144`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_ultra_tall(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_ultra_tall", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayTallThin` (`wdth=38, wght=350, opsz=144`).
+pub fn font_display_tall_thin(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_tall_thin", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayBlackRound` (`ROND=100, wght=900`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_black_round(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_black_round", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplayLight` (`wght=250, wdth=100`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_light(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_light", size)
+}
+
+/// Context-aware `GoogleSansFlex-DisplaySlantBold` (`slnt=-10, wght=800`) font helper.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn font_display_slant_bold(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_display_slant_bold", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmHours` (`wdth=25, wght=440, opsz=144`) digit-subset helper.
+pub fn font_alarm_hours(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_hours", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmMinutes` (`wdth=25, wght=330, opsz=144`) digit-subset helper.
+pub fn font_alarm_minutes(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_minutes", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmWideHours` (`wdth=62, wght=460, opsz=144`) digit-subset helper.
+pub fn font_alarm_wide_hours(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_wide_hours", size)
+}
+
+/// Context-aware `GoogleSansFlex-AlarmWideMinutes` (`wdth=62, wght=340, opsz=144`) digit-subset helper.
+pub fn font_alarm_wide_minutes(ctx: &egui::Context, size: f32) -> FontId {
+    resolve_m3e_display_axis(ctx, "m3e_alarm_wide_minutes", size)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_italic(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_italic".into()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn m3e_mono_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("m3e_mono_bold".into()))
 }
 
 #[cfg(windows)]
@@ -329,7 +535,11 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("extrabold".into()), display_chain);
         fonts
             .families
-            .insert(FontFamily::Monospace, vec![mono_key, inter_regular]);
+            .insert(FontFamily::Monospace, vec![mono_key.clone(), inter_regular.clone()]);
+        fonts.families.insert(
+            FontFamily::Name("m3e_mono_bold".into()),
+            vec![mono_key, inter_regular.clone()],
+        );
     } else {
         fonts
             .families
@@ -357,7 +567,11 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             .insert(FontFamily::Name("extrabold".into()), display_chain);
         fonts
             .families
-            .insert(FontFamily::Monospace, vec![mono_key, inter_regular]);
+            .insert(FontFamily::Monospace, vec![mono_key.clone(), inter_regular.clone()]);
+        fonts.families.insert(
+            FontFamily::Name("m3e_mono_bold".into()),
+            vec![mono_key, inter_regular.clone()],
+        );
     }
 
     // Append Windows system Unicode/symbol/emoji/CJK fallbacks strictly at the END of every
@@ -379,6 +593,7 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
             FontFamily::Name("display".into()),
             FontFamily::Name("extrabold".into()),
             FontFamily::Monospace,
+            FontFamily::Name("m3e_mono_bold".into()),
         ] {
             if let Some(chain) = fonts.families.get_mut(&fam) {
                 chain.extend(fallback_keys.iter().cloned());
@@ -389,17 +604,364 @@ pub fn build_font_definitions(family: UiFontFamily, all_bold: bool) -> FontDefin
     fonts
 }
 
-/// Generation-gated font installer: calls `ctx.set_fonts(...)` ONLY when `(family, all_bold)` changes.
+/// Builds `FontDefinitions` for M3E Expressive across 4 Vietnamese-safe `M3eFontPairing`
+/// presets (`Rounded`, `Geometric`, `Editorial`, `Mono`) using static-baked Google Sans Flex
+/// and Google Sans Code fonts, keeping Classic families untouched.
+pub fn build_m3e_font_definitions(all_bold: bool, pairing: M3eFontPairing) -> FontDefinitions {
+    let mut fonts = build_font_definitions(UiFontFamily::Inter, all_bold);
+    let gsf_body = "gsf_body".to_owned();
+    let gsf_medium = "gsf_medium".to_owned();
+    let gsf_semibold = "gsf_semibold".to_owned();
+    let gsf_italic = "gsf_italic".to_owned();
+    let gsf_display_round = "gsf_display_round".to_owned();
+    let gsf_display_tall = "gsf_display_tall".to_owned();
+    let gsf_display_slant = "gsf_display_slant".to_owned();
+    let gsf_display_wide = "gsf_display_wide".to_owned();
+    let gsf_display_ultra_tall = "gsf_display_ultra_tall".to_owned();
+    let gsf_display_tall_thin = "gsf_display_tall_thin".to_owned();
+    let gsf_display_black_round = "gsf_display_black_round".to_owned();
+    let gsf_display_light = "gsf_display_light".to_owned();
+    let gsf_display_slant_bold = "gsf_display_slant_bold".to_owned();
+    let gsf_alarm_hours = "gsf_alarm_hours".to_owned();
+    let gsf_alarm_minutes = "gsf_alarm_minutes".to_owned();
+    let gsf_alarm_wide_hours = "gsf_alarm_wide_hours".to_owned();
+    let gsf_alarm_wide_minutes = "gsf_alarm_wide_minutes".to_owned();
+    let gsc_medium = "gsc_medium".to_owned();
+    let gsc_bold = "gsc_bold".to_owned();
+
+    for (key, bytes) in [
+        (&gsf_body, GSF_BODY),
+        (&gsf_medium, GSF_MEDIUM),
+        (&gsf_semibold, GSF_SEMIBOLD),
+        (&gsf_italic, GSF_ITALIC),
+        (&gsf_display_round, GSF_DISPLAY_ROUND),
+        (&gsf_display_tall, GSF_DISPLAY_TALL),
+        (&gsf_display_slant, GSF_DISPLAY_SLANT),
+        (&gsf_display_wide, GSF_DISPLAY_WIDE),
+        (&gsf_display_ultra_tall, GSF_DISPLAY_ULTRA_TALL),
+        (&gsf_display_tall_thin, GSF_DISPLAY_TALL_THIN),
+        (&gsf_display_black_round, GSF_DISPLAY_BLACK_ROUND),
+        (&gsf_display_light, GSF_DISPLAY_LIGHT),
+        (&gsf_display_slant_bold, GSF_DISPLAY_SLANT_BOLD),
+        (&gsf_alarm_hours, GSF_ALARM_HOURS),
+        (&gsf_alarm_minutes, GSF_ALARM_MINUTES),
+        (&gsf_alarm_wide_hours, GSF_ALARM_WIDE_HOURS),
+        (&gsf_alarm_wide_minutes, GSF_ALARM_WIDE_MINUTES),
+        (&gsc_medium, GSC_MEDIUM),
+        (&gsc_bold, GSC_BOLD),
+    ] {
+        fonts
+            .font_data
+            .insert(key.clone(), Arc::new(FontData::from_static(bytes)));
+    }
+
+    let fallback_keys: Vec<String> = load_windows_fallback_fonts()
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut add_m3e_fam = |name: &str, mut chain: Vec<String>| {
+        chain.extend(fallback_keys.iter().cloned());
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), chain);
+    };
+
+    add_m3e_fam(
+        "m3e_display_round",
+        vec![
+            gsf_display_round.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_tall",
+        vec![
+            gsf_display_tall.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_slant",
+        vec![
+            gsf_display_slant.clone(),
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_wide",
+        vec![
+            gsf_display_wide,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_ultra_tall",
+        vec![
+            gsf_display_ultra_tall,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_tall_thin",
+        vec![
+            gsf_display_tall_thin,
+            "inter_light".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_black_round",
+        vec![
+            gsf_display_black_round,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_light",
+        vec![
+            gsf_display_light,
+            "inter_light".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_display_slant_bold",
+        vec![
+            gsf_display_slant_bold,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_hours",
+        vec![
+            gsf_alarm_hours,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_minutes",
+        vec![
+            gsf_alarm_minutes,
+            "inter_light".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_wide_hours",
+        vec![
+            gsf_alarm_wide_hours,
+            "inter_extrabold".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_alarm_wide_minutes",
+        vec![
+            gsf_alarm_wide_minutes,
+            "inter_light".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_mono_bold",
+        vec![
+            gsc_bold.clone(),
+            gsc_medium.clone(),
+            "bong_mono".to_owned(),
+            "inter_regular".to_owned(),
+        ],
+    );
+    add_m3e_fam(
+        "m3e_italic",
+        vec![
+            gsf_italic.clone(),
+            gsf_body.clone(),
+            "inter_regular".to_owned(),
+        ],
+    );
+
+    match pairing {
+        M3eFontPairing::Rounded => {
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsf_body.clone(), "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsf_medium.clone(),
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsf_semibold.clone(),
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsf_display_round,
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+        }
+        M3eFontPairing::Geometric => {
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsf_body.clone(), "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsf_medium.clone(),
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsf_semibold.clone(),
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsf_display_tall.clone(),
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+        }
+        M3eFontPairing::Editorial => {
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsf_body.clone(), "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsf_medium.clone(),
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsf_semibold,
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsf_display_slant,
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+        }
+        M3eFontPairing::Mono => {
+            add_m3e_fam(
+                "m3e_body",
+                vec![gsc_medium.clone(), gsf_body, "inter_regular".to_owned()],
+            );
+            add_m3e_fam(
+                "m3e_medium",
+                vec![
+                    gsc_medium.clone(),
+                    gsf_medium,
+                    "inter_medium".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_semibold",
+                vec![
+                    gsc_bold.clone(),
+                    gsc_medium,
+                    "inter_semibold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+            add_m3e_fam(
+                "m3e_display",
+                vec![
+                    gsc_bold,
+                    gsf_display_tall,
+                    "inter_extrabold".to_owned(),
+                    "inter_regular".to_owned(),
+                ],
+            );
+        }
+    }
+    fonts
+}
+
+/// Generation-gated M3E font installer adding pairing-specific Display/Body faces over Inter.
+pub fn install_m3e_fonts(
+    ctx: &egui::Context,
+    all_bold: bool,
+    pairing: M3eFontPairing,
+) -> bool {
+    let cache_id = egui::Id::new("bong_installed_font_family");
+    let m3e_id = egui::Id::new("bong_installed_m3e_fonts");
+    let pairing_id = egui::Id::new("bong_installed_m3e_pairing");
+    let already = ctx.data(|d| {
+        d.get_temp::<(UiFontFamily, bool)>(cache_id) == Some((UiFontFamily::Inter, all_bold))
+            && d.get_temp::<bool>(m3e_id) == Some(true)
+            && d.get_temp::<M3eFontPairing>(pairing_id) == Some(pairing)
+    });
+    if already {
+        return false;
+    }
+    ctx.set_fonts(build_m3e_font_definitions(all_bold, pairing));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id, (UiFontFamily::Inter, all_bold));
+        d.insert_temp(m3e_id, true);
+        d.insert_temp(pairing_id, pairing);
+    });
+    true
+}
+
+/// Installs the Classic definitions when switching UI families or changing the Classic font.
 pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily, all_bold: bool) -> bool {
     let cache_id = egui::Id::new("bong_installed_font_family");
+    let m3e_id = egui::Id::new("bong_installed_m3e_fonts");
+    let pairing_id = egui::Id::new("bong_installed_m3e_pairing");
     let key = (family, all_bold);
-    let already_installed =
-        ctx.data(|d| d.get_temp::<(UiFontFamily, bool)>(cache_id) == Some(key));
+    let already_installed = ctx.data(|d| {
+        d.get_temp::<(UiFontFamily, bool)>(cache_id) == Some(key)
+            && d.get_temp::<bool>(m3e_id) != Some(true)
+    });
     if already_installed {
         return false;
     }
     ctx.set_fonts(build_font_definitions(family, all_bold));
-    ctx.data_mut(|d| d.insert_temp(cache_id, key));
+    ctx.data_mut(|d| {
+        d.insert_temp(cache_id, key);
+        d.remove_temp::<bool>(m3e_id);
+        d.remove_temp::<M3eFontPairing>(pairing_id);
+    });
     tracing::info!(
         "Installed 5-weight Vietnamese font family: {} (all_bold={})",
         family.display_name(),
@@ -412,7 +974,13 @@ pub fn install_fonts(ctx: &egui::Context, family: UiFontFamily, all_bold: bool) 
 /// re-emit its full font atlas texture (used after D3D11 device-lost recovery).
 pub fn reset_font_cache(ctx: &egui::Context) {
     let cache_id = egui::Id::new("bong_installed_font_family");
-    ctx.data_mut(|d| d.remove_temp::<(UiFontFamily, bool)>(cache_id));
+    let m3e_id = egui::Id::new("bong_installed_m3e_fonts");
+    let pairing_id = egui::Id::new("bong_installed_m3e_pairing");
+    ctx.data_mut(|d| {
+        d.remove_temp::<(UiFontFamily, bool)>(cache_id);
+        d.remove_temp::<bool>(m3e_id);
+        d.remove_temp::<M3eFontPairing>(pairing_id);
+    });
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -423,6 +991,37 @@ pub fn configure_vietnamese_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m3e_fonts_reinstall_after_switching_to_classic_with_the_same_base_font() {
+        let ctx = egui::Context::default();
+        let pairing = M3eFontPairing::Editorial;
+        let display_family = FontFamily::Name("m3e_display".into());
+        let classic_defs = build_font_definitions(UiFontFamily::Inter, false);
+        let m3e_defs = build_m3e_font_definitions(false, pairing);
+        assert_ne!(
+            classic_defs.families.get(&display_family),
+            m3e_defs.families.get(&display_family)
+        );
+        let assert_display_chain = |expected: &FontDefinitions| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|f| {
+                    assert_eq!(
+                        f.lock().fonts.definitions().families.get(&display_family),
+                        expected.families.get(&display_family)
+                    );
+                });
+            });
+        };
+
+        assert!(install_m3e_fonts(&ctx, false, pairing));
+        assert_display_chain(&m3e_defs);
+        assert!(install_fonts(&ctx, UiFontFamily::Inter, false));
+        assert_display_chain(&classic_defs);
+        assert!(install_m3e_fonts(&ctx, false, pairing));
+        assert_display_chain(&m3e_defs);
+        assert!(!install_m3e_fonts(&ctx, false, pairing));
+    }
 
     #[test]
     fn font_registry_maps_display_to_bold_with_regular_fallback_chains() {
@@ -578,6 +1177,238 @@ mod tests {
                             f.has_glyph(&regular(14.0), ch),
                             "fallback chain missing glyph '{ch}' (U+{:04X})",
                             ch as u32
+                        );
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn m3e_font_pairings_cover_vietnamese_stay_zero_copy_and_leave_classic_untouched() {
+        let ctx = egui::Context::default();
+        let classic_defs = build_font_definitions(UiFontFamily::Inter, false);
+        assert!(classic_defs
+            .families
+            .contains_key(&FontFamily::Name("m3e_mono_bold".into())));
+        let sample = "Đời Buồn Hàng đợi Không Trọng Lực Sống Chất Và Đẹp Trai ạ ộ ệ ư ơ ắ ằ ẳ ẵ ặ";
+        let mut display_heads = std::collections::HashSet::new();
+
+        for pairing in M3eFontPairing::ALL {
+            assert!(install_m3e_fonts(&ctx, false, pairing));
+            assert!(!install_m3e_fonts(&ctx, false, pairing));
+
+            let defs = build_m3e_font_definitions(false, pairing);
+            assert_eq!(
+                defs.families[&FontFamily::Proportional],
+                classic_defs.families[&FontFamily::Proportional]
+            );
+            for (k, d) in &defs.font_data {
+                assert!(
+                    matches!(d.font, std::borrow::Cow::Borrowed(_)),
+                    "m3e font {k} must stay zero-copy Cow::Borrowed"
+                );
+            }
+            let disp_chain = &defs.families[&FontFamily::Name("m3e_display".into())];
+            assert!(disp_chain.iter().any(|k| k == "inter_regular"));
+            display_heads.insert(disp_chain[0].clone());
+
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|f| {
+                    for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+                        for (role_name, font_id) in [
+                            ("m3e_display", m3e_display(22.0)),
+                            ("m3e_semibold", m3e_semibold(16.0)),
+                            ("m3e_medium", m3e_medium(14.0)),
+                            ("m3e_body", m3e_body(14.0)),
+                            ("m3e_mono_bold", m3e_mono_bold(13.0)),
+                        ] {
+                            assert!(
+                                f.has_glyph(&font_id, ch),
+                                "{pairing:?} {role_name} missing glyph '{ch}' (U+{:04X})",
+                                ch as u32
+                            );
+                        }
+                    }
+                });
+            });
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            display_heads.len(),
+            4,
+            "expected all 4 M3E font pairings to have distinct primary display heads on Windows, got {display_heads:?}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            display_heads.len() >= 3,
+            "expected distinct M3E display chains across pairings, got {display_heads:?}"
+        );
+    }
+
+    #[test]
+    fn editorial_preset_keeps_m3e_medium_non_italic_and_exposes_dedicated_italic() {
+        let defs = build_m3e_font_definitions(false, M3eFontPairing::Editorial);
+        let medium_head = &defs.families[&FontFamily::Name("m3e_medium".into())][0];
+        let display_head = &defs.families[&FontFamily::Name("m3e_display".into())][0];
+        let italic_head = &defs.families[&FontFamily::Name("m3e_italic".into())][0];
+        assert_eq!(medium_head, "gsf_medium");
+        assert_ne!(medium_head, "gsf_italic");
+        assert_eq!(display_head, "gsf_display_slant");
+        assert_eq!(italic_head, "gsf_italic");
+        assert_eq!(m3e_italic(14.0), FontId::new(14.0, FontFamily::Name("m3e_italic".into())));
+    }
+
+    #[test]
+    fn dedicated_display_tall_and_slant_axes_are_registered_across_all_pairings() {
+        let ctx = egui::Context::default();
+        for pairing in M3eFontPairing::ALL {
+            let defs = build_m3e_font_definitions(false, pairing);
+            for (fam, head) in [
+                ("m3e_display_tall", "gsf_display_tall"),
+                ("m3e_display_slant", "gsf_display_slant"),
+                ("m3e_display_round", "gsf_display_round"),
+                ("m3e_display_wide", "gsf_display_wide"),
+                ("m3e_display_ultra_tall", "gsf_display_ultra_tall"),
+                ("m3e_display_tall_thin", "gsf_display_tall_thin"),
+                ("m3e_display_black_round", "gsf_display_black_round"),
+                ("m3e_display_light", "gsf_display_light"),
+                ("m3e_display_slant_bold", "gsf_display_slant_bold"),
+            ] {
+                assert_eq!(
+                    defs.families[&FontFamily::Name(fam.into())][0],
+                    head
+                );
+            }
+        }
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert_eq!(
+                font_display_tall_thin(ctx, 24.0),
+                FontId::proportional(24.0)
+            );
+        });
+        install_m3e_fonts(&ctx, false, M3eFontPairing::Rounded);
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert_eq!(font_display_round(ctx, 24.0), m3e_display_round(24.0));
+            assert_eq!(font_display_tall(ctx, 24.0), m3e_display_tall(24.0));
+            assert_eq!(font_display_slant(ctx, 24.0), m3e_display_slant(24.0));
+            assert_eq!(font_display_wide(ctx, 24.0), m3e_display_wide(24.0));
+            assert_eq!(
+                font_display_ultra_tall(ctx, 24.0),
+                m3e_display_ultra_tall(24.0)
+            );
+            assert_eq!(
+                font_display_tall_thin(ctx, 24.0).family,
+                FontFamily::Name("m3e_display_tall_thin".into())
+            );
+            assert_eq!(
+                font_display_black_round(ctx, 24.0),
+                m3e_display_black_round(24.0)
+            );
+            assert_eq!(font_display_light(ctx, 24.0), m3e_display_light(24.0));
+            assert_eq!(font_display_slant_bold(ctx, 24.0), m3e_display_slant_bold(24.0));
+        });
+    }
+
+    fn sfnt_has_table(bytes: &[u8], tag: &[u8; 4]) -> bool {
+        if bytes.len() < 12 {
+            return false;
+        }
+        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        for i in 0..num_tables {
+            let off = 12 + i * 16;
+            if off + 4 <= bytes.len() && &bytes[off..off + 4] == tag {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn baked_google_sans_fonts_are_static_have_valid_space_advance_and_full_vietnamese_nfc() {
+        let viet_nfc = concat!(
+            "aàáảãạăằắẳẵặâầấẩẫậ",
+            "eèéẻẽẹêềếểễệ",
+            "iìíỉĩị",
+            "oòóỏõọôồốổỗộơờớởỡợ",
+            "uùúủũụưừứửữự",
+            "yỳýỷỹỵ",
+            "đ"
+        );
+        let all_baked = [
+            ("GoogleSansFlex-Body", GSF_BODY, true),
+            ("GoogleSansFlex-Medium", GSF_MEDIUM, true),
+            ("GoogleSansFlex-SemiBold", GSF_SEMIBOLD, true),
+            ("GoogleSansFlex-Italic", GSF_ITALIC, true),
+            ("GoogleSansFlex-DisplayRound", GSF_DISPLAY_ROUND, true),
+            ("GoogleSansFlex-DisplayTall", GSF_DISPLAY_TALL, false),
+            ("GoogleSansFlex-DisplaySlant", GSF_DISPLAY_SLANT, true),
+            ("GoogleSansFlex-DisplayWide", GSF_DISPLAY_WIDE, true),
+            (
+                "GoogleSansFlex-DisplayUltraTall",
+                GSF_DISPLAY_ULTRA_TALL,
+                true,
+            ),
+            (
+                "GoogleSansFlex-DisplayTallThin",
+                GSF_DISPLAY_TALL_THIN,
+                true,
+            ),
+            (
+                "GoogleSansFlex-DisplayBlackRound",
+                GSF_DISPLAY_BLACK_ROUND,
+                true,
+            ),
+            ("GoogleSansFlex-DisplayLight", GSF_DISPLAY_LIGHT, true),
+            ("GoogleSansFlex-DisplaySlantBold", GSF_DISPLAY_SLANT_BOLD, true),
+            ("GoogleSansCode-Medium", GSC_MEDIUM, true),
+            ("GoogleSansCode-Bold", GSC_BOLD, true),
+        ];
+
+        for (name, bytes, check_wide_space) in all_baked {
+            assert!(
+                !sfnt_has_table(bytes, b"fvar"),
+                "{name} must strip variable fvar table"
+            );
+            assert!(
+                !sfnt_has_table(bytes, b"gvar"),
+                "{name} must strip variable gvar table"
+            );
+
+            // Test each baked font in isolation (no Inter fallback) so U+0020 and Vietnamese
+            // coverage are guaranteed directly in the baked font itself.
+            let mut single = FontDefinitions::empty();
+            single
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+            single
+                .families
+                .insert(FontFamily::Proportional, vec![name.to_owned()]);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(single);
+            let font_sz = 24.0;
+            let _ = ctx.run(Default::default(), |ctx| {
+                ctx.fonts(|f| {
+                    let fid = FontId::new(font_sz, FontFamily::Proportional);
+                    let space_em = f.glyph_width(&fid, ' ') / font_sz;
+                    let min_space = if check_wide_space { 0.22 } else { 0.18 };
+                    assert!(
+                        space_em >= min_space,
+                        "{name} U+0020 advance width {space_em:.4} em < {min_space} em"
+                    );
+                    for ch in viet_nfc
+                        .chars()
+                        .chain(viet_nfc.chars().flat_map(char::to_uppercase))
+                    {
+                        assert!(
+                            f.has_glyph(&fid, ch),
+                            "{name} missing Vietnamese NFC glyph '{ch}' (U+{:04X})",
+                            ch as u32
+                        );
+                        let advance = f.glyph_width(&fid, ch);
+                        assert!(
+                            advance.is_finite() && advance > 0.0,
+                            "{name} invalid advance for '{ch}'"
                         );
                     }
                 });

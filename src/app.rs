@@ -36,10 +36,10 @@ use crate::ui::classic::{ClassicFrameInput, ClassicShell, arrive};
 use crate::ui::row_drag::RowDrag;
 use crate::ui::seek_wheel::SeekWheel;
 use crate::ui::state::{
-    AccountUiState, ArtistPageState, ArtistSubTab, DownloadsUiState, ExploreChartPage, ExploreState,
-    FeedState, HomeFeedState, LibrarySubTab, NavDestination, PagedListState, PlayerBarActions,
-    PlaylistPageState, SEARCH_DEBOUNCE_MS, SearchState, SearchTab, ToastUndoAction, ViewsActions,
-    WindowActions, looks_like_soundcloud_url,
+    AccountUiState, ArtistPageState, ArtistSubTab, DetailKindKey, DownloadsUiState, ExploreChartPage,
+    ExploreState, FeedState, HomeFeedState, LibrarySubTab, NavDestination, PagedListState,
+    PlayerBarActions, PlaylistPageState, SEARCH_DEBOUNCE_MS, SearchState, SearchTab, ToastUndoAction,
+    ViewKey, ViewsActions, WindowActions, looks_like_soundcloud_url,
 };
 use crate::ui::volume_wheel::{self, VolumeWheel};
 use crate::ui::wallpaper::WallpaperBackdrop;
@@ -90,6 +90,14 @@ enum SmtcPlaybackStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
+    JumpToVibe,
+    JumpToHome,
+    NextTab,
+    PrevTab,
+    JumpToTab1,
+    JumpToTab2,
+    JumpToTab3,
+    JumpToTab4,
     TogglePause,
     SeekBackward,
     SeekForward,
@@ -97,8 +105,14 @@ pub enum ShortcutAction {
     NextTrack,
     VolumeUp,
     VolumeDown,
+    ToggleMute,
+    ToggleQueue,
+    ToggleFocusView,
+    ToggleM3eStudio,
+    OpenFullSettings,
     FocusSearch,
     ToggleMiniPlayer,
+    ToggleFullscreen,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -180,6 +194,15 @@ enum SearchOutcome {
         playlist_id: u64,
         message: String,
     },
+    PlayPlaylistLoaded {
+        gen_id: u64,
+        playlist: PlaylistSummary,
+        tracks: Vec<Track>,
+    },
+    PlayPlaylistError {
+        gen_id: u64,
+        message: String,
+    },
     HomeFeedLoaded {
         gen_id: u64,
         quick_picks: Vec<Track>,
@@ -203,6 +226,11 @@ enum SearchOutcome {
         kind: ChartKind,
         genre_id: &'static str,
         message: String,
+    },
+    ExploreVibeFinished {
+        gen_id: u64,
+        vibe_id: &'static str,
+        result: Result<Vec<Track>, String>,
     },
     ExploreMoreLoaded {
         gen_id: u64,
@@ -250,6 +278,7 @@ type DbUiJob = Box<dyn FnOnce(&Db) + Send>;
 enum BgOutcome {
     LikedLoaded(Result<Vec<Track>, String>),
     HistoryLoaded(Result<Vec<PlayHistoryEntry>, String>),
+    ListeningStatsLoaded(bong::db::ListeningStatsSnapshot),
     LikeToggleFailed(String),
     RamSampled(ProcessMemoryMb),
 }
@@ -380,9 +409,12 @@ pub struct BongApp {
     sc: ScClient,
     engine: AudioEngine,
     pub shell: UiShell,
+    m3e_shell: crate::ui::m3e::M3eShellState,
+    last_non_zero_volume: f32,
     window_visible: bool,
     window_minimized: bool,
     window_fullscreen: bool,
+    pending_toggle_fullscreen: bool,
     theme_preset: ThemePreset,
     wallpaper_path: Option<String>,
     wallpaper_backdrop: WallpaperBackdrop,
@@ -407,10 +439,13 @@ pub struct BongApp {
     playlist_page: Option<PlaylistPageState>,
     playlist_cancel: Option<CancellationToken>,
     playlist_req_gen: u64,
+    play_playlist_cancel: Option<CancellationToken>,
+    play_playlist_req_gen: u64,
     playlist_cache: HashMap<u64, CachedPlaylistPage>,
     playlist_cache_order: VecDeque<u64>,
     explore_state: ExploreState,
     explore_cancel: Option<CancellationToken>,
+    explore_vibe_cancel: Option<CancellationToken>,
     explore_more_cancel: Option<CancellationToken>,
     home_feed: HomeFeedState,
     home_feed_auto_started: bool,
@@ -462,6 +497,14 @@ pub struct BongApp {
     ram: ProcessMemoryMb,
     last_ram_sample: Instant,
     last_history_gen: u64,
+    listening_stats_last_tick: Option<Instant>,
+    listening_stats_accum_secs: f64,
+    listening_stats_track_play_secs: f64,
+    listening_stats_last_track_id: Option<u64>,
+    listening_stats_counted_track_id: Option<u64>,
+    listening_stats_pending_secs: u64,
+    listening_stats_pending_tracks: u64,
+    listening_stats_last_flush: Instant,
     gpu_adapter_name: String,
     smtc_tx: Option<mpsc::Sender<SmtcCmd>>,
     smtc_worker: Option<std::thread::JoinHandle<()>>,
@@ -470,6 +513,7 @@ pub struct BongApp {
     smtc_last_pos_ms: u64,
     smtc_last_sync: Instant,
     last_screen_rect: Option<egui::Rect>,
+    disc_motion_active_last_frame: bool,
     equalizer_active_last_frame: bool,
     last_applied_dsp: bong::config::AudioDspConfig,
     pending_toggle_mini_player: bool,
@@ -479,6 +523,17 @@ pub struct BongApp {
 
 impl Drop for BongApp {
     fn drop(&mut self) {
+        if self.listening_stats_pending_secs > 0 || self.listening_stats_pending_tracks > 0 {
+            let secs = self.listening_stats_pending_secs;
+            let tracks = self.listening_stats_pending_tracks;
+            self.listening_stats_pending_secs = 0;
+            self.listening_stats_pending_tracks = 0;
+            let _ = self.db.increment_daily_listening_stats(
+                &bong::db::today_ymd(),
+                secs,
+                tracks,
+            );
+        }
         // Break any closure-held `AudioEngine` / `DownloadManager` references before runtime shutdown.
         self.engine.clear_ui_wakeup();
         self.download_mgr.clear_ui_wakeup();
@@ -599,6 +654,12 @@ impl BongApp {
         };
         let now = Instant::now();
         let explore_state = ExploreState::default();
+        let initial_vol = engine.snapshot().volume.clamp(0.05, 1.0);
+        let initial_stats = db
+            .get_listening_stats_snapshot(&bong::db::today_ymd(), 112)
+            .unwrap_or_default();
+        let mut m3e_shell = crate::ui::m3e::M3eShellState::default();
+        m3e_shell.set_listening_stats(initial_stats);
 
         Self {
             rt,
@@ -606,9 +667,12 @@ impl BongApp {
             sc,
             engine,
             shell,
+            m3e_shell,
+            last_non_zero_volume: initial_vol,
             window_visible: true,
             window_minimized: false,
             window_fullscreen: false,
+            pending_toggle_fullscreen: false,
             theme_preset,
             wallpaper_path,
             wallpaper_backdrop: WallpaperBackdrop::default(),
@@ -633,10 +697,13 @@ impl BongApp {
             playlist_page: None,
             playlist_cancel: None,
             playlist_req_gen: 0,
+            play_playlist_cancel: None,
+            play_playlist_req_gen: 0,
             playlist_cache: HashMap::new(),
             playlist_cache_order: VecDeque::new(),
             explore_state,
             explore_cancel: None,
+            explore_vibe_cancel: None,
             explore_more_cancel: None,
             home_feed: HomeFeedState::default(),
             home_feed_auto_started: false,
@@ -688,6 +755,14 @@ impl BongApp {
             ram: read_process_memory_mb(),
             last_ram_sample: now,
             last_history_gen: 0,
+            listening_stats_last_tick: None,
+            listening_stats_accum_secs: 0.0,
+            listening_stats_track_play_secs: 0.0,
+            listening_stats_last_track_id: None,
+            listening_stats_counted_track_id: None,
+            listening_stats_pending_secs: 0,
+            listening_stats_pending_tracks: 0,
+            listening_stats_last_flush: now,
             gpu_adapter_name,
             smtc_tx,
             smtc_worker,
@@ -696,6 +771,7 @@ impl BongApp {
             smtc_last_pos_ms: 0,
             smtc_last_sync: now,
             last_screen_rect: None,
+            disc_motion_active_last_frame: false,
             equalizer_active_last_frame: false,
             last_applied_dsp,
             pending_toggle_mini_player: false,
@@ -793,7 +869,42 @@ impl BongApp {
         self.download_mgr.set_ui_wakeup(wakeup);
     }
 
-    fn poll_download_events(&mut self) {
+    fn show_toast(
+        &mut self,
+        ctx: &egui::Context,
+        message: impl Into<String>,
+        undo: Option<ToastUndoAction>,
+    ) {
+        self.shell.classic_mut().toast.show(message, undo, Instant::now());
+        ctx.request_repaint();
+    }
+
+    fn remove_queue_track_with_toast(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        expected_id: Option<u64>,
+    ) {
+        let state = self.engine.snapshot();
+        let Some(track) = state.queue.get(index).filter(|track| {
+            expected_id.is_none_or(|id| track.id == id)
+        }) else {
+            return;
+        };
+        let track = track.clone();
+        self.engine.remove_from_queue(index);
+        self.auto_vibe_last_triggered = None;
+        let post = self.engine.snapshot();
+        self.maybe_trigger_auto_vibe(ctx, &post);
+        let msg = format!(
+            "{}: \"{}\"",
+            crate::ui::i18n::m3e_text(self.lang(), crate::ui::i18n::M3eTextKey::RemovedFromQueue),
+            track.title,
+        );
+        self.show_toast(ctx, msg, Some(ToastUndoAction::RestoreQueueTrack { index, track }));
+    }
+
+    fn poll_download_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.download_rx.try_recv() {
             match &ev {
                 DownloadEvent::Completed { item } => {
@@ -804,20 +915,14 @@ impl BongApp {
                         );
                     }
                     let msg = format!("{}: {}", self.tr("Đã tải xong", "Downloaded"), item.title);
-                    self.shell
-                        .classic_mut()
-                        .toast
-                        .show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 DownloadEvent::Failed { title, error, .. } => {
                     let msg = format!(
                         "{} ({title}): {error}",
                         self.tr("Tải thất bại", "Download failed")
                     );
-                    self.shell
-                        .classic_mut()
-                        .toast
-                        .show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 DownloadEvent::Removed { track_id } => {
                     if let Some(prev) = self
@@ -842,10 +947,7 @@ impl BongApp {
                             format!("Removed {removed_count} downloaded tracks")
                         }
                     };
-                    self.shell
-                        .classic_mut()
-                        .toast
-                        .show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 DownloadEvent::Queued { track } => {
                     let lang = self.lang();
@@ -856,6 +958,7 @@ impl BongApp {
                         0.0,
                         Instant::now(),
                     );
+                    ctx.request_repaint();
                 }
                 DownloadEvent::Progress {
                     track_id, progress, ..
@@ -872,6 +975,7 @@ impl BongApp {
                                 *progress,
                                 Instant::now(),
                             );
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -879,6 +983,7 @@ impl BongApp {
                     let toast = &mut self.shell.classic_mut().toast;
                     if toast.download.is_some_and(|(id, _)| id == *track_id) {
                         toast.clear();
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -901,10 +1006,25 @@ impl BongApp {
         self.engine.clone()
     }
 
+    #[inline]
+    fn is_m3e_active(&self) -> bool {
+        self.shell.classic().appearance.ui_family == bong::config::UiFamily::M3eExpressive
+            && !self.is_mini_player()
+    }
+
+    pub fn cancel_row_drag(&mut self, ctx: &egui::Context) {
+        self.row_drag = None;
+        self.shell.classic_mut().row_drag_active = false;
+        ctx.stop_dragging();
+    }
+
     pub fn set_window_visibility(&mut self, visible: bool, minimized: bool) {
         self.window_visible = visible;
         self.window_minimized = minimized;
         self.engine.set_window_hidden(!visible || minimized);
+        if !visible || minimized {
+            self.m3e_shell.release_wallpaper_buffers();
+        }
     }
 
     pub fn evict_non_pinned_artwork(&mut self) {
@@ -943,6 +1063,8 @@ impl BongApp {
             self.search_state.playlists_loaded = false;
             self.search_state.artists_loaded = false;
         }
+
+        self.m3e_shell.release_wallpaper_buffers();
     }
 
     pub fn set_window_fullscreen(&mut self, fullscreen: bool) {
@@ -957,12 +1079,17 @@ impl BongApp {
     pub fn on_gpu_device_reset(&mut self, ctx: &egui::Context) {
         self.artwork.clear_gpu_textures();
         self.wallpaper_backdrop.clear();
+        self.m3e_shell.on_gpu_device_reset();
         self.shell.classic_mut().clear_gpu_textures(ctx);
         self.apply_initial_ui(ctx);
     }
 
     pub fn clear_rgba(&self) -> [f32; 4] {
-        self.shell.clear_rgba()
+        if self.is_m3e_active() {
+            self.m3e_shell.clear_rgba()
+        } else {
+            self.shell.clear_rgba()
+        }
     }
 
     pub fn smooth_scroll(&self) -> bool {
@@ -970,7 +1097,11 @@ impl BongApp {
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.shell.has_active_animation()
+        if self.is_m3e_active() {
+            self.m3e_shell.needs_repaint() || self.shell.classic().arrive_active
+        } else {
+            self.shell.has_active_animation()
+        }
     }
 
     pub fn has_active_scroll(&self) -> bool {
@@ -978,11 +1109,23 @@ impl BongApp {
     }
 
     pub fn is_backdrop_animating(&self) -> bool {
-        self.shell.classic().is_backdrop_animating()
+        if self.is_m3e_active() {
+            false
+        } else {
+            self.shell.classic().is_backdrop_animating()
+        }
     }
 
     pub fn is_shader_only_animating(&self) -> bool {
-        self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
+        if self.is_m3e_active() {
+            self.was_playing_last_frame
+        } else {
+            self.shell.classic().is_shader_only_animating() || self.was_playing_last_frame
+        }
+    }
+
+    pub fn is_disc_motion_active(&self) -> bool {
+        self.disc_motion_active_last_frame
     }
 
     pub fn is_equalizer_active(&self) -> bool {
@@ -995,6 +1138,80 @@ impl BongApp {
 
     pub fn take_tab_changed(&mut self) -> bool {
         self.shell.take_tab_changed()
+    }
+
+    fn tick_listening_stats(&mut self, ctx: Option<&egui::Context>, state: &AudioState, now: Instant) {
+        let cur_track_id = state.active_track.as_ref().map(|t| t.id);
+        if cur_track_id != self.listening_stats_last_track_id {
+            self.listening_stats_last_track_id = cur_track_id;
+            self.listening_stats_track_play_secs = 0.0;
+            self.listening_stats_counted_track_id = None;
+        }
+
+        let actively_playing =
+            state.is_playing && !state.is_buffering && cur_track_id.is_some();
+        if actively_playing {
+            if let Some(prev) = self.listening_stats_last_tick {
+                let dt = now.saturating_duration_since(prev).as_secs_f64().min(2.0);
+                if dt > 0.0 {
+                    self.listening_stats_accum_secs += dt;
+                    self.listening_stats_track_play_secs += dt;
+                    let whole_secs = self.listening_stats_accum_secs.floor() as u64;
+                    if whole_secs > 0 {
+                        self.listening_stats_accum_secs -= whole_secs as f64;
+                        self.listening_stats_pending_secs =
+                            self.listening_stats_pending_secs.saturating_add(whole_secs);
+                    }
+                    if let Some(tid) = cur_track_id {
+                        if self.listening_stats_counted_track_id != Some(tid)
+                            && self.listening_stats_track_play_secs >= 3.0
+                        {
+                            self.listening_stats_counted_track_id = Some(tid);
+                            self.listening_stats_pending_tracks =
+                                self.listening_stats_pending_tracks.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            self.listening_stats_last_tick = Some(now);
+        } else {
+            self.listening_stats_last_tick = None;
+        }
+
+        let due = self.listening_stats_pending_tracks > 0
+            || self.listening_stats_pending_secs >= 15
+            || (!actively_playing && self.listening_stats_pending_secs > 0);
+        if due && now.saturating_duration_since(self.listening_stats_last_flush) >= Duration::from_secs(2)
+        {
+            self.flush_listening_stats_async(ctx, now);
+        }
+    }
+
+    fn flush_listening_stats_async(&mut self, ctx: Option<&egui::Context>, now: Instant) {
+        let add_secs = self.listening_stats_pending_secs;
+        let add_tracks = self.listening_stats_pending_tracks;
+        if add_secs == 0 && add_tracks == 0 {
+            return;
+        }
+        self.listening_stats_pending_secs = 0;
+        self.listening_stats_pending_tracks = 0;
+        self.listening_stats_last_flush = now;
+        let bg_tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.cloned();
+        let _ = self.db_ui_tx.send(Box::new(move |db| {
+            let today = bong::db::today_ymd();
+            if db
+                .increment_daily_listening_stats(&today, add_secs, add_tracks)
+                .is_ok()
+            {
+                if let Ok(snap) = db.get_listening_stats_snapshot(&today, 112) {
+                    let _ = bg_tx.send(BgOutcome::ListeningStatsLoaded(snap));
+                    if let Some(ctx) = repaint_ctx {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }));
     }
 
     fn refresh_liked(&self, ctx: &egui::Context) {
@@ -1389,6 +1606,51 @@ impl BongApp {
         });
     }
 
+    fn select_explore_vibe(&mut self, ctx: &egui::Context, vibe_id: &'static str) {
+        let explore = &mut self.explore_state;
+        explore.selected_vibe_id = vibe_id;
+        explore.error_msg = None;
+        explore.vibe_error_msg = None;
+        let vibe = explore.selected_vibe();
+        if explore.loading_vibe == Some(vibe.id) {
+            return;
+        }
+
+        if let Some(prev) = self.explore_vibe_cancel.take() {
+            prev.cancel();
+        }
+        if explore
+            .tracks_by_vibe
+            .get(vibe.id)
+            .is_some_and(|tracks| !tracks.is_empty())
+        {
+            explore.loading_vibe = None;
+            return;
+        }
+
+        explore.vibe_request_gen = explore.vibe_request_gen.wrapping_add(1);
+        let gen_id = explore.vibe_request_gen;
+        explore.loading_vibe = Some(vibe.id);
+        let cancel = CancellationToken::new();
+        self.explore_vibe_cancel = Some(cancel.clone());
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let result = match sc.search_tracks(vibe.query, 30, &cancel).await {
+                Ok(tracks) => Ok(tracks),
+                Err(ScError::Cancelled) => return,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(SearchOutcome::ExploreVibeFinished {
+                gen_id,
+                vibe_id: vibe.id,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+
     fn load_more_explore(&mut self, ctx: &egui::Context) {
         let key = (self.explore_state.kind, self.explore_state.selected_genre_id);
         let Some(next_href) = self
@@ -1467,13 +1729,13 @@ impl BongApp {
                 self.tr("Đã bỏ khỏi bài hát đã thích", "Removed from likes")
                     .to_string()
             };
-            self.shell.classic_mut().toast.show(
+            self.show_toast(
+                ctx,
                 msg,
                 Some(ToastUndoAction::RestoreLike {
                     track: track.clone(),
                     was_liked,
                 }),
-                Instant::now(),
             );
         }
         let track_db = track.clone();
@@ -2475,6 +2737,66 @@ impl BongApp {
         ctx.request_repaint();
     }
 
+    fn cancel_pending_play_playlist(&mut self) {
+        if let Some(prev) = self.play_playlist_cancel.take() {
+            prev.cancel();
+        }
+        self.play_playlist_req_gen = self.play_playlist_req_gen.wrapping_add(1);
+    }
+
+    fn play_playlist_immediately(&mut self, ctx: &egui::Context, playlist: PlaylistSummary) {
+        self.cancel_pending_play_playlist();
+        let now = Instant::now();
+        let cached_tracks = self.playlist_cache.get(&playlist.id).and_then(|cached| {
+            (now.saturating_duration_since(cached.fetched_at) < FEED_CACHE_TTL
+                && !cached.state.tracks.is_empty())
+            .then(|| cached.state.tracks.clone())
+        });
+        if let Some(tracks) = cached_tracks {
+            self.shell.classic_mut().seek_latch.clear();
+            self.cancel_auto_vibe_refill();
+            self.auto_vibe_last_triggered = None;
+            self.engine.set_queue_and_play(tracks, 0);
+            ctx.request_repaint();
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        self.play_playlist_cancel = Some(cancel.clone());
+        let gen_id = self.play_playlist_req_gen;
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let res = if let Some(ref urn) = playlist.system_urn {
+                sc.fetch_system_playlist(urn, &cancel).await
+            } else {
+                sc.fetch_playlist_tracks(playlist.id, &cancel)
+                    .await
+                    .map(|tracks| (playlist.clone(), tracks))
+            };
+            match res {
+                Ok((summary, tracks)) => {
+                    let _ = tx.send(SearchOutcome::PlayPlaylistLoaded {
+                        gen_id,
+                        playlist: summary,
+                        tracks,
+                    });
+                    repaint_ctx.request_repaint();
+                }
+                Err(ScError::Cancelled) => {}
+                Err(err) => {
+                    let _ = tx.send(SearchOutcome::PlayPlaylistError {
+                        gen_id,
+                        message: err.to_string(),
+                    });
+                    repaint_ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     fn spawn_background_resolve_and_play(&self, ctx: &egui::Context, permalink_url: &str) {
         let url = permalink_url.to_string();
         let sc = self.sc.clone();
@@ -3283,6 +3605,52 @@ impl BongApp {
                         }
                     }
                 }
+                SearchOutcome::PlayPlaylistLoaded {
+                    gen_id,
+                    playlist,
+                    tracks,
+                } => {
+                    if gen_id != self.play_playlist_req_gen {
+                        continue;
+                    }
+                    self.play_playlist_cancel = None;
+                    let total_expected = tracks.len();
+                    let cached_state = PlaylistPageState {
+                        playlist: playlist.clone(),
+                        slots: Vec::new(),
+                        tracks: tracks.clone(),
+                        hydrated_map: HashMap::new(),
+                        total_expected,
+                        hydrated_count: total_expected,
+                        is_initial_loading: false,
+                        is_hydrating_more: false,
+                        error_msg: None,
+                        previous_nav: self.shell.classic().nav,
+                        request_gen: 0,
+                    };
+                    insert_lru_cache(
+                        &mut self.playlist_cache,
+                        &mut self.playlist_cache_order,
+                        PLAYLIST_CACHE_CAP,
+                        playlist.id,
+                        CachedPlaylistPage {
+                            fetched_at: Instant::now(),
+                            state: cached_state,
+                        },
+                    );
+                    if !tracks.is_empty() {
+                        self.shell.classic_mut().seek_latch.clear();
+                        self.cancel_auto_vibe_refill();
+                        self.auto_vibe_last_triggered = None;
+                        self.engine.set_queue_and_play(tracks, 0);
+                    }
+                }
+                SearchOutcome::PlayPlaylistError { gen_id, message } => {
+                    if gen_id == self.play_playlist_req_gen {
+                        self.play_playlist_cancel = None;
+                        self.error_msg = Some(message);
+                    }
+                }
                 SearchOutcome::HomeFeedLoaded {
                     gen_id,
                     quick_picks,
@@ -3351,6 +3719,24 @@ impl BongApp {
                         self.explore_state.loading_key = None;
                     }
                     self.explore_state.error_msg = Some(message);
+                }
+                SearchOutcome::ExploreVibeFinished {
+                    gen_id,
+                    vibe_id,
+                    result,
+                } => {
+                    let explore = &mut self.explore_state;
+                    if gen_id != explore.vibe_request_gen || explore.loading_vibe != Some(vibe_id) {
+                        continue;
+                    }
+                    self.explore_vibe_cancel = None;
+                    explore.loading_vibe = None;
+                    match result {
+                        Ok(tracks) => {
+                            explore.tracks_by_vibe.insert(vibe_id, tracks);
+                        }
+                        Err(message) => explore.vibe_error_msg = Some(message),
+                    }
                 }
                 SearchOutcome::ExploreMoreLoaded {
                     gen_id,
@@ -3543,6 +3929,9 @@ impl BongApp {
                         crate::ui::i18n::tr(lang, "Không tải được lịch sử", "Failed to load history")
                     ));
                 }
+                BgOutcome::ListeningStatsLoaded(snap) => {
+                    self.m3e_shell.set_listening_stats(snap);
+                }
                 BgOutcome::LikeToggleFailed(err) => {
                     self.error_msg = Some(format!(
                         "{}: {err}",
@@ -3589,7 +3978,7 @@ impl BongApp {
                 "Opening SoundCloud sign-in window...",
             )
             .to_string();
-        self.shell.classic_mut().toast.show(msg, None, Instant::now());
+        self.show_toast(ctx, msg, None);
     }
 
     fn complete_sign_in_with_token(&mut self, ctx: &egui::Context, token: SecretToken) {
@@ -3940,8 +4329,7 @@ impl BongApp {
                 "SoundCloud session expired. Please sign in again.",
             )
             .to_string();
-        self.shell.classic_mut().toast.show(msg, None, Instant::now());
-        ctx.request_repaint();
+        self.show_toast(ctx, msg, None);
     }
 
     fn sign_out(&mut self, ctx: &egui::Context) {
@@ -3960,8 +4348,7 @@ impl BongApp {
         let msg = self
             .tr("Đã đăng xuất khỏi SoundCloud", "Signed out of SoundCloud")
             .to_string();
-        self.shell.classic_mut().toast.show(msg, None, Instant::now());
-        ctx.request_repaint();
+        self.show_toast(ctx, msg, None);
     }
 
     fn poll_auth_events(&mut self, ctx: &egui::Context) {
@@ -3976,19 +4363,19 @@ impl BongApp {
                     let msg = self
                         .tr("Đã hủy đăng nhập SoundCloud", "SoundCloud sign-in cancelled")
                         .to_string();
-                    self.shell.classic_mut().toast.show(msg, None, Instant::now());
+                    self.show_toast(ctx, msg, None);
                 }
                 Ok(SignInResult::Unavailable(reason)) => {
                     self.account.is_signing_in = false;
                     self.account.status_error = Some(reason.clone());
                     self.account.popover_open = true;
                     self.account.manual_token_open = true;
-                    self.shell.classic_mut().toast.show(reason, None, Instant::now());
+                    self.show_toast(ctx, reason, None);
                 }
                 Ok(SignInResult::Failed(reason)) => {
                     self.account.is_signing_in = false;
                     self.account.status_error = Some(reason.clone());
-                    self.shell.classic_mut().toast.show(reason, None, Instant::now());
+                    self.show_toast(ctx, reason, None);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.account.is_signing_in = false;
@@ -4016,10 +4403,7 @@ impl BongApp {
                     self.account.profile = Some(profile);
                     if is_fresh_login {
                         let msg = format!("{}: {name}", self.tr("Đã đăng nhập", "Signed in as"));
-                        self.shell
-                            .classic_mut()
-                            .toast
-                            .show(msg, None, Instant::now());
+                        self.show_toast(ctx, msg, None);
                     }
                     self.sync_all_account_data(ctx, true);
                 }
@@ -4029,7 +4413,7 @@ impl BongApp {
                     }
                     self.account.is_loading_profile = false;
                     self.account.status_error = Some(message.clone());
-                    self.shell.classic_mut().toast.show(message, None, Instant::now());
+                    self.show_toast(ctx, message, None);
                 }
                 AuthOutcome::FeedLoaded {
                     auth_gen,
@@ -4308,7 +4692,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã sao chép liên kết SoundCloud", "Copied SoundCloud link")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if let Some(url) = actions.open_external_url {
             if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
@@ -4368,7 +4752,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã xóa bản tải xuống", "Removed download")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
     }
 
@@ -4393,6 +4777,7 @@ impl BongApp {
 
         if let Some((tracks, idx)) = actions.set_queue_and_play {
             self.row_drag = None;
+            self.cancel_pending_play_playlist();
             self.shell.classic_mut().seek_latch.clear();
             self.cancel_auto_vibe_refill();
             self.auto_vibe_last_triggered = None;
@@ -4418,7 +4803,7 @@ impl BongApp {
                 self.engine.enqueue(track);
             }
             let msg = format!("{}: \"{title}\"", self.tr("Sẽ phát tiếp theo", "Playing next"));
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
             queue_mutated = true;
         }
         if let Some(track) = actions.enqueue {
@@ -4428,7 +4813,7 @@ impl BongApp {
                 "{}: \"{title}\"",
                 self.tr("Đã thêm vào hàng đợi", "Added to queue")
             );
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
             queue_mutated = true;
         }
         if let Some(url) = actions.copy_url {
@@ -4436,13 +4821,14 @@ impl BongApp {
             let msg = self
                 .tr("Đã sao chép liên kết SoundCloud", "Copied SoundCloud link")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if let Some(track) = actions.toggle_like {
             self.toggle_like_track_with_toast(ctx, &track, true);
             queue_mutated = true;
         }
         if let Some(idx) = actions.play_queue_index {
+            self.cancel_pending_play_playlist();
             self.shell.classic_mut().seek_latch.clear();
             self.auto_vibe_last_triggered = None;
             self.engine.play_queue_index(idx);
@@ -4451,11 +4837,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(idx) = actions.remove_queue_index {
-            self.engine.remove_from_queue(idx);
-            self.auto_vibe_last_triggered = None;
-            let post = self.engine.snapshot();
-            self.maybe_trigger_auto_vibe(ctx, &post);
-            queue_mutated = true;
+            self.remove_queue_track_with_toast(ctx, idx, None);
         }
         if let Some((from, gap, expected_id)) = actions.reorder_queue {
             if self.engine.reorder_queue(from, gap, expected_id) {
@@ -4475,7 +4857,7 @@ impl BongApp {
                 "{}: \"{title}\"",
                 self.tr("Đã thêm vào hàng đợi", "Added to queue")
             );
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
             queue_mutated = true;
         }
         if actions.clear_queue {
@@ -4493,6 +4875,7 @@ impl BongApp {
             queue_mutated = true;
         }
         if let Some(entry) = actions.play_history_entry {
+            self.cancel_pending_play_playlist();
             self.shell.classic_mut().seek_latch.clear();
             self.auto_vibe_last_triggered = None;
             if let Some(q_idx) = state.queue.iter().position(|t| t.id == entry.track_id) {
@@ -4527,13 +4910,13 @@ impl BongApp {
         if actions.refresh_history {
             self.refresh_history(ctx);
         }
+        let reset_subtab_scroll = !self.is_m3e_active();
         if let Some(sub) = actions.switch_library_subtab {
             {
                 let classic = self.shell.classic_mut();
                 classic.library_subtab = sub;
                 classic.now_playing_open = false;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
+                classic.pending_scroll_reset |= reset_subtab_scroll;
             }
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(ctx),
@@ -4555,14 +4938,17 @@ impl BongApp {
                 LibrarySubTab::Downloads => {}
             }
         }
+        if let Some(vibe_id) = actions.select_explore_vibe {
+            self.select_explore_vibe(ctx, vibe_id);
+            ctx.request_repaint();
+        }
         if let Some(kind) = actions.select_explore_kind {
             let genre_id = self.explore_state.selected_genre_id;
             self.select_explore_chart(ctx, kind, genre_id, false);
             {
                 let classic = self.shell.classic_mut();
                 classic.now_playing_open = false;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
+                classic.pending_scroll_reset |= reset_subtab_scroll;
             }
             ctx.request_repaint();
         }
@@ -4572,8 +4958,7 @@ impl BongApp {
             {
                 let classic = self.shell.classic_mut();
                 classic.now_playing_open = false;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
+                classic.pending_scroll_reset |= reset_subtab_scroll;
             }
             ctx.request_repaint();
         }
@@ -4583,11 +4968,7 @@ impl BongApp {
         }
         if let Some(tab) = actions.select_search_tab {
             self.select_search_tab(ctx, tab);
-            {
-                let classic = self.shell.classic_mut();
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-            }
+            self.shell.classic_mut().pending_scroll_reset |= reset_subtab_scroll;
             ctx.request_repaint();
         }
         if let Some(tab) = actions.load_more_search {
@@ -4596,11 +4977,7 @@ impl BongApp {
         }
         if let Some(tab) = actions.select_artist_tab {
             self.select_artist_tab(ctx, tab, false);
-            {
-                let classic = self.shell.classic_mut();
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-            }
+            self.shell.classic_mut().pending_scroll_reset |= reset_subtab_scroll;
             ctx.request_repaint();
         }
         if let Some(tab) = actions.load_more_artist_tab {
@@ -4617,7 +4994,7 @@ impl BongApp {
                     bong::config::AppLanguage::Vi => format!("Đã thêm {count} bài vào hàng đợi"),
                     bong::config::AppLanguage::En => format!("Added {count} tracks to queue"),
                 };
-                self.shell.classic_mut().toast.show(msg, None, Instant::now());
+                self.show_toast(ctx, msg, None);
                 queue_mutated = true;
             }
         }
@@ -4667,6 +5044,9 @@ impl BongApp {
         }
         if let Some(playlist) = actions.open_playlist_detail {
             self.open_playlist_page(ctx, playlist, false);
+        }
+        if let Some(playlist) = actions.play_playlist {
+            self.play_playlist_immediately(ctx, playlist);
         }
         if actions.close_playlist_page || actions.close_search_detail {
             if let Some(prev) = self.playlist_cancel.take() {
@@ -4770,7 +5150,7 @@ impl BongApp {
                     .tr("oauth_token không hợp lệ.", "Invalid oauth_token.")
                     .to_string();
                 self.account.status_error = Some(msg.clone());
-                self.shell.classic_mut().toast.show(msg, None, Instant::now());
+                self.show_toast(ctx, msg, None);
             }
         }
         if actions.sign_out {
@@ -4824,7 +5204,7 @@ impl BongApp {
             let msg = self
                 .tr("Đã xóa bản tải xuống", "Removed download")
                 .to_string();
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if let Some((playlist_id, tracks)) = actions.download_playlist_tracks {
             let queued = self.download_mgr.enqueue_batch(tracks, Some(playlist_id));
@@ -4844,7 +5224,7 @@ impl BongApp {
                 )
                 .to_string()
             };
-            self.shell.classic_mut().toast.show(msg, None, Instant::now());
+            self.show_toast(ctx, msg, None);
         }
         if actions.open_downloads_dir {
             let dir = self.downloads_ui.downloads_dir.clone();
@@ -4873,7 +5253,37 @@ impl BongApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, state: &AudioState) {
-        if !ctx.wants_keyboard_input()
+        let m3e_active = self.is_m3e_active();
+        let hotkey_recording = ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::new(crate::ui::hotkeys::HOTKEY_RECORDING_KEY))
+                .unwrap_or(false)
+        });
+        let search_owns_keyboard = self.shell.classic().search_bar.focus_requested
+            || (m3e_active && self.m3e_shell.search_pill_had_focus_last_frame());
+        if m3e_active {
+            if !hotkey_recording
+                && self.shell.classic().search_bar.focus_requested
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.shell.classic_mut().search_bar.focus_requested = false;
+                ctx.request_repaint();
+            } else {
+                let mut toggle_fs = false;
+                if self.m3e_shell.handle_escape(
+                    ctx,
+                    &mut self.account,
+                    self.window_fullscreen,
+                    &mut toggle_fs,
+                ) {
+                    if toggle_fs {
+                        self.pending_toggle_fullscreen = true;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        } else if !hotkey_recording
+            && !search_owns_keyboard
+            && !ctx.wants_keyboard_input()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             let classic = self.shell.classic_mut();
@@ -4886,9 +5296,91 @@ impl BongApp {
             }
         }
 
-        for (action, repeat) in consume_shortcut_actions_with_repeat(ctx) {
+        let active_hotkeys = self.shell.classic().appearance.m3e.hotkeys.clone();
+        self.m3e_shell.set_queue_shortcut_down(
+            m3e_active
+                && !hotkey_recording
+                && !search_owns_keyboard
+                && queue_shortcut_held(ctx, &active_hotkeys),
+        );
+        for (action, repeat) in consume_shortcut_actions_with_config(
+            ctx,
+            &active_hotkeys,
+            search_owns_keyboard,
+            hotkey_recording,
+        ) {
             match action {
+                ShortcutAction::JumpToVibe
+                | ShortcutAction::JumpToHome
+                | ShortcutAction::NextTab
+                | ShortcutAction::PrevTab
+                | ShortcutAction::JumpToTab1
+                | ShortcutAction::JumpToTab2
+                | ShortcutAction::JumpToTab3
+                | ShortcutAction::JumpToTab4 => {
+                    if m3e_active && !repeat {
+                        use crate::ui::m3e::shell::M3eDestination as D;
+                        let nav_opt = match action {
+                            ShortcutAction::JumpToVibe | ShortcutAction::JumpToTab1 => {
+                                self.m3e_shell.jump_to_destination(D::Bento)
+                            }
+                            ShortcutAction::JumpToHome | ShortcutAction::JumpToTab2 => {
+                                self.m3e_shell.jump_to_destination(D::Home)
+                            }
+                            ShortcutAction::JumpToTab3 => {
+                                self.m3e_shell.jump_to_destination(D::Explore)
+                            }
+                            ShortcutAction::JumpToTab4 => {
+                                self.m3e_shell.jump_to_destination(D::Library)
+                            }
+                            ShortcutAction::NextTab => self.m3e_shell.cycle_top_tab(1),
+                            ShortcutAction::PrevTab => self.m3e_shell.cycle_top_tab(-1),
+                            _ => None,
+                        };
+                        if let Some(nav) = nav_opt {
+                            let classic = self.shell.classic_mut();
+                            classic.nav = nav;
+                            classic.pending_scroll_reset = true;
+                            classic.tab_changed_this_frame = true;
+                        }
+                        self.pending_toggle_fullscreen |= self.window_fullscreen;
+                        self.apply_views_actions(
+                            ctx,
+                            state,
+                            ViewsActions {
+                                close_playlist_page: self.playlist_page.is_some(),
+                                close_artist_page: self.artist_page.is_some(),
+                                ..Default::default()
+                            },
+                        );
+                        ctx.request_repaint();
+                    }
+                }
+                ShortcutAction::ToggleM3eStudio => {
+                    if m3e_active && !repeat {
+                        self.m3e_shell.toggle_settings();
+                        ctx.request_repaint();
+                    }
+                }
+                ShortcutAction::OpenFullSettings => {
+                    if m3e_active && !repeat {
+                        let detail_open =
+                            self.playlist_page.is_some() || self.artist_page.is_some();
+                        if self.m3e_shell.toggle_full_settings(detail_open) {
+                            self.pending_toggle_fullscreen |= self.window_fullscreen;
+                            self.apply_views_actions(ctx, state, ViewsActions {
+                                close_playlist_page: self.playlist_page.is_some(),
+                                close_artist_page: self.artist_page.is_some(),
+                                ..Default::default()
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
+                }
                 ShortcutAction::FocusSearch => {
+                    if m3e_active {
+                        self.m3e_shell.close_focus();
+                    }
                     let classic = self.shell.classic_mut();
                     classic.now_playing_open = false;
                     classic.search_bar.focus_requested = true;
@@ -4896,6 +5388,10 @@ impl BongApp {
                 }
                 ShortcutAction::ToggleMiniPlayer => {
                     self.pending_toggle_mini_player = true;
+                }
+                ShortcutAction::ToggleFullscreen => {
+                    self.pending_toggle_fullscreen = true;
+                    ctx.request_repaint();
                 }
                 ShortcutAction::TogglePause => {
                     self.was_playing_last_frame = false;
@@ -4921,6 +5417,50 @@ impl BongApp {
                 ShortcutAction::VolumeDown => {
                     let step = self.shell.classic().appearance.volume_step as f32 / 100.0;
                     self.engine.set_volume((state.volume - step).clamp(0.0, 1.0));
+                }
+                ShortcutAction::ToggleMute => {
+                    if state.volume > 0.01 {
+                        self.last_non_zero_volume = state.volume;
+                        self.engine.set_volume(0.0);
+                    } else {
+                        let restore = self.last_non_zero_volume.clamp(0.05, 1.0);
+                        self.engine.set_volume(restore);
+                    }
+                    ctx.request_repaint();
+                }
+                ShortcutAction::ToggleQueue => {
+                    if self.is_m3e_active() {
+                        if repeat && self.m3e_shell.queue_shortcut_targets_vibe(self.window_fullscreen) {
+                            continue;
+                        }
+                        self.m3e_shell.toggle_queue_in_context(self.window_fullscreen);
+                    } else {
+                        let classic = self.shell.classic_mut();
+                        if classic.now_playing_open {
+                            classic.np_tab = classic.np_tab.toggle(NpTab::UpNext);
+                        } else {
+                            classic.queue_drawer_open = !classic.queue_drawer_open;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                ShortcutAction::ToggleFocusView => {
+                    if self.is_m3e_active() {
+                        if self.window_fullscreen {
+                            self.m3e_shell.close_focus();
+                            self.pending_toggle_fullscreen = true;
+                        } else {
+                            self.m3e_shell.toggle_focus();
+                        }
+                    } else {
+                        let classic = self.shell.classic_mut();
+                        classic.now_playing_open = !classic.now_playing_open;
+                        if classic.now_playing_open {
+                            classic.queue_drawer_open = false;
+                            classic.search_bar.suggestions_open = false;
+                        }
+                    }
+                    ctx.request_repaint();
                 }
                 ShortcutAction::ZoomIn => {
                     let theme_preset = self.theme_preset;
@@ -5012,7 +5552,7 @@ impl BongApp {
     pub fn sync_background(&mut self, ctx: &egui::Context) {
         self.poll_async_results();
         self.poll_auth_events(ctx);
-        self.poll_download_events();
+        self.poll_download_events(ctx);
         let state = self.engine.snapshot();
         self.maybe_trigger_auto_vibe(ctx, &state);
         if self.was_playing_last_frame
@@ -5036,7 +5576,216 @@ impl BongApp {
         if state.is_playing {
             self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
         }
+        self.tick_listening_stats(Some(ctx), &state, Instant::now());
         self.sync_smtc(&state);
+    }
+
+    fn update_view_arrival(&mut self, ctx: &egui::Context) {
+        let classic = self.shell.classic();
+        let previous = classic.last_view_key;
+        let current = classic.current_view_key(
+            &self.explore_state,
+            &self.search_state,
+            self.artist_page.as_ref(),
+            self.playlist_page.as_ref(),
+        );
+        if current == previous {
+            return;
+        }
+
+        let nav_changed = current.nav != previous.nav;
+        let navigated = nav_changed || current.detail != previous.detail;
+        if navigated {
+            arrive::page(ctx, ctx.input(|i| i.time));
+        } else if !self.reset_view_content_arrival(ctx, previous, current) {
+            self.shell.classic_mut().last_view_key = current;
+            return;
+        }
+
+        let m3e = self.is_m3e_active();
+        let classic = self.shell.classic_mut();
+        classic.last_view_key = current;
+        classic.pending_scroll_reset |= navigated || !m3e;
+        classic.tab_changed_this_frame |= nav_changed;
+        classic.arrive_active = true;
+        if current.nav != NavDestination::Settings {
+            classic.cache_status = None;
+        }
+        ctx.request_repaint();
+    }
+
+    fn reset_view_content_arrival(
+        &self,
+        ctx: &egui::Context,
+        previous: ViewKey,
+        current: ViewKey,
+    ) -> bool {
+        let m3e = self.is_m3e_active();
+        match current.nav {
+            NavDestination::Explore
+                if current.detail == DetailKindKey::None
+                    && (previous.explore_kind, previous.explore_genre, previous.explore_vibe)
+                        != (current.explore_kind, current.explore_genre, current.explore_vibe) =>
+            {
+                let explore = &self.explore_state;
+                if m3e {
+                    if previous.explore_vibe != current.explore_vibe {
+                        arrive::reset_group(ctx, ("m3e_explore_vibe_content", current.explore_vibe));
+                    }
+                    if (previous.explore_kind, previous.explore_genre)
+                        != (current.explore_kind, current.explore_genre)
+                    {
+                        for has_items in [false, true] {
+                            arrive::reset_group(
+                                ctx,
+                                (
+                                    "m3e_explore_content",
+                                    current.explore_kind,
+                                    current.explore_genre,
+                                    has_items,
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    let kind = current.explore_kind.as_api_str();
+                    let genre = explore.selected_genre().id;
+                    arrive::reset_group(ctx, ("explore_highlights", kind, genre));
+                    let list = format!("bong_explore_{kind}_{genre}");
+                    reset_arrival_chunks(ctx, explore.current_tracks().len(), |chunk| {
+                        ("track_list", list.as_str(), chunk)
+                    });
+                }
+            }
+            NavDestination::Search
+                if current.detail == DetailKindKey::None
+                    && (previous.search_tab, previous.search_gen)
+                        != (current.search_tab, current.search_gen) =>
+            {
+                if m3e {
+                    for empty in [false, true] {
+                        arrive::reset_group(ctx, ("m3e_search_content", empty));
+                    }
+                } else {
+                    let results = &self.search_state.results;
+                    match current.search_tab {
+                        SearchTab::All => {
+                            for group in [
+                                "search_top_section",
+                                "search_artists_shelf_items",
+                                "search_playlists_shelf_items",
+                            ] {
+                                arrive::reset_group(ctx, group);
+                            }
+                            arrive::reset_group(
+                                ctx,
+                                ("track_list", "search_featured_tracks", 0_usize),
+                            );
+                            reset_arrival_chunks(
+                                ctx,
+                                results.tracks.len().saturating_sub(4),
+                                |chunk| ("track_list", "search_more_tracks", chunk),
+                            );
+                        }
+                        SearchTab::Tracks => {
+                            reset_arrival_chunks(ctx, results.tracks.len(), |chunk| {
+                                ("search_tracks_tab_rows", chunk)
+                            });
+                        }
+                        SearchTab::Playlists => {
+                            reset_arrival_chunks(ctx, results.playlists.len(), |chunk| {
+                                ("search_playlists_tab_rows", chunk)
+                            });
+                        }
+                        SearchTab::Artists => {
+                            reset_arrival_chunks(ctx, results.artists.len(), |chunk| {
+                                ("search_artists_tab_rows", chunk)
+                            });
+                        }
+                    }
+                }
+            }
+            NavDestination::Library
+                if current.detail == DetailKindKey::None
+                    && previous.library_subtab != current.library_subtab =>
+            {
+                if m3e {
+                    for has_items in [false, true] {
+                        arrive::reset_group(
+                            ctx,
+                            (
+                                "m3e_library_content",
+                                std::mem::discriminant(&current.library_subtab),
+                                has_items,
+                            ),
+                        );
+                    }
+                } else {
+                    let (group, len) = match current.library_subtab {
+                        LibrarySubTab::Liked => {
+                            arrive::reset_group(ctx, "lib_liked_highlights");
+                            reset_arrival_chunks(ctx, self.liked_tracks.len(), |chunk| {
+                                ("track_list", "bong_lib_liked_rows", chunk)
+                            });
+                            return true;
+                        }
+                        LibrarySubTab::History => {
+                            arrive::reset_group(ctx, "lib_history_highlights");
+                            ("lib_history", self.history.len())
+                        }
+                        LibrarySubTab::Downloads => {
+                            arrive::reset_group(ctx, "lib_downloads_active");
+                            ("lib_downloads", self.downloads_ui.items.len())
+                        }
+                        LibrarySubTab::Playlists => {
+                            ("lib_my_playlists", self.account.playlists.items.len())
+                        }
+                        LibrarySubTab::Followings => {
+                            ("lib_my_followings", self.account.followings.items.len())
+                        }
+                    };
+                    reset_arrival_chunks(ctx, len, |chunk| (group, chunk));
+                }
+            }
+            NavDestination::Artist if previous.artist_tab != current.artist_tab => {
+                let Some(page) = self.artist_page.as_ref() else {
+                    return false;
+                };
+                let artist_id = page.artist.id;
+                let tab = current.artist_tab;
+                if m3e {
+                    for has_items in [false, true] {
+                        arrive::reset_group(
+                            ctx,
+                            (
+                                "m3e_art_content",
+                                artist_id,
+                                std::mem::discriminant(&tab),
+                                has_items,
+                            ),
+                        );
+                    }
+                } else if tab == ArtistSubTab::Playlists {
+                    reset_arrival_chunks(ctx, page.playlists.items.len(), |chunk| {
+                        ("artist_pl_rows", artist_id, chunk)
+                    });
+                } else {
+                    let list = format!("artist_page_{artist_id}_{}", tab.label());
+                    reset_arrival_chunks(ctx, page.active_tracks().len(), |chunk| {
+                        ("track_list", list.as_str(), chunk)
+                    });
+                }
+            }
+            NavDestination::Settings
+                if !m3e
+                    && current.detail == DetailKindKey::None
+                    && previous.settings_tab != current.settings_tab =>
+            {
+                arrive::reset_group(ctx, "settings_cards");
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub fn update(
@@ -5069,7 +5818,7 @@ impl BongApp {
         }
         self.poll_async_results();
         self.poll_auth_events(ctx);
-        self.poll_download_events();
+        self.poll_download_events(ctx);
         if !self.is_mini_player() {
             self.maybe_spawn_autocomplete(ctx);
 
@@ -5102,6 +5851,7 @@ impl BongApp {
             self.last_active_track_id = current_active_id;
             self.shell.classic_mut().seek_latch.clear();
         }
+        crate::ui::row_drag::cancel_if_requested(ctx, &mut self.row_drag);
         self.handle_keyboard_shortcuts(ctx, &state);
         self.maybe_fetch_np_related(ctx, &state);
         self.maybe_trigger_auto_vibe(ctx, &state);
@@ -5126,6 +5876,7 @@ impl BongApp {
         if state.is_playing {
             self.last_playing_track_id = state.active_track.as_ref().map(|t| t.id);
         }
+        self.tick_listening_stats(Some(ctx), &state, now);
         self.sync_smtc(&state);
 
         if state.generation_id != self.last_history_gen
@@ -5141,6 +5892,8 @@ impl BongApp {
 
 
 
+        // Keyboard actions can change the view before the shell compares its view key.
+        self.update_view_arrival(ctx);
         let active_for_np = state
             .active_track
             .as_ref()
@@ -5173,46 +5926,54 @@ impl BongApp {
                 self.error_msg.as_deref()
             };
             let UiShell::Classic(ref mut classic) = self.shell;
-            classic.render_frame(
-                ctx,
-                ClassicFrameInput {
-                    state: &state,
-                    audio_level: self.engine.audio_level(),
-                    account: &mut self.account,
-                    feed_state: &self.feed_state,
-                    liked_ids: &self.liked_ids,
-                    liked_tracks: &self.liked_tracks,
-                    history: &self.history,
-                    home_feed: &self.home_feed,
-                    np_related_tracks,
-                    np_artist_tracks: &np_artist_tracks,
-                    np_related_loading,
-                    explore_state: &self.explore_state,
-                    search_state: &self.search_state,
-                    artist_page: self.artist_page.as_ref(),
-                    playlist_page: self.playlist_page.as_ref(),
-                    is_searching: self.is_searching,
-                    status_msg,
-                    error_msg: err_ref,
-                    has_dismissable_error: self.error_msg.is_some(),
-                    ram: self.ram,
-                    gpu_adapter_name: &self.gpu_adapter_name,
-                    window_maximized,
-                    window_fullscreen: self.window_fullscreen,
-                    window_visible: self.window_visible,
-                    window_minimized: self.window_minimized,
-                    theme_preset: self.theme_preset,
-                    wallpaper_path: self.wallpaper_path.as_deref(),
-                    wallpaper_backdrop: &mut self.wallpaper_backdrop,
-                    artwork: &mut self.artwork,
-                    row_drag: &mut self.row_drag,
-                    volume_wheel: &mut self.volume_wheel,
-                    seek_wheel: &mut self.seek_wheel,
-                    cache_storage: &mut self.cache_storage,
-                    data_dir: &self.data_dir,
-                    downloads: &mut self.downloads_ui,
-                },
-            )
+            let frame_input = ClassicFrameInput {
+                state: &state,
+                audio_level: self.engine.audio_level(),
+                account: &mut self.account,
+                feed_state: &self.feed_state,
+                liked_ids: &self.liked_ids,
+                liked_tracks: &self.liked_tracks,
+                history: &self.history,
+                home_feed: &self.home_feed,
+                np_related_tracks,
+                np_artist_tracks: &np_artist_tracks,
+                np_related_loading,
+                explore_state: &self.explore_state,
+                search_state: &self.search_state,
+                artist_page: self.artist_page.as_ref(),
+                playlist_page: self.playlist_page.as_ref(),
+                is_searching: self.is_searching,
+                status_msg,
+                error_msg: err_ref,
+                has_dismissable_error: self.error_msg.is_some(),
+                ram: self.ram,
+                gpu_adapter_name: &self.gpu_adapter_name,
+                window_maximized,
+                window_fullscreen: self.window_fullscreen,
+                window_visible: self.window_visible,
+                window_minimized: self.window_minimized,
+                theme_preset: self.theme_preset,
+                wallpaper_path: self.wallpaper_path.as_deref(),
+                wallpaper_backdrop: &mut self.wallpaper_backdrop,
+                artwork: &mut self.artwork,
+                row_drag: &mut self.row_drag,
+                volume_wheel: &mut self.volume_wheel,
+                seek_wheel: &mut self.seek_wheel,
+                cache_storage: &mut self.cache_storage,
+                data_dir: &self.data_dir,
+                downloads: &mut self.downloads_ui,
+            };
+            let use_m3e = classic.appearance.ui_family == bong::config::UiFamily::M3eExpressive
+                && !classic.mini_player;
+            if use_m3e {
+                self.m3e_shell.render_frame(ctx, classic, frame_input)
+            } else {
+                let output = classic.render_frame(ctx, frame_input);
+                if self.row_drag.is_some() {
+                    crate::ui::m3e::layers::enforce_m3e_layer_stack(ctx);
+                }
+                output
+            }
         };
         // Sweep stale/over-budget covers AFTER render_frame updates `drawn` on visible covers.
         self.artwork.sweep(Instant::now());
@@ -5268,7 +6029,7 @@ impl BongApp {
             }
         } else if self.shell.classic().nav == NavDestination::Explore
             && self.playlist_page.is_none()
-            && self.explore_state.current_tracks().is_empty()
+            && self.explore_state.current_page().is_none()
             && self.explore_state.loading_key.is_none()
             && self.explore_state.error_msg.is_none()
         {
@@ -5279,15 +6040,29 @@ impl BongApp {
 
         self.apply_player_actions(ctx, &state, frame_out.player_actions);
         self.apply_views_actions(ctx, &state, frame_out.view_actions);
+        if let Some((idx, expected_id)) = self.m3e_shell.take_pending_drag_remove() {
+            self.remove_queue_track_with_toast(ctx, idx, Some(expected_id));
+        }
         if let Some(q) = frame_out.submit_search_query {
             self.submit_query(ctx, &q, false);
         }
 
-        if let Some(ToastUndoAction::RestoreLike { track, was_liked }) = frame_out.toast_undo {
-            if self.liked_ids.contains(&track.id) != was_liked {
-                self.toggle_like_track_with_toast(ctx, &track, false);
+        match frame_out.toast_undo {
+            Some(ToastUndoAction::RestoreLike { track, was_liked }) => {
+                if self.liked_ids.contains(&track.id) != was_liked {
+                    self.toggle_like_track_with_toast(ctx, &track, false);
+                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
+            Some(ToastUndoAction::RestoreQueueTrack { index, track }) => {
+                let cur_len = self.engine.snapshot().queue.len();
+                self.engine.insert_in_queue(index.min(cur_len), track);
+                self.auto_vibe_last_triggered = None;
+                let post = self.engine.snapshot();
+                self.maybe_trigger_auto_vibe(ctx, &post);
+                ctx.request_repaint();
+            }
+            None => {}
         }
 
         let now_time = ctx.input(|i| i.time);
@@ -5301,24 +6076,7 @@ impl BongApp {
             None
         };
 
-        let post_view_key = self.shell.classic().current_view_key(
-            &self.explore_state,
-            &self.search_state,
-            self.artist_page.as_ref(),
-            self.playlist_page.as_ref(),
-        );
-        {
-            let classic = self.shell.classic_mut();
-            if post_view_key != classic.last_view_key {
-                classic.last_view_key = post_view_key;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-                let changed_at = ctx.input(|i| i.time);
-                arrive::page(ctx, changed_at);
-                classic.arrive_active = true;
-                ctx.request_repaint();
-            }
-        }
+        self.update_view_arrival(ctx);
 
         let artist_loading = self
             .artist_page
@@ -5330,17 +6088,36 @@ impl BongApp {
                 .is_some_and(|p| p.is_loading_any())
             || self.feed_state.is_loading_any()
             || self.account.is_busy();
-        let eq_shown = equalizer_shown(ctx);
+        let use_m3e = self.is_m3e_active();
+        let disc_active = if use_m3e {
+            self.m3e_shell.disc_motion_active()
+        } else {
+            self.shell.classic().disc_spin_active
+        };
+        let eq_shown = if use_m3e {
+            self.m3e_shell.playing_motion_active()
+        } else {
+            equalizer_shown(ctx)
+        };
+        self.disc_motion_active_last_frame = !window_hidden && disc_active && state.is_playing;
         self.equalizer_active_last_frame = !window_hidden && eq_shown && state.is_playing;
         let classic = self.shell.classic();
         let next_repaint = compute_next_repaint(RepaintScheduleInput {
             window_hidden,
-            has_active_animation: classic.has_active_animation(),
+            has_active_animation: if use_m3e {
+                self.m3e_shell.needs_repaint() || classic.arrive_active
+            } else {
+                classic.has_active_animation()
+            },
             active_scroll: classic.has_active_scroll(),
             active_interaction: input_activity.active_interaction,
             pointer_moved: input_activity.pointer_moved,
-            bg_drift_active: classic.bg_drift_active || classic.backdrop_animating,
-            disc_spin_active: classic.disc_spin_active,
+            bg_drift_active: if use_m3e {
+                false
+            } else {
+                classic.bg_drift_active || classic.backdrop_animating
+            },
+            disc_spin_active: disc_active,
             skeleton_shown: skeleton_shown(ctx),
             equalizer_shown: eq_shown,
             pending_key_seek: classic.seek_latch.pending_key_seek.is_some(),
@@ -5366,6 +6143,7 @@ impl BongApp {
 
         let mut win_actions = frame_out.win_actions;
         win_actions.toggle_mini_player |= std::mem::take(&mut self.pending_toggle_mini_player);
+        win_actions.toggle_fullscreen |= std::mem::take(&mut self.pending_toggle_fullscreen);
         (win_actions, next_repaint)
     }
 
@@ -5582,8 +6360,18 @@ pub(crate) fn detect_input_activity(
     })
 }
 
+fn reset_arrival_chunks<K: std::hash::Hash>(
+    ctx: &egui::Context,
+    len: usize,
+    key: impl Fn(usize) -> K,
+) {
+    // Classic track lists and the tab-specific row cascades group six rows at a time.
+    for chunk in 0..len.div_ceil(6) {
+        arrive::reset_group(ctx, key(chunk));
+    }
+}
+
 pub(crate) const HIDDEN_BOOKKEEPING_REPAINT: Duration = Duration::from_millis(1_000);
-pub(crate) const PLAYING_IDLE_REPAINT: Duration = Duration::from_millis(33);
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const POINTER_MOVE_REPAINT: Duration = Duration::from_millis(16);
 
@@ -5594,11 +6382,11 @@ pub(crate) enum FramePace {
     Idle,
     /// Minimized / hidden / occluded bookkeeping only (1 FPS = 1000 ms, 0 D3D11 draws).
     HiddenBookkeeping,
-    /// Playing idle (30 FPS = 33 ms) for smooth seekbar + slow Kawarp drift.
+    /// Playing idle with display pacing supplied by `FramePacer`.
     PlayingIdle,
     /// Pointer movement without active scroll/click/drag/key/resize (60 FPS = 16 ms).
     PointerMove,
-    /// Active interaction, scroll glide/momentum, resize, or panel/sheet transition (full monitor VSync).
+    /// Active interaction, scroll, resize, or transitions with display pacing supplied by `FramePacer`.
     FullRate,
 }
 
@@ -5608,9 +6396,8 @@ impl FramePace {
         match self {
             Self::Idle => None,
             Self::HiddenBookkeeping => Some(HIDDEN_BOOKKEEPING_REPAINT),
-            Self::PlayingIdle => Some(PLAYING_IDLE_REPAINT),
+            Self::PlayingIdle | Self::FullRate => Some(Duration::ZERO),
             Self::PointerMove => Some(POINTER_MOVE_REPAINT),
-            Self::FullRate => Some(Duration::ZERO),
         }
     }
 }
@@ -5679,14 +6466,19 @@ pub(crate) fn compute_next_repaint(input: RepaintScheduleInput) -> Option<Durati
     if input.window_hidden {
         return has_background_bookkeeping(input).then_some(HIDDEN_BOOKKEEPING_REPAINT);
     }
-    if input.has_active_animation || input.active_scroll {
+    if input.has_active_animation
+        || input.active_scroll
+        || (input.disc_spin_active && input.is_playing)
+        || input.bg_drift_active
+        || input.is_buffering
+    {
         return Some(Duration::ZERO);
     }
     if input.equalizer_shown && input.is_playing {
-        return Some(PLAYING_IDLE_REPAINT);
+        return Some(Duration::from_millis(42));
     }
-    if input.is_playing || input.bg_drift_active || input.disc_spin_active || input.is_buffering {
-        return Some(PLAYING_IDLE_REPAINT);
+    if input.is_playing {
+        return Some(Duration::from_millis(250));
     }
     if input.pending_key_seek {
         Some(Duration::from_millis(40))
@@ -5884,47 +6676,85 @@ pub fn build_play_next_queue(
     (out, cur)
 }
 
-/// Consumes in-app transport & search keyboard shortcuts (`Ctrl+K` always available;
-/// Space/Arrow shortcuts suppressed whenever a `TextEdit` holds keyboard focus).
+/// Consumes in-app transport & search keyboard shortcuts (`Ctrl+K` / `F11` always available;
+/// unmodified shortcuts suppressed whenever a `TextEdit` holds keyboard focus or recording is active).
 #[cfg(test)]
 pub fn consume_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
-    consume_shortcut_actions_with_repeat(ctx)
+    consume_shortcut_actions_with_repeat(ctx, false)
         .into_iter()
         .map(|(action, _)| action)
         .collect()
 }
 
-pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(ShortcutAction, bool)> {
+#[cfg(test)]
+fn consume_shortcut_actions_with_repeat(
+    ctx: &egui::Context,
+    search_owns_keyboard: bool,
+) -> Vec<(ShortcutAction, bool)> {
+    consume_shortcut_actions_with_config(
+        ctx,
+        &bong::config::HotkeyConfig::default(),
+        search_owns_keyboard,
+        false,
+    )
+}
+
+fn map_hotkey_action(action: bong::config::HotkeyAction) -> ShortcutAction {
+    use bong::config::HotkeyAction as H;
+    match action {
+        H::JumpToVibe => ShortcutAction::JumpToVibe,
+        H::JumpToHome => ShortcutAction::JumpToHome,
+        H::NextTab => ShortcutAction::NextTab,
+        H::PrevTab => ShortcutAction::PrevTab,
+        H::JumpToTab1 => ShortcutAction::JumpToTab1,
+        H::JumpToTab2 => ShortcutAction::JumpToTab2,
+        H::JumpToTab3 => ShortcutAction::JumpToTab3,
+        H::JumpToTab4 => ShortcutAction::JumpToTab4,
+        H::FocusSearch => ShortcutAction::FocusSearch,
+        H::ToggleFocusView => ShortcutAction::ToggleFocusView,
+        H::ToggleFullscreen => ShortcutAction::ToggleFullscreen,
+        H::ToggleMiniPlayer => ShortcutAction::ToggleMiniPlayer,
+        H::TogglePause => ShortcutAction::TogglePause,
+        H::SeekBackward => ShortcutAction::SeekBackward,
+        H::SeekForward => ShortcutAction::SeekForward,
+        H::PreviousTrack => ShortcutAction::PreviousTrack,
+        H::NextTrack => ShortcutAction::NextTrack,
+        H::VolumeUp => ShortcutAction::VolumeUp,
+        H::VolumeDown => ShortcutAction::VolumeDown,
+        H::ToggleMute => ShortcutAction::ToggleMute,
+        H::ToggleM3eStudio => ShortcutAction::ToggleM3eStudio,
+        H::OpenFullSettings => ShortcutAction::OpenFullSettings,
+        H::ToggleQueue => ShortcutAction::ToggleQueue,
+    }
+}
+
+pub(crate) fn queue_shortcut_held(ctx: &egui::Context, hotkeys: &bong::config::HotkeyConfig) -> bool {
+    if ctx.wants_keyboard_input() {
+        return false;
+    }
+    let binding = hotkeys.binding_for(bong::config::HotkeyAction::ToggleQueue);
+    crate::ui::hotkeys::parse_egui_key(&binding.key).is_some_and(|key| {
+        ctx.input(|i| {
+            i.focused
+                && i.key_down(key)
+                && (i.modifiers.ctrl || i.modifiers.command) == binding.ctrl
+                && i.modifiers.shift == binding.shift
+                && i.modifiers.alt == binding.alt
+        })
+    })
+}
+
+fn consume_shortcut_actions_with_config(
+    ctx: &egui::Context,
+    hotkeys: &bong::config::HotkeyConfig,
+    search_owns_keyboard: bool,
+    recording: bool,
+) -> Vec<(ShortcutAction, bool)> {
+    if recording {
+        return Vec::new();
+    }
     let mut actions = Vec::new();
-    let wants_kb = ctx.wants_keyboard_input();
-
     ctx.input_mut(|i| {
-        let arrow_left_repeat = i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: egui::Key::ArrowLeft,
-                    pressed: true,
-                    repeat: true,
-                    ..
-                }
-            )
-        });
-        let arrow_right_repeat = i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: egui::Key::ArrowRight,
-                    pressed: true,
-                    repeat: true,
-                    ..
-                }
-            )
-        });
-
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::K) {
-            actions.push((ShortcutAction::FocusSearch, false));
-        }
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals)
             || i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
         {
@@ -5936,34 +6766,12 @@ pub fn consume_shortcut_actions_with_repeat(ctx: &egui::Context) -> Vec<(Shortcu
         if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
             actions.push((ShortcutAction::ZoomReset, false));
         }
-        if wants_kb {
-            return;
-        }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::M) {
-            actions.push((ShortcutAction::ToggleMiniPlayer, false));
-        }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowLeft) {
-            actions.push((ShortcutAction::PreviousTrack, false));
-        }
-        if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowRight) {
-            actions.push((ShortcutAction::NextTrack, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-            actions.push((ShortcutAction::TogglePause, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
-            actions.push((ShortcutAction::SeekBackward, arrow_left_repeat));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
-            actions.push((ShortcutAction::SeekForward, arrow_right_repeat));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-            actions.push((ShortcutAction::VolumeUp, false));
-        }
-        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-            actions.push((ShortcutAction::VolumeDown, false));
-        }
     });
+    for (hk, repeat) in
+        crate::ui::hotkeys::consume_hotkey_actions(ctx, hotkeys, search_owns_keyboard, recording)
+    {
+        actions.push((map_hotkey_action(hk), repeat));
+    }
     actions
 }
 
@@ -6107,6 +6915,81 @@ mod tests {
         }
     }
 
+    fn app_for_toast_test() -> BongApp {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        BongApp::new(rt, db, sc, engine, None, "Test GPU".into())
+    }
+
+    fn settled_egui_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        ctx
+    }
+
+    #[test]
+    fn queue_remove_action_shows_localized_undo_and_requests_repaint() {
+        let mut app = app_for_toast_test();
+        let first = sample_track(1, "First");
+        let removed = sample_track(2, "Second");
+        app.engine.enqueue(first.clone());
+
+        for (lang, expected) in [
+            (bong::config::AppLanguage::En, "Removed from queue: \"Second\""),
+            (bong::config::AppLanguage::Vi, "Đã xóa khỏi hàng đợi: \"Second\""),
+        ] {
+            app.shell.classic_mut().appearance.language = lang;
+            app.engine.enqueue(removed.clone());
+            let state = app.engine.snapshot();
+            let ctx = settled_egui_context();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                app.apply_views_actions(ctx, &state, ViewsActions {
+                    remove_queue_index: Some(1),
+                    ..Default::default()
+                });
+            });
+
+            assert_eq!(app.engine.snapshot().queue.as_ref(), std::slice::from_ref(&first));
+            let toast = &app.shell.classic().toast;
+            assert_eq!(toast.message.as_deref(), Some(expected));
+            assert_eq!(toast.undo, Some(ToastUndoAction::RestoreQueueTrack {
+                index: 1,
+                track: removed.clone(),
+            }));
+            assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn toast_shown_after_render_wakes_an_idle_frame_before_expiration() {
+        let mut app = app_for_toast_test();
+        let ctx = settled_egui_context();
+        let idle = ctx.run(egui::RawInput::default(), |_| {});
+        assert_eq!(idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(!app.shell.classic().toast.is_visible(Instant::now()));
+            app.show_toast(ctx, "Test toast", None);
+            let toast_remaining = app.shell.classic().toast.remaining(Instant::now());
+            let expiration_repaint = compute_next_repaint(RepaintScheduleInput {
+                toast_remaining,
+                ..Default::default()
+            }).expect("toast expiration repaint");
+            assert!(expiration_repaint > Duration::ZERO);
+            ctx.request_repaint_after(expiration_repaint);
+        });
+        assert!(app.shell.classic().toast.is_visible(Instant::now()));
+        assert_eq!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::ZERO);
+    }
+
     #[test]
     fn loads_bundled_5_weight_fonts_for_inter_and_segoe_ui() {
         for family in [UiFontFamily::Inter, UiFontFamily::SegoeUi] {
@@ -6176,13 +7059,29 @@ mod tests {
         assert_eq!(compute_frame_pace(hidden_paused), FramePace::Idle);
         assert_eq!(compute_next_repaint(hidden_paused), None);
 
-        // Playing idle (with or without Kawarp drift / disc spin / equalizer): capped at 30 FPS (33 ms).
+        // Playing idle: FramePacer owns disc cadence, while the non-disc equalizer/wave runs at
+        // 42ms (~24 FPS), and plain seekbar-only playing at 250ms (4 FPS).
+        let playing_disc = RepaintScheduleInput {
+            is_playing: true,
+            disc_spin_active: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_frame_pace(playing_disc), FramePace::PlayingIdle);
+        assert_eq!(compute_next_repaint(playing_disc), Some(Duration::ZERO));
+
+        let playing_wave = RepaintScheduleInput {
+            is_playing: true,
+            equalizer_shown: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(playing_wave), Some(Duration::from_millis(42)));
+
         let playing = RepaintScheduleInput {
             is_playing: true,
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(playing), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(33)));
+        assert_eq!(compute_next_repaint(playing), Some(Duration::from_millis(250)));
 
         let paused_eq = RepaintScheduleInput {
             is_playing: false,
@@ -6198,7 +7097,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_frame_pace(drift), FramePace::PlayingIdle);
-        assert_eq!(compute_next_repaint(drift), Some(Duration::from_millis(33)));
+        assert_eq!(compute_next_repaint(drift), Some(Duration::ZERO));
+
+        let buffering = RepaintScheduleInput {
+            is_buffering: true,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_repaint(buffering), Some(Duration::ZERO));
 
         // Pointer movement without active scroll/click/drag/key/resize: capped to 60 FPS (16 ms).
         let pointer_only = RepaintScheduleInput {
@@ -6212,7 +7117,7 @@ mod tests {
             Some(Duration::from_millis(16))
         );
 
-        // Active interaction (scroll/click/drag/key/resize/transition): full monitor refresh rate (VSync).
+        // Active interaction leaves the cadence to the display pacer.
         let active_click = RepaintScheduleInput {
             is_playing: true,
             pointer_moved: true,
@@ -6235,6 +7140,89 @@ mod tests {
         };
         assert_eq!(compute_frame_pace(panel_transition), FramePace::FullRate);
         assert_eq!(compute_next_repaint(panel_transition), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn ctrl_k_blocks_space_before_the_search_edit_takes_focus() {
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut focus_requested = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    key(egui::Key::K, egui::Modifiers::CTRL),
+                    key(egui::Key::Space, egui::Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let actions = consume_shortcut_actions_with_repeat(ctx, false);
+                assert_eq!(actions, [(ShortcutAction::FocusSearch, false)]);
+                focus_requested = true;
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(!ctx.wants_keyboard_input());
+                assert!(consume_shortcut_actions_with_repeat(ctx, focus_requested).is_empty());
+                assert!(ctx.input(|i| i.key_pressed(egui::Key::Space)));
+            },
+        );
+    }
+
+    #[test]
+    fn studio_and_settings_shortcuts_respect_keyboard_focus_and_ignore_auto_repeat() {
+        let ctx = egui::Context::default();
+        for (key, modifiers, action) in [
+            (egui::Key::E, egui::Modifiers::NONE, ShortcutAction::ToggleM3eStudio),
+            (egui::Key::Backtick, egui::Modifiers::CTRL, ShortcutAction::OpenFullSettings),
+            (egui::Key::V, egui::Modifiers::NONE, ShortcutAction::JumpToVibe),
+        ] {
+            for (repeat, search_owns_keyboard, text_focus) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let raw = egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key, physical_key: None, pressed: true, repeat,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if text_focus {
+                            ui.text_edit_singleline(&mut String::new()).request_focus();
+                        } else {
+                            ctx.memory_mut(|memory| {
+                                if let Some(id) = memory.focused() {
+                                    memory.surrender_focus(id);
+                                }
+                            });
+                        }
+                        let actions = consume_shortcut_actions_with_repeat(ctx, search_owns_keyboard);
+                        if search_owns_keyboard || text_focus {
+                            assert!(actions.is_empty());
+                            assert!(ctx.input(|input| input.key_pressed(key)));
+                        } else {
+                            assert_eq!(actions, [(action, repeat)]);
+                        }
+                    });
+                });
+            }
+        }
     }
 
     #[test]
@@ -6272,13 +7260,6 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 },
                 egui::Event::Key {
-                    key: egui::Key::K,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::CTRL,
-                },
-                egui::Event::Key {
                     key: egui::Key::M,
                     physical_key: None,
                     pressed: true,
@@ -6295,7 +7276,6 @@ mod tests {
         assert_eq!(
             captured,
             vec![
-                ShortcutAction::FocusSearch,
                 ShortcutAction::ToggleMiniPlayer,
                 ShortcutAction::PreviousTrack,
                 ShortcutAction::TogglePause,
@@ -6342,6 +7322,62 @@ mod tests {
             captured_while_focused.is_empty(),
             "Space/Arrow shortcuts must stay suppressed while search TextEdit has focus"
         );
+
+        // Unfocused M / Q / F dispatch ToggleMute, ToggleQueue, ToggleFocusView,
+        // and stay suppressed when a TextEdit has focus.
+        let mqf_ctx = egui::Context::default();
+        let mqf_raw = egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::M,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut mqf_unfocused = Vec::new();
+        let _ = mqf_ctx.run(mqf_raw.clone(), |ctx| {
+            mqf_unfocused = consume_shortcut_actions(ctx);
+        });
+        assert_eq!(
+            mqf_unfocused,
+            vec![
+                ShortcutAction::ToggleFocusView,
+                ShortcutAction::ToggleMute,
+                ShortcutAction::ToggleQueue,
+            ]
+        );
+
+        let _ = mqf_ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut search_text).request_focus();
+            });
+        });
+        let mut mqf_focused = Vec::new();
+        let _ = mqf_ctx.run(mqf_raw, |ctx| {
+            mqf_focused = consume_shortcut_actions(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut search_text);
+            });
+        });
+        assert!(mqf_focused.is_empty());
     }
 
     #[test]
@@ -6372,6 +7408,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 1,
+            active_stream_preset: None,
             last_error: None,
         };
 
@@ -6580,6 +7617,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         };
         let liked = HashSet::new();
@@ -6984,6 +8022,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 1,
+            active_stream_preset: None,
             last_error: None,
         };
 
@@ -7583,8 +8622,8 @@ mod tests {
             "settled Queue Drawer must not report active scroll"
         );
         assert!(
-            !vp_delay.is_zero() && vp_delay <= Duration::from_millis(40),
-            "settled Queue Drawer equalizer must request steady ~33 ms repaints (zero 0ms leak), got {vp_delay:?}"
+            !vp_delay.is_zero() && vp_delay <= Duration::from_millis(45),
+            "settled Queue Drawer equalizer must request steady ~24 FPS repaints (zero 0ms leak), got {vp_delay:?}"
         );
         assert_eq!(
             compute_next_repaint(RepaintScheduleInput {
@@ -7592,8 +8631,70 @@ mod tests {
                 is_playing: true,
                 ..Default::default()
             }),
-            Some(Duration::from_millis(33))
+            Some(Duration::from_millis(42))
         );
+    }
+
+    #[test]
+    fn explore_vibe_action_loads_caches_and_rejects_superseded_results() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        let audio = app.engine.snapshot();
+        let [first, second, ..] = bong::models::EXPLORE_VIBES else {
+            panic!("expected at least two vibes");
+        };
+        app.explore_state.error_msg = Some("old chart error".into());
+        app.explore_state.request_gen = 7;
+        for vibe in [first, second] {
+            app.apply_views_actions(
+                &ctx,
+                &audio,
+                ViewsActions {
+                    select_explore_vibe: Some(vibe.id),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(app.explore_state.selected_vibe().id, vibe.id);
+            assert_eq!(app.explore_state.loading_vibe, Some(vibe.id));
+            assert!(app.explore_state.error_msg.is_none());
+            assert_eq!(app.explore_state.request_gen, 7);
+        }
+        let gen_id = app.explore_state.vibe_request_gen;
+        app.search_tx
+            .send(SearchOutcome::ExploreVibeFinished {
+                gen_id: gen_id.wrapping_sub(1),
+                vibe_id: first.id,
+                result: Err("superseded request".into()),
+            })
+            .unwrap();
+        app.poll_async_results();
+        assert_eq!(app.explore_state.loading_vibe, Some(second.id));
+        assert!(app.explore_state.vibe_error_msg.is_none());
+
+        app.search_tx
+            .send(SearchOutcome::ExploreVibeFinished {
+                gen_id,
+                vibe_id: second.id,
+                result: Ok(vec![sample_track(1, "Vibe Track")]),
+            })
+            .unwrap();
+        app.poll_async_results();
+        assert_eq!(app.explore_state.loading_vibe, None);
+        assert_eq!(
+            app.explore_state.tracks_by_vibe[second.id][0].title,
+            "Vibe Track"
+        );
+        app.select_explore_vibe(&ctx, first.id);
+        app.select_explore_vibe(&ctx, second.id);
+        assert_eq!(app.explore_state.loading_vibe, None);
+        assert!(app.explore_vibe_cancel.is_none());
     }
 
     #[test]
@@ -7984,5 +9085,101 @@ mod tests {
             app.shell.classic().toast.message.as_deref(),
             Some("Removed from likes")
         );
+    }
+
+    #[test]
+    fn m3e_escape_closes_focus_before_queue_drawer() {
+        use bong::config::UiFamily;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let ctx = egui::Context::default();
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        app.shell.classic_mut().appearance.ui_family = UiFamily::M3eExpressive;
+        app.m3e_shell
+            .set_destination(crate::ui::m3e::shell::M3eDestination::Home);
+        app.m3e_shell.toggle_queue_drawer();
+        app.m3e_shell.toggle_focus();
+        assert!(app.m3e_shell.is_focus_open());
+        assert!(app.m3e_shell.is_queue_open());
+
+        let state = app.engine.snapshot();
+        let esc_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_keyboard_shortcuts(ctx, &state);
+        });
+        assert!(
+            !app.m3e_shell.is_focus_open(),
+            "first Escape must close Focus View before Queue"
+        );
+        assert!(
+            app.m3e_shell.is_queue_open(),
+            "first Escape must leave Queue drawer open while closing Focus View"
+        );
+
+        let _ = ctx.run(esc_input(), |ctx| {
+            app.handle_keyboard_shortcuts(ctx, &state);
+        });
+        assert!(
+            !app.m3e_shell.is_queue_open(),
+            "second Escape must close Queue drawer once Focus View is closed"
+        );
+    }
+
+    #[test]
+    fn stale_async_play_playlist_does_not_override_manual_playback() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+
+        let pl = bong::models::PlaylistSummary {
+            id: 501,
+            system_urn: None,
+            title: "Delayed Playlist".to_string(),
+            creator: "Tester".to_string(),
+            artwork_url: None,
+            permalink_url: String::new(),
+            track_count: 1,
+            is_album: false,
+        };
+        let delayed_track = sample_track(5001, "Delayed Track");
+        let manual_track = sample_track(5002, "Manual Track");
+
+        let stale_gen = app.play_playlist_req_gen;
+        app.cancel_pending_play_playlist();
+        let _ = app.search_tx.send(SearchOutcome::PlayPlaylistLoaded {
+            gen_id: stale_gen,
+            playlist: pl,
+            tracks: vec![delayed_track],
+        });
+        app.engine.set_queue_and_play(vec![manual_track.clone()], 0);
+        app.poll_async_results();
+        let _ = ctx;
+
+        let snap = app.engine.snapshot();
+        assert_eq!(snap.queue.first().map(|t| t.id), Some(manual_track.id));
     }
 }

@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use bong::models::RepeatMode;
 use egui::{
-    Color32, CornerRadius, CursorIcon, Id, Order, Painter, Pos2, Rect, Response, Sense, Ui, Vec2,
-    pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Id, Order, Painter, Pos2, Rect, Response, Sense,
+    Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::classic::preset::PresetId;
 use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
-use crate::ui::color::{anim_bool_timed, lerp_color};
+use crate::ui::color::{anim_bool_timed, lerp_color, mix_rgb};
 
 const DEFAULT_UNLIKE_MS: f64 = 600.0;
 const UNLIKE_RETURN_SECS: f64 = 0.22;
@@ -289,6 +289,21 @@ pub fn paint_mini_player_icon(painter: &Painter, center: Pos2, size: f32, color:
 
 pub fn paint_restore_window_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     vector::paint_icon(painter, IconKey::RestoreWindow, center, size, color);
+}
+
+/// Paints the Mini Player backdrop selector with a tonal Material Layers symbol.
+pub fn paint_m3e_backdrop_layers_icon(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    fg: Color32,
+    accent: Color32,
+    active: bool,
+) {
+    use crate::ui::m3e::shapes::{MaterialSymbol, paint_material_symbol};
+
+    let color = if active { mix_rgb(fg, accent, 0.35) } else { fg };
+    paint_material_symbol(painter, MaterialSymbol::Layers, center, size, color);
 }
 
 /// Allocates and renders an icon-only clickable button with pointer cursor and optional tooltip.

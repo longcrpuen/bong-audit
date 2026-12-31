@@ -50,7 +50,7 @@ pub const HLS_SEGMENT_CACHE_MAX_BYTES: usize = 3 * 1024 * 1024;
 const DECODER_THREAD_STACK_BYTES: usize = 256 * 1024;
 
 /// Per-request and per-chunk stall timeout for progressive and HLS media reads.
-pub const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 type InitSignal = Arc<Mutex<Option<oneshot::Sender<Result<u32, String>>>>>;
 
@@ -3474,6 +3474,11 @@ pub fn decode_in_memory_candidates_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_stall_timeout_is_ten_seconds() {
+        assert_eq!(STREAM_STALL_TIMEOUT, Duration::from_secs(10));
+    }
 
     fn make_ogg_page(granule: u64, payload: &[u8]) -> Vec<u8> {
         let mut page = Vec::with_capacity(28 + payload.len());

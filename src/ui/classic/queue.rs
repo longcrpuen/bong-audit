@@ -21,13 +21,13 @@ use crate::ui::classic::widgets::{
     render_auto_vibe_row, render_track_context_menu_button_with_download, row_hover_t,
     row_pill_fill_for_theme_with_look, scaled_row_rect, show_vertical_scroll,
 };
-use crate::ui::color::{ease_out_cubic, unorm_black, unorm_ink, unorm_tint};
+use crate::ui::color::{ease_out_cubic, lerp_color, unorm_black, unorm_ink, unorm_tint};
 use crate::ui::row_drag::{self, RowDrag, Rows};
 use crate::ui::state::{DownloadMenuAction, ViewsActions, WindowActions, format_duration_ms};
 use crate::ui::window_frame::handle_drag_response;
 
 const QUEUE_DRAWER_DOCK_MIN_W: f32 = 1000.0;
-const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
+pub(crate) const QUEUE_DRAWER_ANIM_SECS: f32 = 0.30;
 pub(crate) const QUEUE_DISSOLVE_H: f32 = 40.0;
 
 pub(crate) fn queue_uses_bottom_fade(theme: &BongTheme) -> bool {
@@ -82,8 +82,217 @@ pub(crate) fn queue_row_dissolve_alpha(row_top: f32, row_h: f32, cutoff_y: f32) 
         0.0
     } else {
         let t = ((cutoff_y - row_mid) / QUEUE_DISSOLVE_H).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+        smoothstep(t)
     }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Dissolves clipped content into the surrounding card color at active scroll edges.
+pub(crate) fn paint_scroll_edge_fades(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_h: f32,
+    can_scroll_up: bool,
+    can_scroll_down: bool,
+) {
+    paint_scroll_edge_fades_rounded(
+        painter,
+        clip_rect,
+        card_bg,
+        fade_h,
+        can_scroll_up,
+        can_scroll_down,
+        egui::CornerRadius::ZERO,
+    );
+}
+
+/// Same as `paint_scroll_edge_fades`, rounding the bottom seal cap to stay inside rounded drawers/cards.
+pub(crate) fn paint_scroll_edge_fades_rounded(
+    painter: &egui::Painter,
+    clip_rect: Rect,
+    card_bg: Color32,
+    fade_h: f32,
+    can_scroll_up: bool,
+    can_scroll_down: bool,
+    bottom_rounding: egui::CornerRadius,
+) {
+    const OUTWARD_SEAL: f32 = 2.0;
+    const INWARD_SOLID_CAP: f32 = 4.0;
+    const ROUNDED_SEAL_OVERLAP: f32 = 2.0;
+    const STOPS: u32 = 6;
+    if !clip_rect.is_positive() || card_bg.a() == 0 || fade_h <= 0.0 {
+        return;
+    }
+    let fade_h = fade_h.min(clip_rect.height() * 0.5);
+    let cap_h = INWARD_SOLID_CAP.min(fade_h);
+    for (active, edge, direction, cap_rounding) in [
+        (can_scroll_up, clip_rect.top(), 1.0, egui::CornerRadius::ZERO),
+        (
+            can_scroll_down,
+            clip_rect.bottom(),
+            -1.0,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: bottom_rounding.sw,
+                se: bottom_rounding.se,
+            },
+        ),
+    ] {
+        if !active {
+            continue;
+        }
+        let rounded = cap_rounding != egui::CornerRadius::ZERO;
+        if rounded || cap_h >= fade_h {
+            let seal = Rect::from_two_pos(
+                pos2(clip_rect.left(), edge - OUTWARD_SEAL * direction),
+                pos2(clip_rect.right(), edge + cap_h * direction),
+            );
+            painter.add(
+                egui::epaint::RectShape::filled(seal, cap_rounding, card_bg)
+                    .with_round_to_pixels(false),
+            );
+        }
+        if cap_h >= fade_h {
+            continue;
+        }
+        let solid_start = if rounded {
+            // egui clamps the corner radii to half the 6px seal height.
+            // Starting 4px from the outside edge clears both bottom arcs.
+            (cap_h - ROUNDED_SEAL_OVERLAP).max(0.0)
+        } else {
+            -OUTWARD_SEAL
+        };
+        let mut mesh = egui::Mesh::default();
+        let y = edge + solid_start * direction;
+        mesh.colored_vertex(pos2(clip_rect.left(), y), card_bg);
+        mesh.colored_vertex(pos2(clip_rect.right(), y), card_bg);
+        for stop in 0..STOPS {
+            let t = stop as f32 / (STOPS - 1) as f32;
+            let y = edge + egui::lerp(cap_h..=fade_h, t) * direction;
+            let color = lerp_color(card_bg, Color32::TRANSPARENT, smoothstep(t));
+            mesh.colored_vertex(pos2(clip_rect.left(), y), color);
+            mesh.colored_vertex(pos2(clip_rect.right(), y), color);
+            let i = 2 * stop;
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 3, i + 2);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scroll_edge_fades_paint_only_active_edges_and_seal_fractional_bounds() {
+    let ctx = egui::Context::default();
+    let viewport = Rect::from_min_max(pos2(30.0, 30.25), pos2(130.0, 130.75));
+    let color = Color32::from_rgb(30, 40, 50);
+    let fade_h = 24.0;
+    for (up, down) in [(false, true), (true, false), (true, true), (false, false)] {
+        let parent = viewport.expand(2.0);
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background()).with_clip_rect(parent);
+            paint_scroll_edge_fades(&painter, viewport, color, fade_h, up, down);
+        });
+        let edges = [(up, viewport.top(), 1.0), (down, viewport.bottom(), -1.0)];
+        let active_edges = edges.into_iter().filter(|edge| edge.0);
+        assert_eq!(frame.shapes.len(), active_edges.clone().count());
+        for (entry, (_, edge, direction)) in frame.shapes.iter().zip(active_edges) {
+            assert_eq!(entry.clip_rect, parent);
+            let Shape::Mesh(mesh) = &entry.shape else {
+                panic!("expected one continuous mesh for each active edge");
+            };
+            assert_eq!(mesh.vertices.len(), 14);
+            assert_eq!(mesh.indices.len(), 36);
+            for (quad, indices) in mesh.indices.as_chunks::<6>().0.iter().enumerate() {
+                let i = 2 * quad as u32;
+                assert_eq!(*indices, [i, i + 1, i + 2, i + 1, i + 3, i + 2]);
+            }
+            let mut stops = [(-2.0, color); 7];
+            for (stop, (distance, fill)) in stops[1..].iter_mut().enumerate() {
+                let t = stop as f32 / 5.0;
+                *distance = egui::lerp(4.0..=fade_h, t);
+                *fill = lerp_color(color, Color32::TRANSPARENT, smoothstep(t));
+            }
+            for (vertices, (distance, fill)) in mesh.vertices.as_chunks::<2>().0.iter().zip(stops) {
+                let y = edge + distance * direction;
+                assert_eq!(vertices[0].pos, pos2(viewport.left(), y));
+                assert_eq!(vertices[1].pos, pos2(viewport.right(), y));
+                assert!(vertices.iter().all(|vertex| vertex.color == fill));
+            }
+            assert!(
+                mesh.vertices[2..]
+                    .iter()
+                    .step_by(2)
+                    .map(|v| v.color.a())
+                    .is_sorted_by(|a, b| a > b)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rounded_bottom_fade_overlaps_the_solid_seal_inside_the_corner_arcs() {
+    let ctx = egui::Context::default();
+    let viewport = Rect::from_min_max(pos2(30.0, 30.25), pos2(130.0, 130.75));
+    let color = Color32::from_rgb(30, 40, 50);
+    let corners = egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 6 };
+    let frame = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        paint_scroll_edge_fades_rounded(&painter, viewport, color, 6.0, false, true, corners);
+    });
+    let [seal, fade] = frame.shapes.as_slice() else {
+        panic!("expected a rounded seal followed by a fade mesh");
+    };
+    let (Shape::Rect(seal), Shape::Mesh(mesh)) = (&seal.shape, &fade.shape) else {
+        panic!("expected a rounded seal followed by a fade mesh");
+    };
+    assert_eq!(seal.corner_radius, corners);
+    assert_eq!(seal.fill, color);
+    assert_eq!(seal.round_to_pixels, Some(false));
+    assert_eq!(seal.rect.top(), viewport.bottom() - 4.0);
+    assert_eq!(seal.rect.bottom(), viewport.bottom() + 2.0);
+    assert_eq!(mesh.vertices.len(), 14);
+    assert_eq!(&mesh.indices[..12], &[0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4]);
+    let overlap_y = viewport.bottom() - 2.0;
+    assert!(overlap_y - seal.rect.top() >= 2.0);
+    assert!(overlap_y < seal.rect.bottom() - seal.rect.height() * 0.5);
+    assert!(viewport.contains_rect(mesh.calc_bounds()));
+    let (solid_rows, _) = mesh.vertices[..4].as_chunks::<2>();
+    for (vertices, y) in solid_rows.iter().zip([overlap_y, seal.rect.top()]) {
+        assert_eq!(vertices[0].pos, pos2(viewport.left(), y));
+        assert_eq!(vertices[1].pos, pos2(viewport.right(), y));
+        assert!(vertices.iter().all(|vertex| vertex.color == color));
+    }
+    for vertex in &mesh.vertices[12..] {
+        assert_eq!(vertex.pos.y, viewport.bottom() - 6.0);
+        assert_eq!(vertex.color, Color32::TRANSPARENT);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rounded_bottom_seal_retains_corner_radii_when_the_fade_is_short() {
+    let ctx = egui::Context::default();
+    let viewport = Rect::from_min_size(pos2(30.0, 30.25), vec2(120.0, 100.0));
+    let color = Color32::from_rgb(30, 40, 50);
+    let corners = egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 6 };
+    let frame = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        paint_scroll_edge_fades_rounded(&painter, viewport, color, 1.0, false, true, corners);
+    });
+    assert_eq!(frame.shapes.len(), 1);
+    assert!(matches!(
+        &frame.shapes[0].shape,
+        Shape::Rect(cap) if cap.corner_radius == corners && cap.fill == color
+            && cap.rect.top() == viewport.bottom() - 1.0
+            && cap.rect.bottom() == viewport.bottom() + 2.0
+    ));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -243,7 +452,7 @@ fn paint_queue_left_shadow(ctx: &egui::Context, theme: &BongTheme, rect: Rect) {
     .add(Shape::mesh(mesh));
 }
 
-fn handle_queue_left_edge_resize(
+pub(crate) fn handle_queue_left_edge_resize(
     ctx: &egui::Context,
     theme: &BongTheme,
     panel_rect: Rect,
@@ -783,7 +992,7 @@ pub(crate) fn apply_queue_row_outcome(
     }
 }
 
-fn child_no_advance(ui: &mut Ui, builder: UiBuilder, f: impl FnOnce(&mut Ui)) {
+pub(crate) fn child_no_advance(ui: &mut Ui, builder: UiBuilder, f: impl FnOnce(&mut Ui)) {
     let mut child = ui.new_child(builder);
     f(&mut child);
 }
@@ -1120,6 +1329,7 @@ mod tests {
             generation_id: 1,
             confirmed_generation_id: 1,
             active_voices: 0,
+            active_stream_preset: None,
             last_error: None,
         }
     }
