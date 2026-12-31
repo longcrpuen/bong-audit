@@ -37,7 +37,7 @@ use crate::ui::fonts::{
 };
 use crate::ui::i18n::{self, M3eTextKey};
 use super::action_island::{self, Chrome as ActionIsland};
-use super::home_view::HomeRenderCache;
+use super::home_view::{HomeHover, HomeRenderCache};
 use super::{explore_view, home_view};
 pub(crate) use super::home_view::resolve_home_greeting_name;
 use super::studio_decor_controls::trigger_m3e_randomize;
@@ -1387,7 +1387,7 @@ impl M3eShellState {
             input.account.popover_open = false;
         }
 
-        // 6) Non-modal Docked Queue Side Sheet rendered BEFORE CentralPanel so drag-to-queue
+        // 6) Non-modal Queue overlay rendered BEFORE CentralPanel so drag-to-queue
         //    `row_drag::receive` claims cross-list drops before source pages call `row_drag::carry`.
         //    Keep rendering underneath Focus while sliding (`focus_t < 0.999`); occlusion-cull once opaque.
         let (queue_drawer_repaint, queue_width_changed) = if show_bento_post_nav && !in_focus {
@@ -1491,10 +1491,6 @@ impl M3eShellState {
                     out.win_actions.start_drag |= bento_out.win_actions.start_drag;
                     out.win_actions.toggle_maximize |= bento_out.win_actions.toggle_maximize;
                 } else {
-                    if self.last_queue_drawer_rect.is_some() {
-                        // Leave breathing room between the page scrollbar and the docked sheet.
-                        ui.set_max_width((ui.available_width() - 8.0).max(1.0));
-                    }
                     let content_rect = ui.available_rect_before_wrap();
                     ui.set_clip_rect(content_rect.intersect(ui.clip_rect()));
 
@@ -2028,31 +2024,39 @@ impl M3eShellState {
         )
         .min(max_visible_w);
         let visible_w = (drawer_w * q_raw).clamp(1.0, max_visible_w);
-        let mut body_repaint = false;
-        let mut visible_sheet = Rect::NOTHING;
         let bar_style = classic.appearance.m3e.player_bar_style;
+        let bottom = if is_floating_player_bar(bar_style) {
+            screen.bottom() - playbar_reserved_bottom_height(bar_style)
+        } else {
+            available.bottom()
+        };
+        let visible_sheet = Rect::from_min_max(
+            pos2(available.right() - visible_w, available.top()),
+            pos2(available.right(), bottom),
+        );
+        if !visible_sheet.is_positive() {
+            self.last_queue_drawer_rect = None;
+            return (is_animating, false);
+        }
 
-        egui::SidePanel::right("bong_m3e_queue_sheet")
-            .resizable(false)
-            .exact_width(visible_w)
-            .show_separator_line(false)
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                let mut panel_rect = ui.max_rect();
-                if is_floating_player_bar(bar_style) {
-                    // Keep Queue clear of the stationary floating Playbar.
-                    panel_rect.max.y = panel_rect.max.y.min(
-                        screen.bottom() - playbar_reserved_bottom_height(bar_style),
-                    );
-                }
-                if !panel_rect.is_positive() {
-                    return;
-                }
-                visible_sheet = panel_rect.intersect(screen);
+        let mut body_repaint = false;
+        M3eLayer::QueueSheet
+            .fixed_area(ctx, visible_sheet)
+            .show(ctx, |area_ui| {
+                area_ui.set_min_size(visible_sheet.size());
+                area_ui.set_clip_rect(visible_sheet);
+                area_ui.interact(
+                    visible_sheet,
+                    area_ui.id().with("queue_surface"),
+                    Sense::click(),
+                );
+                // The off-screen layout must not enlarge the Area's hit region.
+                let mut child = area_ui.new_child(UiBuilder::new().max_rect(visible_sheet));
+                let ui = &mut child;
                 // Keep the full layout during reveal and give it the extra reserved width at the peak.
                 let sheet_rect = Rect::from_min_size(
-                    panel_rect.min,
-                    vec2(drawer_w.max(panel_rect.width()), panel_rect.height()),
+                    visible_sheet.min,
+                    vec2(drawer_w.max(visible_w), visible_sheet.height()),
                 );
                 let bg_rect = Rect::from_min_max(
                     sheet_rect.min,
@@ -2195,12 +2199,8 @@ impl M3eShellState {
                 );
             });
 
-        self.last_queue_drawer_rect = visible_sheet.is_positive().then_some(visible_sheet);
-        let width_changed = if allow_resize
-            && self.queue_drawer_open
-            && !is_animating
-            && visible_sheet.is_positive()
-        {
+        self.last_queue_drawer_rect = Some(visible_sheet);
+        let width_changed = if allow_resize && self.queue_drawer_open && !is_animating {
             crate::ui::classic::queue::handle_queue_left_edge_resize(
                 ctx,
                 &classic.theme,
@@ -5139,7 +5139,7 @@ impl DiscoveryTrackTile {
     }
 }
 
-pub(super) struct DiscoveryTrackUi<'a> {
+pub(super) struct DiscoveryTrackUi<'a, 'tiles> {
     palette: &'a M3ePalette,
     lang: AppLanguage,
     liked_ids: &'a HashSet<u64>,
@@ -5148,9 +5148,10 @@ pub(super) struct DiscoveryTrackUi<'a> {
     drag: Option<&'a mut Option<row_drag::RowDrag>>,
     pub actions: &'a mut ViewsActions,
     open_external_url: &'a mut Option<String>,
+    home_hover: Option<(&'a mut HomeHover<'tiles>, f32)>,
 }
 
-impl<'a> DiscoveryTrackUi<'a> {
+impl<'a, 'tiles> DiscoveryTrackUi<'a, 'tiles> {
     pub(super) fn new(
         palette: &'a M3ePalette,
         lang: AppLanguage,
@@ -5168,7 +5169,13 @@ impl<'a> DiscoveryTrackUi<'a> {
             drag: queue_open.then_some(input.row_drag),
             actions,
             open_external_url,
+            home_hover: None,
         }
+    }
+
+    pub(super) fn with_home_hover(mut self, hover: &'a mut HomeHover<'tiles>, alpha: f32) -> Self {
+        self.home_hover = Some((hover, alpha));
+        self
     }
 
     pub(super) fn carry(&mut self, ui: &Ui, list: Id, classic: &ClassicShell, is_dark: bool) {
@@ -5209,10 +5216,25 @@ impl<'a> DiscoveryTrackUi<'a> {
             .on_hover_cursor(CursorIcon::PointingHand);
         let hovered = ui.rect_contains_pointer(tile.rect);
         let [bg, ink, subtle] = tile.colors;
-        let state_alpha = if hovered {
-            0.08
-        } else {
-            m3e_state_layer_alpha(&click)
+        let home_tile = self.home_hover.is_some();
+        let (hover_t, state_alpha) = match &mut self.home_hover {
+            Some((hover, alpha)) => {
+                let t = hover.track(ui.id(), hovered);
+                let layer = if click.is_pointer_button_down_on() || click.has_focus() {
+                    m3e_state_layer_alpha(&click)
+                } else {
+                    0.0
+                };
+                (t, (*alpha * t).max(layer))
+            }
+            None => (
+                if hovered { 1.0 } else { 0.0 },
+                if hovered {
+                    0.08
+                } else {
+                    m3e_state_layer_alpha(&click)
+                },
+            ),
         };
         if !tile.hover_only || state_alpha > 0.0 {
             let fill = if tile.hover_only {
@@ -5240,7 +5262,12 @@ impl<'a> DiscoveryTrackUi<'a> {
             self.artwork,
             self.palette,
         );
-        if hovered || (!tile.artwork_flush && click.has_focus()) {
+        let play_alpha = if (home_tile || !tile.artwork_flush) && click.has_focus() {
+            1.0
+        } else {
+            hover_t
+        };
+        if play_alpha > 0.01 {
             let (center, radius) = if tile.artwork_flush {
                 (pos2(tile.rect.right() - 21.0, tile.rect.center().y), 15.0)
             } else {
@@ -5254,13 +5281,15 @@ impl<'a> DiscoveryTrackUi<'a> {
                 self.palette.on_primary,
                 if on_button { 0.08 } else { 0.0 },
             );
-            ui.painter().circle_filled(center, radius, fill);
+            let scale = egui::lerp(0.78..=1.0, play_alpha);
+            ui.painter()
+                .circle_filled(center, radius * scale, unorm_tint(fill, play_alpha));
             vector::paint_icon(
                 ui.painter(),
                 IconKey::Play,
                 center,
-                if tile.artwork_flush { 16.0 } else { 14.0 },
-                self.palette.on_primary,
+                (if tile.artwork_flush { 16.0 } else { 14.0 }) * scale,
+                unorm_tint(self.palette.on_primary, play_alpha),
             );
         }
 
@@ -5296,7 +5325,7 @@ impl<'a> DiscoveryTrackUi<'a> {
         if let Some(center) = tile.controls {
             let liked = self.liked_ids.contains(&track.id);
             // Mount the controls even on pointer entry so a first click hits the icon.
-            for (slot, icon, visible) in [
+            for (slot, icon, keep_visible) in [
                 (
                     0,
                     if liked {
@@ -5304,9 +5333,9 @@ impl<'a> DiscoveryTrackUi<'a> {
                     } else {
                         IconKey::HeartOutline
                     },
-                    hovered || (!tile.hover_only && liked),
+                    liked && (home_tile || !tile.hover_only),
                 ),
-                (1, IconKey::MoreHoriz, hovered),
+                (1, IconKey::MoreHoriz, false),
             ] {
                 let rect = Rect::from_center_size(
                     center + vec2(28.0 * slot as f32, 0.0),
@@ -5315,13 +5344,24 @@ impl<'a> DiscoveryTrackUi<'a> {
                 let button = ui
                     .interact(rect, ui.id().with(("action", slot)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if visible || button.has_focus() || click.has_focus() {
+                let alpha = if keep_visible || button.has_focus() || click.has_focus() {
+                    1.0
+                } else {
+                    hover_t
+                };
+                if alpha > 0.0 {
                     ui.painter().circle_filled(
                         rect.center(),
                         13.0,
-                        mix_rgb(bg, ink, m3e_state_layer_alpha(&button)),
+                        unorm_tint(mix_rgb(bg, ink, m3e_state_layer_alpha(&button)), alpha),
                     );
-                    vector::paint_icon(ui.painter(), icon, rect.center(), 16.0, ink);
+                    vector::paint_icon(
+                        ui.painter(),
+                        icon,
+                        rect.center(),
+                        16.0,
+                        unorm_tint(ink, alpha),
+                    );
                 }
                 if slot == 0 && button.clicked() {
                     like_clicked = true;
@@ -5852,9 +5892,6 @@ fn render_search_tab(
                     }
                     let mut body_rect = card.response.rect;
                     body_rect.max.x = play.rect.left() - 8.0;
-                    let card_resp = ui
-                        .interact(body_rect, top_list_id.with("body"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
                     if queue_open {
                         crate::ui::row_drag::grip_rect(
                             ui,
@@ -5864,6 +5901,11 @@ fn render_search_tab(
                             top_track,
                             body_rect,
                         );
+                    }
+                    let card_resp = ui
+                        .interact(body_rect, top_list_id.with("body"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if queue_open {
                         crate::ui::row_drag::carry(
                             ui,
                             input.row_drag,
@@ -8862,6 +8904,136 @@ mod tests {
             .find_map(|shape| find(&shape.shape, width, height, radius))
     }
 
+    fn discovery_history(id: u64, title: &str) -> PlayHistoryEntry {
+        PlayHistoryEntry {
+            id: id as i64,
+            track_id: id,
+            title: title.into(),
+            artist: "History artist".into(),
+            duration_ms: 180_000,
+            permalink_url: String::new(),
+            artwork_url: None,
+            waveform_url: None,
+            transcodings: Vec::new(),
+            played_at: 1_700_000_000,
+        }
+    }
+
+    fn discovery_shelf(id: u64, title: &str, playlist: &str) -> bong::models::MixedSelection {
+        bong::models::MixedSelection {
+            id: id.to_string(),
+            title: title.into(),
+            description: None,
+            playlists: vec![PlaylistSummary {
+                id,
+                system_urn: None,
+                title: playlist.into(),
+                creator: "Curator".into(),
+                artwork_url: None,
+                permalink_url: String::new(),
+                track_count: 10,
+                is_album: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn home_discovery_hover_springs_progress_at_144_hz_and_return_to_idle() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.history = vec![discovery_history(1, "History song")];
+        h.home_feed.quick_picks = vec![sample_track(2, "Quick pick song")];
+        h.home_feed.mixed_selections = vec![discovery_shelf(3, "Albums for you", "Mix")];
+        h.home_feed.artist_pick_names = vec!["Guest Artist".into()];
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 1400.0));
+        let dt = 1.0 / 144.0;
+        h.step(&ctx, screen, dt, Vec::new(), false);
+        let mut time = 2.0;
+        let (frame, _) = h.step(&ctx, screen, time, Vec::new(), false);
+        let points = [
+            find_discovery_card(&frame.shapes, 176.0, 176.0, 18)
+                .unwrap()
+                .center(),
+            find_discovery_card(&frame.shapes, 112.0, 112.0, 56)
+                .unwrap()
+                .center(),
+            find_discovery_text(&frame.shapes, "History song")
+                .unwrap()
+                .center(),
+            find_discovery_text(&frame.shapes, "Quick pick song")
+                .unwrap()
+                .center(),
+        ];
+        let mut hovered_keys = HashSet::new();
+        for point in points {
+            time += dt;
+            h.step(
+                &ctx,
+                screen,
+                time,
+                vec![egui::Event::PointerMoved(point)],
+                false,
+            );
+            let (&key, tile) = h
+                .shell
+                .home_hover_tiles
+                .iter()
+                .find(|(_, tile)| tile.hover_spring.value > 0.0)
+                .expect("pointer entry must start a Home hover spring");
+            let first = tile.hover_spring.value;
+            assert!(first < 1.0);
+            assert!(hovered_keys.insert(key));
+            assert!(h.shell.needs_repaint());
+            time += dt;
+            h.step(&ctx, screen, time, Vec::new(), false);
+            assert!(h.shell.home_hover_tiles[&key].hover_spring.value > first);
+
+            time += dt;
+            h.step(&ctx, screen, time, vec![egui::Event::PointerGone], false);
+            for _ in 0..240 {
+                time += dt;
+                h.step(&ctx, screen, time, Vec::new(), false);
+                if !h.shell.needs_repaint() {
+                    break;
+                }
+            }
+            assert_eq!(h.shell.home_hover_tiles[&key].hover_spring.value, 0.0);
+            assert!(!h.shell.needs_repaint());
+        }
+    }
+
+    #[test]
+    fn home_recent_history_replaces_only_the_matching_remote_shelf() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.classic.appearance.language = AppLanguage::En;
+        h.history = vec![discovery_history(1, "Local recent song")];
+        h.home_feed.artist_pick_names = vec!["Guest Artist".into()];
+        h.home_feed.mixed_selections = vec![
+            discovery_shelf(2, "Albums for you", "Recommended Album"),
+            discovery_shelf(3, "Recently Played", "Remote Recent Mix"),
+        ];
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 1400.0));
+        h.step(&ctx, screen, 0.016, Vec::new(), false);
+        let (frame, _) = h.step(&ctx, screen, 2.0, Vec::new(), false);
+        let text = collect_rendered_text(&frame.shapes);
+        assert_eq!(
+            text.lines().filter(|line| *line == "Recently Played").count(),
+            1
+        );
+        assert!(text.contains("Local recent song") && text.contains("Recommended Album"));
+        assert!(text.contains("Albums for you") && !text.contains("Remote Recent Mix"));
+
+        h.history.clear();
+        let (frame, _) = h.step(&ctx, screen, 2.1, Vec::new(), false);
+        let text = collect_rendered_text(&frame.shapes);
+        assert_eq!(
+            text.lines().filter(|line| *line == "Recently Played").count(),
+            1
+        );
+        assert!(text.contains("Remote Recent Mix") && text.contains("Recommended Album"));
+    }
+
     fn click_discovery(
         h: &mut TestShellHarness,
         ctx: &egui::Context,
@@ -11003,6 +11175,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let mut t = 0.016;
         let _ = h.step(&ctx, screen, t, Vec::new(), false);
+        let central_width = h.shell.last_central_panel_rect.unwrap().width();
         assert_eq!(h.shell.queue_drawer_spring.spec, SHEET_SLIDE);
         let base_w = crate::ui::classic::queue::clamp_queue_drawer_width(
             h.classic.appearance.queue_drawer_width,
@@ -11018,14 +11191,14 @@ mod tests {
             let q = h.shell.queue_drawer_spring.value;
             max_q = max_q.max(q);
             let drawer_rect = h.shell.last_queue_drawer_rect().expect("animated queue drawer");
-            let central_rect = h.shell.last_central_panel_rect.expect("central panel beside queue");
+            let central_rect = h.shell.last_central_panel_rect.unwrap();
             assert!(
                 (drawer_rect.width() - (base_w * q).max(1.0)).abs() < 1.0,
                 "queue width must follow the spring across 1.0, got {drawer_rect:?} at {q}"
             );
             assert!(
-                (central_rect.right() - drawer_rect.left()).abs() < 1.0,
-                "central content must end at the animated queue edge"
+                (central_rect.width() - central_width).abs() < 0.5,
+                "queue overshoot must leave central content at its original width"
             );
             if q > 1.001 {
                 assert!(
@@ -11075,15 +11248,17 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(845.0, 800.0));
         let capped_w = screen.width() - 320.0;
+        h.step(&ctx, screen, 0.0, Vec::new(), false);
+        let central_width = h.shell.last_central_panel_rect.unwrap().width();
         h.shell.toggle_queue_drawer();
 
         let mut saw_width_cap = false;
         for i in 1..=120 {
             let _ = h.step(&ctx, screen, i as f64 / 60.0, Vec::new(), false);
             let drawer = h.shell.last_queue_drawer_rect().expect("animated queue drawer");
-            let central = h.shell.last_central_panel_rect.expect("central panel beside queue");
-            assert!(central.width() >= 320.0);
-            assert!((central.right() - drawer.left()).abs() < 1.0);
+            let central = h.shell.last_central_panel_rect.unwrap();
+            assert!((central.width() - central_width).abs() < 0.5);
+            assert!(drawer.width() <= capped_w + 0.01);
             if h.shell.queue_drawer_spring.value * 520.0 > capped_w + 1.0 {
                 assert!((drawer.width() - capped_w).abs() < 1.0);
                 saw_width_cap = true;
@@ -11094,6 +11269,80 @@ mod tests {
         }
         assert!(saw_width_cap);
         assert_eq!(h.shell.queue_drawer_spring.value, 1.0);
+    }
+
+    #[test]
+    fn queue_overlay_preserves_home_grid_through_open_overshoot_and_close() {
+        let mut h = TestShellHarness::new(M3eDestination::Home);
+        h.history = (1..=4)
+            .map(|index| discovery_history(index, &format!("History {index}")))
+            .collect();
+        h.state.active_track = Some(sample_track(81, "Playing"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 760.0));
+        let mut time = 0.016;
+        h.step(&ctx, screen, time, Vec::new(), false);
+        time = 2.0;
+        let (closed, _) = h.step(&ctx, screen, time, Vec::new(), false);
+        let central_width = h.shell.last_central_panel_rect.unwrap().width();
+        let get_labels = |frame: &egui::FullOutput| {
+            std::array::from_fn::<_, 4, _>(|index| {
+                find_discovery_text(&frame.shapes, &format!("History {}", index + 1)).unwrap()
+            })
+        };
+        let labels = get_labels(&closed);
+        assert!(
+            labels
+                .iter()
+                .all(|rect| (rect.top() - labels[0].top()).abs() < 0.5)
+        );
+
+        let mut saw_overshoot = false;
+        for open in [true, false] {
+            h.shell.toggle_queue_drawer();
+            for _ in 0..120 {
+                time += 1.0 / 144.0;
+                let (frame, _) = h.step(&ctx, screen, time, Vec::new(), false);
+                let central = h.shell.last_central_panel_rect.unwrap();
+                assert!((central.width() - central_width).abs() < 0.5);
+                assert_eq!(get_labels(&frame), labels);
+                saw_overshoot |= h.shell.queue_drawer_spring.value > 1.001;
+                if !h.shell.needs_repaint() {
+                    break;
+                }
+            }
+            assert_eq!(h.shell.last_queue_drawer_rect().is_some(), open);
+            if open {
+                let drawer = h.shell.last_queue_drawer_rect().unwrap();
+                let covered_track = labels[3].center();
+                assert!(drawer.contains(covered_track));
+                assert_eq!(
+                    ctx.layer_id_at(covered_track),
+                    Some(M3eLayer::QueueSheet.layer_id())
+                );
+                let click = click_discovery(&mut h, &ctx, screen, covered_track, time + 0.01);
+                assert!(click.play_history_entry.is_none());
+                time += 0.1;
+            }
+        }
+        assert!(saw_overshoot);
+
+        h.shell.toggle_queue_drawer();
+        time += 0.016;
+        h.step(&ctx, screen, time, Vec::new(), false);
+        h.shell.toggle_focus();
+        time += 0.016;
+        h.step(&ctx, screen, time, Vec::new(), false);
+        assert!(h.shell.last_queue_drawer_rect().is_some());
+        let order = ctx.memory(|mem| mem.layer_ids().collect::<Vec<_>>());
+        let layers = [
+            M3eLayer::Backdrop,
+            M3eLayer::QueueSheet,
+            M3eLayer::FocusSheet,
+            M3eLayer::Playbar,
+        ]
+        .map(|layer| order.iter().position(|id| *id == layer.layer_id()).unwrap());
+        assert!(layers.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
@@ -13786,25 +14035,28 @@ mod tests {
     }
 
     #[test]
-    fn search_top_result_play_keeps_its_hitbox_with_the_queue_open() {
+    fn search_top_result_play_keeps_its_hitbox_under_the_queue_overlay() {
         let mut h = TestShellHarness::new(M3eDestination::Search);
         h.classic.appearance.language = AppLanguage::Vi;
         let mut top = sample_track(808, &"Long title ".repeat(30));
         top.artist = "Long artist name ".repeat(30);
         h.search_state.results.top_track = Some(top);
-        h.shell.toggle_queue_drawer();
-        h.shell.queue_drawer_spring.snap(1.0);
         let ctx = egui::Context::default();
         crate::ui::fonts::configure_vietnamese_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(860.0, 800.0));
-        let mut frame = egui::FullOutput::default();
-        for i in 0..20 {
-            frame = h.step(&ctx, screen, 0.02 * (i + 1) as f64, Vec::new(), false).0;
-        }
-        let play = frame.shapes.iter().find_map(|entry| match &entry.shape {
-            Shape::Rect(shape) if shape.rect.size() == vec2(48.0, 48.0) => Some(shape.rect),
-            _ => None,
-        }).expect("top result Play icon button");
+        h.step(&ctx, screen, 0.02, Vec::new(), false);
+        let (frame, _) = h.step(&ctx, screen, 2.0, Vec::new(), false);
+        let play_button = |frame: &egui::FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Rect(shape) if shape.rect.size() == vec2(48.0, 48.0) => Some(shape.rect),
+                    _ => None,
+                })
+                .expect("top result Play icon button")
+        };
+        let play = play_button(&frame);
         let pos = play.center();
         let cover = frame.shapes.iter().find_map(|entry| match &entry.shape {
             Shape::Rect(shape) if shape.rect.size() == vec2(64.0, 64.0) => Some(shape.rect),
@@ -13828,13 +14080,36 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        let (hovered, _) = h.step(&ctx, screen, 0.50, vec![egui::Event::PointerMoved(pos)], false);
+        let (hovered, _) = h.step(&ctx, screen, 2.10, vec![egui::Event::PointerMoved(pos)], false);
         assert_eq!(hovered.platform_output.cursor_icon, CursorIcon::PointingHand);
-        let _ = h.step(&ctx, screen, 0.52, vec![button(true)], false);
-        let (_, out) = h.step(&ctx, screen, 0.54, vec![button(false)], false);
+        let _ = h.step(&ctx, screen, 2.12, vec![button(true)], false);
+        let (_, out) = h.step(&ctx, screen, 2.14, vec![button(false)], false);
         let (queued, index) = out.view_actions.set_queue_and_play.expect("Play click");
         assert_eq!(index, 0);
         assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, 808);
+        assert!(h.row_drag.is_none());
+
+        h.shell.toggle_queue_drawer();
+        h.shell.queue_drawer_spring.snap(1.0);
+        let (overlay_frame, _) = h.step(&ctx, screen, 2.16, Vec::new(), false);
+        assert_eq!(play_button(&overlay_frame), play);
+        let drawer = h.shell.last_queue_drawer_rect().unwrap();
+        assert!(drawer.contains(pos) && !drawer.contains(cover.center()));
+        let covered = click_discovery(&mut h, &ctx, screen, pos, 2.20);
+        assert!(covered.set_queue_and_play.is_none());
+        let exposed_pos = cover.center();
+        let (hovered, _) = h.step(
+            &ctx,
+            screen,
+            2.65,
+            vec![egui::Event::PointerMoved(exposed_pos)],
+            false,
+        );
+        assert_eq!(hovered.platform_output.cursor_icon, CursorIcon::PointingHand);
+        let exposed = click_discovery(&mut h, &ctx, screen, exposed_pos, 2.67);
+        let (queued, index) = exposed.set_queue_and_play.expect("exposed card click");
+        assert_eq!(index, 0);
         assert_eq!(queued[0].id, 808);
         assert!(h.row_drag.is_none());
     }

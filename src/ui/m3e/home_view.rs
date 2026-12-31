@@ -20,7 +20,7 @@ use crate::ui::state::{AccountUiState, HomeFeedState, ViewsActions};
 
 use super::color::M3ePalette;
 use super::controls::{self, corner_u8, m3e_state_layer_alpha};
-use super::motion::{FAST_SPATIAL, Spring1D};
+use super::motion::{FAST_EFFECTS, FAST_SPATIAL, Spring1D};
 use super::shapes::{self, HoverMorphTileState, M3eShapeKind};
 use super::shell::{
     DiscoveryTrackTile, DiscoveryTrackUi, SHELF_CARD_GAP, font_body, font_display_round,
@@ -31,6 +31,29 @@ use super::shell::{
 pub(super) struct HomeRenderCache {
     mixed_shelves: Vec<HomeMixedShelf>,
     recent: Vec<(PlayHistoryEntry, Track)>,
+}
+
+pub(super) struct HomeHover<'a> {
+    tiles: &'a mut HashMap<u64, HoverMorphTileState>,
+    motion: M3eMotionPreset,
+    dt: f32,
+    repaint: bool,
+}
+
+impl HomeHover<'_> {
+    fn morph(&mut self, key: Id, hovered: bool) -> f32 {
+        let tile = self.tiles.entry(key.value()).or_default();
+        self.repaint |= tile.step(hovered, self.motion, self.dt);
+        tile.hover_spring.value.clamp(0.0, 1.0)
+    }
+
+    pub(super) fn track(&mut self, key: Id, hovered: bool) -> f32 {
+        let spring = &mut self.tiles.entry(key.value()).or_default().hover_spring;
+        spring.set_spec(FAST_EFFECTS);
+        spring.set_target(if hovered { 1.0 } else { 0.0 });
+        self.repaint |= spring.step(self.dt);
+        spring.value.clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +113,7 @@ fn render_m3e_mixed_selection(
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
+    hover: &mut HomeHover<'_>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
 ) {
@@ -104,8 +128,20 @@ fn render_m3e_mixed_selection(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SHELF_CARD_GAP;
-                        for playlist in shelf.playlists.iter().take(24) {
-                            render_artwork_first_playlist(ui, playlist, palette, artwork, actions);
+                        let decor_seed = classic.appearance.m3e.block_decor_seed;
+                        let shape_seed = cached.id.bytes().fold(decor_seed, |acc, byte| {
+                            acc.wrapping_mul(31).wrapping_add(u64::from(byte))
+                        });
+                        for (index, playlist) in shelf.playlists.iter().take(24).enumerate() {
+                            render_artwork_first_playlist(
+                                ui,
+                                playlist,
+                                palette,
+                                shapes::seeded_official_shape(shape_seed, index),
+                                hover,
+                                artwork,
+                                actions,
+                            );
                         }
                     });
                 });
@@ -160,7 +196,12 @@ pub(super) fn render_home_tab(
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) -> (bool, Option<std::time::Duration>) {
-    let mut hover_repaint = false;
+    let mut hover = HomeHover {
+        tiles: hover_tiles,
+        motion,
+        dt,
+        repaint: false,
+    };
     let is_signed_in = input.account.is_signed_in();
     let local_dt = bong::db::local_now();
     let coarse_clock = (input.window_visible && !input.window_minimized)
@@ -237,6 +278,12 @@ pub(super) fn render_home_tab(
                 .map(|entry| (entry.clone(), entry.to_track())),
         );
     }
+    let mixed_shelves = mixed_shelves.filter(|(_, shelf)| {
+        let title = shelf.title.trim();
+        cache.recent.is_empty()
+            || !(title.eq_ignore_ascii_case("Recently Played")
+                || title == i18n::tr(lang, "Nghe gần đây", "Recently Played"))
+    });
 
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
     m3e_page_scroll(
@@ -407,7 +454,7 @@ pub(super) fn render_home_tab(
                                     } else {
                                         0.0
                                     });
-                                    hover_repaint |= shuffle_hover.step(dt);
+                                    hover.repaint |= shuffle_hover.step(dt);
                                     let morph_t = shuffle_hover.value.clamp(0.0, 1.0);
                                     let corner_r = corner_u8(21.0 + (12.0 - 21.0) * morph_t);
                                     ui.painter().rect_filled(
@@ -524,28 +571,32 @@ pub(super) fn render_home_tab(
                 let featured = mixed_shelves
                     .clone()
                     .find(|(_, shelf)| !is_signed_in || is_personalized(shelf));
-                let render_featured =
-                    |ui: &mut Ui, index, artwork: &mut ArtworkCache, actions: &mut ViewsActions| {
-                        if let Some((s_idx, shelf)) = featured {
-                            render_m3e_mixed_selection(
-                                ui,
-                                since,
-                                index,
-                                shelf,
-                                &cache.mixed_shelves[s_idx],
-                                palette,
-                                classic,
-                                queue_open,
-                                reset_scroll,
-                                artwork,
-                                actions,
-                            );
-                        }
-                        usize::from(featured.is_some())
-                    };
+                let render_featured = |ui: &mut Ui,
+                                       index,
+                                       hover: &mut HomeHover<'_>,
+                                       artwork: &mut ArtworkCache,
+                                       actions: &mut ViewsActions| {
+                    if let Some((s_idx, shelf)) = featured {
+                        render_m3e_mixed_selection(
+                            ui,
+                            since,
+                            index,
+                            shelf,
+                            &cache.mixed_shelves[s_idx],
+                            palette,
+                            classic,
+                            queue_open,
+                            reset_scroll,
+                            hover,
+                            artwork,
+                            actions,
+                        );
+                    }
+                    usize::from(featured.is_some())
+                };
 
                 if is_signed_in {
-                    arrive_idx += render_featured(ui, arrive_idx, input.artwork, actions);
+                    arrive_idx += render_featured(ui, arrive_idx, &mut hover, input.artwork, actions);
                 }
 
                 if !cache.recent.is_empty() {
@@ -560,6 +611,7 @@ pub(super) fn render_home_tab(
                                 classic,
                                 is_dark,
                                 queue_open,
+                                &mut hover,
                                 input,
                                 actions,
                                 open_external_url,
@@ -581,6 +633,7 @@ pub(super) fn render_home_tab(
                                 is_dark,
                                 queue_open,
                                 reset_scroll,
+                                &mut hover,
                                 input,
                                 actions,
                                 open_external_url,
@@ -591,14 +644,14 @@ pub(super) fn render_home_tab(
                 }
 
                 if !is_signed_in {
-                    arrive_idx += render_featured(ui, arrive_idx, input.artwork, actions);
+                    arrive_idx += render_featured(ui, arrive_idx, &mut hover, input.artwork, actions);
                 }
 
                 if let Some(artists) = home_artists(input.account, input.home_feed) {
                     crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.y = 10.0;
-                            hover_repaint |= render_artists(
+                            render_artists(
                                 ui,
                                 artists,
                                 &input.home_feed.quick_picks,
@@ -607,9 +660,7 @@ pub(super) fn render_home_tab(
                                 classic,
                                 queue_open,
                                 reset_scroll,
-                                motion,
-                                dt,
-                                hover_tiles,
+                                &mut hover,
                                 input.artwork,
                                 actions,
                             );
@@ -631,6 +682,7 @@ pub(super) fn render_home_tab(
                         classic,
                         queue_open,
                         reset_scroll,
+                        &mut hover,
                         input.artwork,
                         actions,
                     );
@@ -647,7 +699,7 @@ pub(super) fn render_home_tab(
             });
         },
     );
-    (hover_repaint, coarse_clock)
+    (hover.repaint, coarse_clock)
 }
 
 const RECENT_SHELF: &str = "m3e_home_recent";
@@ -664,6 +716,7 @@ fn render_recent(
     classic: &ClassicShell,
     is_dark: bool,
     queue_open: bool,
+    hover: &mut HomeHover<'_>,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -681,8 +734,8 @@ fn render_recent(
     let height = stride.y * recent.len().div_ceil(columns) as f32 - COMPACT_GAP;
     let (grid, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let list = Id::new((RECENT_SHELF, "drag"));
-    let mut rows =
-        DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url);
+    let mut rows = DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url)
+        .with_home_hover(hover, if is_dark { 0.13 } else { 0.08 });
     for (index, (entry, track)) in recent.iter().enumerate() {
         let offset = vec2((index % columns) as f32, (index / columns) as f32) * stride;
         let rect = Rect::from_min_size(grid.min + offset, size);
@@ -703,6 +756,7 @@ fn render_quick_picks(
     is_dark: bool,
     queue_open: bool,
     reset_scroll: bool,
+    hover: &mut HomeHover<'_>,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
@@ -717,8 +771,8 @@ fn render_quick_picks(
     let column_w = 324.0;
     let list = Id::new((QUICK_PICKS_SHELF, "drag"));
     let tracks = &input.home_feed.quick_picks;
-    let mut rows =
-        DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url);
+    let mut rows = DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url)
+        .with_home_hover(hover, 0.09);
     SmoothShelf::new(QUICK_PICKS_SHELF, &classic.theme)
         .card_stride(column_w + COMPACT_GAP)
         .reset(reset_scroll)
@@ -828,13 +882,10 @@ fn render_artists(
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
-    motion: M3eMotionPreset,
-    dt: f32,
-    hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
+    hover: &mut HomeHover<'_>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
-) -> bool {
-    let mut repaint = false;
+) {
     render_m3e_shelf_header(
         ui,
         palette,
@@ -869,13 +920,10 @@ fn render_artists(
                     let url = target.or_else(|| {
                         matching_tracks().find_map(|track| track.artwork_url.as_deref())
                     });
-                    let key = Id::new((ARTISTS_SHELF, name)).value();
-                    let st = hover_tiles.entry(key).or_default();
-                    repaint |= st.step(response.hovered(), motion, dt);
-                    let t = st.hover_spring.value.clamp(0.0, 1.0);
+                    let t = hover.morph(Id::new((ARTISTS_SHELF, name)), response.hovered());
                     let art = Rect::from_center_size(
                         pos2(card.center().x, card.top() + 56.0),
-                        Vec2::splat(112.0),
+                        Vec2::splat(112.0 * (1.0 + 0.03 * t)),
                     );
                     let tex = url.and_then(|url| artwork.get_or_request(ui.ctx(), url));
                     let fill = mix_rgb(
@@ -887,7 +935,7 @@ fn render_artists(
                         let shape = shapes::morph_shapes(
                             M3eShapeKind::Circle.polygon(),
                             M3eShapeKind::Squircle.polygon(),
-                            0.16 * t,
+                            0.68 * t,
                         );
                         shapes::paint_morphed_artwork(
                             ui.painter(),
@@ -921,7 +969,7 @@ fn render_artists(
                         name,
                         card.with_min_y(art.bottom() + 4.0).shrink2(vec2(4.0, 0.0)),
                         font_semibold(ui.ctx(), 13.0),
-                        palette.on_surface,
+                        mix_rgb(palette.on_surface, palette.primary, 0.65 * t),
                         Align2::CENTER_TOP,
                         2,
                     );
@@ -942,7 +990,6 @@ fn render_artists(
                 }
             });
         });
-    repaint
 }
 
 pub(super) fn render_m3e_shelf_header(
@@ -970,6 +1017,8 @@ fn render_artwork_first_playlist(
     ui: &mut Ui,
     playlist: &PlaylistSummary,
     palette: &M3ePalette,
+    target: M3eShapeKind,
+    hover: &mut HomeHover<'_>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
 ) {
@@ -992,14 +1041,32 @@ fn render_artwork_first_playlist(
         .artwork_url
         .as_deref()
         .and_then(|url| artwork.get_or_request(ui.ctx(), url));
-    shapes::paint_rounded_artwork(
-        ui.painter(),
-        art,
-        CornerRadius::same(18),
-        tex,
-        palette.secondary_container,
-        Color32::WHITE,
+    let t = hover.morph(
+        response.id.with(playlist.id),
+        ui.rect_contains_pointer(card),
     );
+    if t > 0.002 {
+        let shape =
+            shapes::morph_shapes(shapes::hover_rest_rounded_rect_polygon(), target.polygon(), t);
+        let scaled_art = Rect::from_center_size(art.center(), art.size() * (1.0 + 0.025 * t));
+        shapes::paint_morphed_artwork(
+            ui.painter(),
+            scaled_art,
+            &shape,
+            tex,
+            palette.secondary_container,
+            Color32::WHITE,
+        );
+    } else {
+        shapes::paint_rounded_artwork(
+            ui.painter(),
+            art,
+            CornerRadius::same(18),
+            tex,
+            palette.secondary_container,
+            Color32::WHITE,
+        );
+    }
     if tex.is_none() {
         vector::paint_icon(
             ui.painter(),
@@ -1015,7 +1082,7 @@ fn render_artwork_first_playlist(
         &playlist.title,
         title,
         font_semibold(ui.ctx(), 14.0),
-        palette.on_surface,
+        mix_rgb(palette.on_surface, palette.primary, 0.35 * t),
         Align2::LEFT_CENTER,
         1,
     );
@@ -1029,8 +1096,9 @@ fn render_artwork_first_playlist(
         1,
     );
 
-    if ui.rect_contains_pointer(card) {
+    if t > 0.002 {
         let center = art.right_bottom() - Vec2::splat(28.0);
+        let size = 20.0 * egui::lerp(0.72..=1.0, t);
         let button_hovered = ui
             .input(|input| input.pointer.hover_pos())
             .is_some_and(|pos| pos.distance(center) <= 20.0);
@@ -1039,13 +1107,13 @@ fn render_artwork_first_playlist(
             palette.on_primary,
             if button_hovered { 0.08 } else { 0.0 },
         );
-        ui.painter().circle_filled(center, 20.0, fill);
+        ui.painter().circle_filled(center, size, unorm_tint(fill, t));
         vector::paint_icon(
             ui.painter(),
             IconKey::Play,
             center,
-            20.0,
-            palette.on_primary,
+            size,
+            unorm_tint(palette.on_primary, t),
         );
     }
     if art_play.clicked() {

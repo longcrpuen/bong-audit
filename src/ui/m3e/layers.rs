@@ -10,6 +10,7 @@ use egui::{Context, Id, LayerId, Order, Painter, Rect};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum M3eLayer {
     Backdrop,
+    QueueSheet,
     FocusSheet,
     Playbar,
     DrawerScrim,
@@ -24,8 +25,9 @@ pub enum M3eLayer {
 impl M3eLayer {
     /// All M3E layers in strictly ascending paint order (bottommost -> topmost).
     #[cfg(test)]
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Backdrop,
+        Self::QueueSheet,
         Self::FocusSheet,
         Self::Playbar,
         Self::DrawerScrim,
@@ -41,7 +43,7 @@ impl M3eLayer {
     pub const fn order(self) -> Order {
         match self {
             Self::Backdrop => Order::Background,
-            Self::FocusSheet | Self::Playbar => Order::Middle,
+            Self::QueueSheet | Self::FocusSheet | Self::Playbar => Order::Middle,
             Self::DrawerScrim | Self::SideDrawer | Self::WindowChrome => Order::Foreground,
             Self::PopoverAndMenu | Self::DragOverlay | Self::Toast | Self::TooltipBubble => {
                 Order::Tooltip
@@ -53,6 +55,7 @@ impl M3eLayer {
     pub fn id(self) -> Id {
         let key = match self {
             Self::Backdrop => "m3e_layer_backdrop",
+            Self::QueueSheet => "m3e_layer_queue_sheet",
             Self::FocusSheet => "m3e_layer_focus_sheet",
             Self::Playbar => "m3e_layer_playbar",
             Self::DrawerScrim => "m3e_layer_drawer_scrim",
@@ -121,7 +124,7 @@ impl M3eLayer {
 /// Only promotes layers that actually painted shapes in the current frame so closed drawers or
 /// sheets never stay artificially marked visible:
 /// - `Order::Background`: `Backdrop` < active egui panels
-/// - `Order::Middle`: `FocusSheet` < `Playbar`
+/// - `Order::Middle`: `QueueSheet` < `FocusSheet` < `Playbar`
 /// - `Order::Foreground`: `DrawerScrim` < `SideDrawer` < `WindowChrome`
 /// - `Order::Tooltip`: `PopoverAndMenu` (including dynamic menus) < `DragOverlay` < `Toast` < `TooltipBubble`
 pub fn enforce_m3e_layer_stack(ctx: &Context) {
@@ -140,18 +143,17 @@ pub fn enforce_m3e_layer_stack(ctx: &Context) {
         ctx.move_to_top(panel);
     }
 
-    // Middle: FocusSheet (bottom) < Playbar (top).
-    let focus_sheet = M3eLayer::FocusSheet.layer_id();
-    let playbar = M3eLayer::Playbar.layer_id();
-    let has_focus_sheet = has_paint(focus_sheet);
-    let has_playbar = has_paint(playbar);
-    if has_focus_sheet {
-        ctx.move_to_top(focus_sheet);
-    }
-    if has_playbar {
-        ctx.move_to_top(playbar);
-        if has_focus_sheet {
-            ctx.set_sublayer(focus_sheet, playbar);
+    // Raise the anchors together so an Area raising itself on click cannot reorder the sheets.
+    for (key, layer) in [
+        ("m3e_layer_queue_sheet_base", M3eLayer::QueueSheet),
+        ("m3e_layer_focus_sheet_base", M3eLayer::FocusSheet),
+        ("m3e_layer_playbar_base", M3eLayer::Playbar),
+    ] {
+        let base = LayerId::new(Order::Middle, Id::new(key));
+        ctx.move_to_top(base);
+        let id = layer.layer_id();
+        if has_paint(id) {
+            ctx.set_sublayer(base, id);
         }
     }
 
