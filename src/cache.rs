@@ -94,24 +94,49 @@ pub struct Storage {
 struct Inner {
     size: Option<u64>,
     clearing: bool,
+    measuring: bool,
+    discard_measurement: bool,
     freed: Option<u64>,
+}
+
+struct Measurement(Arc<Mutex<Inner>>);
+
+impl Drop for Measurement {
+    fn drop(&mut self) {
+        let mut state = lock_inner(&self.0);
+        state.measuring = false;
+        state.discard_measurement = false;
+    }
 }
 
 impl Storage {
     /// Return the most recently measured cache size, triggering a background
-    /// re-measurement when stale (`> REMEASURE` seconds old) and not clearing.
+    /// re-measurement when stale (`> REMEASURE` seconds old) and no worker is active.
     pub fn size(&mut self, ctx: &egui::Context, data_dir: &Path, now: f64) -> Option<u64> {
         let stale = self.measured.is_none_or(|at| now - at > REMEASURE);
-        if stale && !self.clearing() {
-            self.measured = Some(now);
-            let (inner, dir, ctx) = (self.inner.clone(), data_dir.to_owned(), ctx.clone());
-            std::thread::spawn(move || {
+        let mut state = lock_inner(&self.inner);
+        let cached = state.size;
+        if stale && !state.clearing && !state.measuring {
+            state.measuring = true;
+            drop(state);
+
+            let measurement = Measurement(self.inner.clone());
+            let (dir, ctx) = (data_dir.to_owned(), ctx.clone());
+            match std::thread::Builder::new().spawn(move || {
                 let bytes = size(&dir);
-                lock_inner(&inner).size = Some(bytes);
+                let mut state = lock_inner(&measurement.0);
+                if !state.discard_measurement {
+                    state.size = Some(bytes);
+                }
+                drop(state);
+                drop(measurement);
                 ctx.request_repaint();
-            });
+            }) {
+                Ok(_) => self.measured = Some(now),
+                Err(err) => tracing::warn!("storage: could not start size measurement: {err}"),
+            }
         }
-        lock_inner(&self.inner).size
+        cached
     }
 
     /// Return the last known measured size without scheduling a new measurement.
@@ -132,6 +157,8 @@ impl Storage {
             return;
         }
         g.clearing = true;
+        // The clear worker will publish the size it measures after deleting files.
+        g.discard_measurement = g.measuring;
         drop(g);
 
         let (inner, dir, ctx) = (self.inner.clone(), data_dir.to_owned(), ctx.clone());
@@ -243,6 +270,29 @@ mod tests {
         assert_eq!(size_text(1_048_576), "1 MB");
         assert_eq!(size_text(98 * 1024 * 1024 + 300_000), "98 MB");
         assert_eq!(size_text(1536 * 1024 * 1024), "1.5 GB");
+    }
+
+    #[test]
+    fn stale_size_calls_skip_an_in_flight_measurement() {
+        let ctx = egui::Context::default();
+        let mut storage = Storage::default();
+        {
+            let mut state = lock_inner(&storage.inner);
+            state.size = Some(42);
+            state.measuring = true;
+        }
+        let measurement = Measurement(storage.inner.clone());
+
+        assert_eq!(storage.size(&ctx, Path::new("."), 1.0), Some(42));
+        assert_eq!(
+            storage.size(&ctx, Path::new("."), 1.0 + REMEASURE * 2.0),
+            Some(42)
+        );
+        assert_eq!(storage.measured, None);
+        assert!(lock_inner(&storage.inner).measuring);
+
+        drop(measurement);
+        assert!(!lock_inner(&storage.inner).measuring);
     }
 
     #[test]
