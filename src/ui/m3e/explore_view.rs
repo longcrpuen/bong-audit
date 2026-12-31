@@ -3,8 +3,8 @@
 use bong::config::{AppLanguage, M3eMotionPreset};
 use bong::models::{ChartKind, EXPLORE_GENRES, EXPLORE_VIBES, Track};
 use egui::{
-    Align, Align2, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense, Ui,
-    UiBuilder, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText,
+    Sense, Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::ui::classic::shelf::SmoothShelf;
@@ -110,7 +110,6 @@ pub(super) fn render_explore_tab(
                     ui,
                     palette,
                     lang,
-                    card_r,
                     classic,
                     is_dark,
                     queue_open,
@@ -257,16 +256,11 @@ pub(super) fn render_explore_tab(
                                                     .active_track
                                                     .as_ref()
                                                     .is_some_and(|t| t.id == track.id);
-                                                if is_active || resp.hovered() {
-                                                    let bg = if is_active {
-                                                        palette.secondary_container
-                                                    } else {
-                                                        unorm_tint(palette.on_surface, 0.08)
-                                                    };
+                                                if resp.hovered() {
                                                     ui.painter().rect_filled(
                                                         cell_rect,
                                                         CornerRadius::same(14),
-                                                        bg,
+                                                        unorm_tint(palette.on_surface, 0.08),
                                                     );
                                                 }
 
@@ -451,7 +445,6 @@ fn render_vibes(
     ui: &mut Ui,
     palette: &M3ePalette,
     lang: AppLanguage,
-    card_r: CornerRadius,
     classic: &ClassicShell,
     is_dark: bool,
     queue_open: bool,
@@ -461,128 +454,154 @@ fn render_vibes(
     open_external_url: &mut Option<String>,
 ) {
     let explore = input.explore_state;
-    let selected = explore.selected_vibe_id;
+    let selected = explore.selected_vibe().id;
     let loading = explore.loading_vibe == Some(selected);
     let tracks = explore
         .tracks_by_vibe
         .get(selected)
         .map_or(&[][..], Vec::as_slice);
-    Frame::new()
-        .fill(palette.surface_container_low)
-        .corner_radius(card_r)
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            ui.label(
-                RichText::new(i18n::tr(lang, "Tâm trạng & Không khí", "Mood & Vibes"))
-                    .font(font_display_round(ui.ctx(), 19.0))
-                    .color(palette.on_surface),
+    ui.label(
+        RichText::new(i18n::tr(lang, "Tâm trạng & Không khí", "Mood & Vibes"))
+            .font(font_display_round(ui.ctx(), 19.0))
+            .color(palette.on_surface),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for vibe in EXPLORE_VIBES {
+            let accent = vibe_accent(vibe.id, is_dark);
+            let active = selected == vibe.id;
+            let label = match vibe.id {
+                "ballad_viet" => i18n::tr(lang, vibe.label, "Vietnamese Ballads"),
+                "late_night" => i18n::tr(lang, vibe.label, "Late Night"),
+                _ => vibe.label,
+            };
+            let ink = palette.on_surface;
+            let fill = mix_rgb(
+                palette.surface_container,
+                accent,
+                if active { 0.16 } else { 0.0 },
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                let accents = [
-                    palette.primary,
-                    palette.secondary,
-                    palette.tertiary,
-                    palette.primary_container,
-                    palette.secondary_container,
-                    palette.tertiary_container,
-                ];
-                for (vibe, accent) in EXPLORE_VIBES.iter().zip(accents) {
-                    let active = selected == vibe.id;
-                    let label = match vibe.id {
-                        "ballad_viet" => i18n::tr(lang, vibe.label, "Vietnamese Ballads"),
-                        "late_night" => i18n::tr(lang, vibe.label, "Late Night"),
-                        _ => vibe.label,
-                    };
-                    let (fill, ink) = if active {
-                        (palette.secondary_container, palette.on_secondary_container)
-                    } else {
-                        (palette.surface_container, palette.on_surface)
-                    };
-                    let font = font_semibold(ui.ctx(), 13.0);
-                    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
-                    let (rect, click) =
-                        ui.allocate_exact_size(vec2(galley.size().x + 34.0, 50.0), Sense::click());
-                    let click = click.on_hover_cursor(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(
-                        rect,
-                        CornerRadius::same(16),
-                        mix_rgb(fill, ink, m3e_state_layer_alpha(&click)),
-                    );
-                    let stripe = Rect::from_center_size(
-                        pos2(rect.left() + 10.0, rect.center().y),
-                        vec2(4.0, 26.0),
-                    );
-                    let accent = if active && accent == palette.secondary_container {
-                        palette.secondary
-                    } else {
-                        accent
-                    };
-                    ui.painter()
-                        .rect_filled(stripe, CornerRadius::same(2), accent);
-                    ui.painter().with_clip_rect(rect).galley(
-                        pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
-                        galley,
-                        ink,
-                    );
-                    if click.clicked() {
-                        actions.select_explore_vibe = Some(vibe.id);
-                    }
-                }
-            });
-            if tracks.is_empty() {
-                if loading {
-                    ui.label(
-                        RichText::new(i18n::tr(lang, "Đang tải bài hát…", "Loading tracks…"))
-                            .font(font_body(ui.ctx(), 13.0))
-                            .color(palette.on_surface_variant),
-                    );
-                }
-                return;
+            let font = font_semibold(ui.ctx(), 13.0);
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+            let (rect, click) =
+                ui.allocate_exact_size(vec2(galley.size().x + 34.0, 50.0), Sense::click());
+            let click = click.on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(16),
+                mix_rgb(fill, ink, m3e_state_layer_alpha(&click)),
+            );
+            let stripe =
+                Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(5.0, 26.0));
+            ui.painter()
+                .rect_filled(stripe, CornerRadius::same(2), accent);
+            ui.painter().with_clip_rect(rect).galley(
+                pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                ink,
+            );
+            if click.clicked() {
+                actions.select_explore_vibe = Some(vibe.id);
             }
-
-            let since = crate::ui::arrive::group(ui, ("m3e_explore_vibe_content", selected));
-            crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
-                let shelf_id = selected;
-                let list = Id::new(("m3e_explore_vibe_drag", selected));
-                render_m3e_shelf_header(
-                    ui,
-                    palette,
-                    &classic.theme,
-                    i18n::tr(lang, "Bài hát", "Tracks"),
-                    shelf_id,
-                );
-                let mut rows = DiscoveryTrackUi::new(
-                    palette,
-                    lang,
-                    queue_open,
-                    input,
-                    actions,
-                    open_external_url,
-                );
-                SmoothShelf::new(shelf_id, &classic.theme)
-                    .card_stride(308.0)
-                    .reset(reset_scroll)
-                    .drag_scroll(!queue_open)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            for (index, track) in tracks.iter().enumerate() {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(300.0, 54.0), Sense::hover());
-                                let tile = DiscoveryTrackTile::compact(rect, 42.0, true, palette);
-                                if rows.tile(ui, list, index, track, tile) {
-                                    rows.actions.set_queue_and_play =
-                                        Some((tracks.to_vec(), index));
-                                }
-                            }
-                        });
-                        rows.carry(ui, list, classic, is_dark);
-                    });
-            });
+        }
+    });
+    if loading {
+        ui.label(
+            RichText::new(i18n::tr(lang, "Đang tải bài hát…", "Loading tracks…"))
+                .font(font_display_round(ui.ctx(), 16.0))
+                .color(palette.on_surface_variant),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let width = ui.available_width();
+            let columns = ((width / 240.0).floor() as usize).clamp(1, 3);
+            let tile_width = ((width - 8.0 * (columns - 1) as f32) / columns as f32).min(300.0);
+            for _ in 0..columns {
+                let (tile, _) = ui.allocate_exact_size(vec2(tile_width, 54.0), Sense::hover());
+                controls::m3e_skeleton_rect(ui, tile, CornerRadius::same(14), true, palette);
+            }
         });
+        return;
+    }
+    if tracks.is_empty() {
+        let message = if explore.vibe_error_msg.is_some() {
+            i18n::tr(
+                lang,
+                "Không thể tải bài hát. Hãy thử lại.",
+                "Couldn't load tracks. Try again.",
+            )
+        } else if explore.tracks_by_vibe.contains_key(selected) {
+            i18n::m3e_text(lang, M3eTextKey::NoTracksYet)
+        } else {
+            return;
+        };
+        ui.label(
+            RichText::new(message)
+                .font(font_body(ui.ctx(), 13.0))
+                .color(palette.on_surface_variant),
+        );
+        return;
+    }
+
+    let since = crate::ui::arrive::group(ui, ("m3e_explore_vibe_content", selected));
+    let shelf_id = selected;
+    let list = Id::new(("m3e_explore_vibe_drag", selected));
+    render_m3e_shelf_header(
+        ui,
+        palette,
+        &classic.theme,
+        i18n::tr(lang, "Bài hát", "Tracks"),
+        shelf_id,
+    );
+    crate::ui::arrive::item(ui, since, 0, crate::ui::arrive::RISE, |ui| {
+        let mut rows =
+            DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url);
+        SmoothShelf::new(shelf_id, &classic.theme)
+            .card_stride(308.0)
+            .reset(reset_scroll)
+            .drag_scroll(!queue_open)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (index, track) in tracks.iter().enumerate() {
+                        let (rect, _) = ui.allocate_exact_size(vec2(300.0, 54.0), Sense::hover());
+                        let tile = DiscoveryTrackTile::compact(rect, 42.0, true, palette);
+                        if rows.tile(ui, list, index, track, tile) {
+                            rows.actions.set_queue_and_play = Some((tracks.to_vec(), index));
+                        }
+                    }
+                });
+                rows.carry(ui, list, classic, is_dark);
+            });
+    });
+}
+
+fn vibe_accent(id: &str, is_dark: bool) -> Color32 {
+    let (light, dark) = match id {
+        "remix_vinahouse" => ([183, 61, 55], [255, 121, 108]), // Coral red
+        "rap_hiphop" => ([158, 86, 12], [255, 174, 74]),       // Amber orange
+        "chill_lofi" => ([8, 116, 98], [78, 213, 174]),        // Teal
+        "ballad_viet" => ([68, 76, 175], [153, 162, 255]),     // Indigo
+        "edm_house" => ([126, 53, 174], [208, 147, 255]),      // Electric purple
+        "late_night" => ([3, 108, 138], [69, 192, 224]),       // Deep cyan
+        _ => unreachable!("unknown Explore vibe {id}"),
+    };
+    let [r, g, b] = if is_dark { dark } else { light };
+    Color32::from_rgb(r, g, b)
+}
+
+fn podium_tones(palette: &M3ePalette) -> [[Color32; 3]; 3] {
+    let lead = [
+        palette.primary_container,
+        palette.on_primary_container,
+        palette.on_primary_container,
+    ];
+    let runner_up = [
+        palette.surface_container_high,
+        palette.on_surface,
+        palette.on_surface_variant,
+    ];
+    [lead, runner_up, runner_up]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -609,23 +628,7 @@ fn render_podium(
     let gap = 12.0;
     let card_width = (width - gap * (columns - 1) as f32) / columns as f32;
     let height = 146.0;
-    let tones = [
-        [
-            palette.primary_container,
-            palette.on_primary_container,
-            palette.on_primary_container,
-        ],
-        [
-            palette.secondary_container,
-            palette.on_secondary_container,
-            palette.on_secondary_container,
-        ],
-        [
-            palette.tertiary_container,
-            palette.on_tertiary_container,
-            palette.on_tertiary_container,
-        ],
-    ];
+    let tones = podium_tones(palette);
     let list = Id::new("m3e_explore_podium_drag");
     let mut rows =
         DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url);
@@ -652,6 +655,8 @@ fn render_podium(
                 controls: Some(pos2(card.right() - 48.0, card.bottom() - 24.0)),
                 colors: tones[index],
                 radius: 24,
+                hover_only: false,
+                artwork_flush: false,
             };
             if rows.tile(ui, list, index, track, tile) {
                 rows.actions.set_queue_and_play = Some((tracks.to_vec(), index));
@@ -689,4 +694,36 @@ fn render_podium(
         }
     }
     rows.carry(ui, list, classic, is_dark);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bong::config::{DEFAULT_M3E_SEED, M3eColorScheme, M3eContrast};
+
+    #[test]
+    fn podium_and_vibe_accents_follow_their_tonal_roles() {
+        for is_dark in [false, true] {
+            let palette = super::super::color::generate_palette(
+                DEFAULT_M3E_SEED,
+                M3eColorScheme::Expressive,
+                M3eContrast::Standard,
+                is_dark,
+            );
+            assert_eq!(
+                podium_tones(&palette).map(|tone| tone[0]),
+                [
+                    palette.primary_container,
+                    palette.surface_container_high,
+                    palette.surface_container_high,
+                ],
+            );
+            let accents: std::collections::HashSet<_> = EXPLORE_VIBES
+                .iter()
+                .map(|vibe| vibe_accent(vibe.id, is_dark))
+                .collect();
+            assert_eq!(accents.len(), 6);
+            assert!(!accents.contains(&palette.tertiary_container));
+        }
+    }
 }

@@ -1,33 +1,30 @@
 //! Home hero and discovery shelves.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bong::config::{AppLanguage, M3eMotionPreset};
 use bong::models::{ArtistSummary, PlayHistoryEntry, PlaylistSummary, Track};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText,
-    Sense, Ui, UiBuilder, Vec2, pos2, vec2,
+    Sense, Ui, Vec2, pos2, vec2,
 };
 
 use crate::ui::artwork::ArtworkCache;
 use crate::ui::classic::shelf::{self, SmoothShelf};
-use crate::ui::classic::theme::BongTheme;
 use crate::ui::classic::vector::{self, IconKey};
 use crate::ui::classic::{ClassicFrameInput, ClassicShell};
 use crate::ui::color::{mix_rgb, unorm_black, unorm_tint};
 use crate::ui::fonts::font_display_tall;
 use crate::ui::i18n::{self, M3eTextKey};
-use crate::ui::state::{AccountUiState, HomeFeedState, ViewsActions, format_duration_ms};
+use crate::ui::state::{AccountUiState, HomeFeedState, ViewsActions};
 
 use super::color::M3ePalette;
 use super::controls::{self, corner_u8, m3e_state_layer_alpha};
-use super::focus::m3e_drag_theme;
 use super::motion::{FAST_SPATIAL, Spring1D};
-use super::shapes::{self, HoverMorphTileState, M3eShapeKind, paint_hover_morph_tile};
+use super::shapes::{self, HoverMorphTileState, M3eShapeKind};
 use super::shell::{
-    DiscoveryTrackTile, DiscoveryTrackUi, SHELF_CARD_GAP, SHELF_CARD_H, SHELF_CARD_W, font_body,
-    font_display_round, font_semibold, m3e_page_content_margin, m3e_page_scroll, paint_shelf_label,
-    paint_simple_thumb, render_m3e_track_context_menu, split_two_column_row,
+    DiscoveryTrackTile, DiscoveryTrackUi, SHELF_CARD_GAP, font_body, font_display_round,
+    font_semibold, m3e_page_content_margin, m3e_page_scroll, paint_shelf_label,
 };
 
 #[derive(Default)]
@@ -83,48 +80,37 @@ pub(super) fn unique_shelf_items<'a, T, const N: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_m3e_mixed_selection_card(
+fn render_m3e_mixed_selection(
     ui: &mut egui::Ui,
     since: Option<f64>,
     arrive_idx: usize,
     shelf: &bong::models::MixedSelection,
     cached: &HomeMixedShelf,
     palette: &M3ePalette,
-    card_r: CornerRadius,
-    motion: bong::config::M3eMotionPreset,
-    dt: f32,
     classic: &ClassicShell,
     queue_open: bool,
     reset_scroll: bool,
-    hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
-    featured: bool,
-) -> bool {
-    let mut hover_repaint = false;
+) {
     crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
-        shelf_frame(ui, palette, card_r, |ui| {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
             render_m3e_shelf_header(ui, palette, &classic.theme, &cached.title, &cached.id);
-            ui.add_space(10.0);
-            hover_repaint |= render_m3e_playlist_shelf(
-                ui,
-                &cached.id,
-                &classic.theme,
-                &shelf.playlists,
-                palette,
-                motion,
-                dt,
-                classic.appearance.m3e.backdrop_seed,
-                queue_open,
-                reset_scroll,
-                hover_tiles,
-                artwork,
-                actions,
-                featured,
-            );
+            SmoothShelf::new(&cached.id, &classic.theme)
+                .card_stride(PLAYLIST_ART_SIZE + SHELF_CARD_GAP)
+                .reset(reset_scroll)
+                .drag_scroll(!queue_open)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SHELF_CARD_GAP;
+                        for playlist in shelf.playlists.iter().take(24) {
+                            render_artwork_first_playlist(ui, playlist, palette, artwork, actions);
+                        }
+                    });
+                });
         });
     });
-    hover_repaint
 }
 
 fn home_time_greeting(hour: u8, lang: AppLanguage) -> &'static str {
@@ -153,32 +139,6 @@ pub(crate) fn resolve_home_greeting_name<'a>(
         }
     }
     m3e.resolved_guest_display_name(lang)
-}
-
-#[cfg(test)]
-pub(crate) fn home_shelf_order_keys(
-    is_signed_in: bool,
-    has_more_like: bool,
-    has_recent: bool,
-    has_quick_picks: bool,
-    has_singles: bool,
-    remaining_count: usize,
-) -> Vec<&'static str> {
-    let mut keys = Vec::new();
-    if is_signed_in && has_more_like {
-        keys.push("more_of_what_you_like");
-    }
-    if has_recent {
-        keys.push("recent");
-    }
-    if has_quick_picks {
-        keys.push("quick_picks");
-    }
-    if has_singles {
-        keys.push("single_tracks");
-    }
-    keys.extend(std::iter::repeat_n("mixed_selection", remaining_count));
-    keys
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -258,6 +218,7 @@ pub(super) fn render_home_tab(
         }
         cache.mixed_shelves[idx].update(idx, &shelf.title, lang);
     }
+    cache.mixed_shelves.truncate(mixed_shelves.clone().count());
     let recent = unique_shelf_items::<_, 8>(input.history.iter(), |entry| entry.track_id);
     let recent_entries = recent
         .as_ref()
@@ -277,25 +238,6 @@ pub(super) fn render_home_tab(
         );
     }
 
-    let qp_skip = if input.home_feed.quick_picks.len() > 6 {
-        4
-    } else {
-        0
-    };
-    let singles = unique_shelf_items::<_, 12>(
-        input
-            .home_feed
-            .quick_picks
-            .iter()
-            .skip(qp_skip)
-            .chain(input.liked_tracks)
-            .chain(&input.home_feed.quick_picks),
-        |track| track.id,
-    );
-    let single_tracks = singles
-        .as_ref()
-        .map_or(&[][..], |(tracks, len)| &tracks[..*len]);
-
     let since = crate::ui::arrive::group(ui, "m3e_home_group");
     m3e_page_scroll(
         ui,
@@ -305,7 +247,7 @@ pub(super) fn render_home_tab(
         classic.appearance.m3e.player_bar_style,
         |ui| {
             m3e_page_content_margin(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 16.0;
+                ui.spacing_mut().item_spacing.y = 26.0;
 
                 // Expressive M3E Home Hero (`primary_container` tonal depth, unboxed metadata,
                 // DisplayRound greeting, time-of-day emblem, 2.5D morph preview, and `primary` Shuffle CTA).
@@ -313,15 +255,15 @@ pub(super) fn render_home_tab(
                     Frame::new()
                         .fill(palette.primary_container)
                         .corner_radius(card_r)
-                        .inner_margin(Margin::symmetric(24, 22))
+                        .inner_margin(Margin::symmetric(24, 16))
                         .show(ui, |ui| {
                             let hero_w = ui.available_width().max(280.0);
                             ui.set_width(hero_w);
-                            let hero_content_h = 104.0_f32;
+                            let hero_content_h = 100.0_f32;
                             let inner_start = ui.cursor().min;
                             let hero_card_rect = Rect::from_min_size(
-                                inner_start - vec2(24.0, 22.0),
-                                vec2(hero_w + 48.0, hero_content_h + 44.0),
+                                inner_start - vec2(24.0, 16.0),
+                                vec2(hero_w + 48.0, hero_content_h + 32.0),
                             );
                             let hero_visible = ui.is_rect_visible(hero_card_rect);
                             if hero_visible {
@@ -579,51 +521,60 @@ pub(super) fn render_home_tab(
 
                 let mut arrive_idx = 1usize;
 
-                let featured_index = mixed_shelves
+                let featured = mixed_shelves
                     .clone()
-                    .find(|(_, shelf)| !is_signed_in || is_personalized(shelf))
-                    .map(|(index, _)| index);
-                let mut render_featured =
+                    .find(|(_, shelf)| !is_signed_in || is_personalized(shelf));
+                let render_featured =
                     |ui: &mut Ui, index, artwork: &mut ArtworkCache, actions: &mut ViewsActions| {
-                        if let Some((s_idx, shelf)) = mixed_shelves
-                            .clone()
-                            .find(|(i, _)| Some(*i) == featured_index)
-                        {
-                            let repaint = render_m3e_mixed_selection_card(
+                        if let Some((s_idx, shelf)) = featured {
+                            render_m3e_mixed_selection(
                                 ui,
                                 since,
                                 index,
                                 shelf,
                                 &cache.mixed_shelves[s_idx],
                                 palette,
-                                card_r,
-                                motion,
-                                dt,
                                 classic,
                                 queue_open,
                                 reset_scroll,
-                                hover_tiles,
                                 artwork,
                                 actions,
-                                true,
                             );
-                            return (true, repaint);
                         }
-                        (false, false)
+                        usize::from(featured.is_some())
                     };
 
                 if is_signed_in {
-                    let (shown, repaint) = render_featured(ui, arrive_idx, input.artwork, actions);
-                    arrive_idx += usize::from(shown);
-                    hover_repaint |= repaint;
+                    arrive_idx += render_featured(ui, arrive_idx, input.artwork, actions);
                 }
 
                 if !cache.recent.is_empty() {
                     crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
-                        shelf_frame(ui, palette, card_r, |ui| {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
                             render_recent(
                                 ui,
                                 &cache.recent,
+                                palette,
+                                lang,
+                                classic,
+                                is_dark,
+                                queue_open,
+                                input,
+                                actions,
+                                open_external_url,
+                            );
+                        });
+                    });
+                    arrive_idx += 1;
+                }
+
+                if !input.home_feed.quick_picks.is_empty() {
+                    crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            render_quick_picks(
+                                ui,
                                 palette,
                                 lang,
                                 classic,
@@ -639,39 +590,14 @@ pub(super) fn render_home_tab(
                     arrive_idx += 1;
                 }
 
-                if !input.home_feed.quick_picks.is_empty() {
-                    crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
-                        ui.scope(|ui| {
-                            // Keep a partial third column visible when twelve tracks are available.
-                            ui.set_width(ui.available_width().min(960.0));
-                            shelf_frame(ui, palette, card_r, |ui| {
-                                render_quick_picks(
-                                    ui,
-                                    palette,
-                                    lang,
-                                    classic,
-                                    is_dark,
-                                    queue_open,
-                                    reset_scroll,
-                                    input,
-                                    actions,
-                                    open_external_url,
-                                );
-                            });
-                        });
-                    });
-                    arrive_idx += 1;
-                }
-
                 if !is_signed_in {
-                    let (shown, repaint) = render_featured(ui, arrive_idx, input.artwork, actions);
-                    arrive_idx += usize::from(shown);
-                    hover_repaint |= repaint;
+                    arrive_idx += render_featured(ui, arrive_idx, input.artwork, actions);
                 }
 
                 if let Some(artists) = home_artists(input.account, input.home_feed) {
                     crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
-                        shelf_frame(ui, palette, card_r, |ui| {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
                             hover_repaint |= render_artists(
                                 ui,
                                 artists,
@@ -692,99 +618,36 @@ pub(super) fn render_home_tab(
                     arrive_idx += 1;
                 }
 
-                if !single_tracks.is_empty() {
-                    crate::ui::arrive::item(ui, since, arrive_idx, crate::ui::arrive::RISE, |ui| {
-                        Frame::new()
-                            .fill(unorm_tint(palette.surface_container_low, 0.90))
-                            .corner_radius(card_r)
-                            .inner_margin(Margin::same(18))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(i18n::m3e_text(lang, M3eTextKey::HomeSingles))
-                                        .font(font_semibold(ui.ctx(), 17.0))
-                                        .color(palette.on_surface),
-                                );
-                                ui.add_space(10.0);
-                                render_home_single_tracks_grid(
-                                    ui,
-                                    single_tracks,
-                                    input.state.active_track.as_ref().map(|t| t.id),
-                                    palette,
-                                    lang,
-                                    is_dark,
-                                    queue_open,
-                                    input.liked_ids,
-                                    input.downloads,
-                                    &classic.theme,
-                                    input.artwork,
-                                    input.row_drag,
-                                    actions,
-                                    open_external_url,
-                                );
-                            });
-                    });
-                    arrive_idx += 1;
-                }
-
                 for (s_idx, shelf) in
-                    mixed_shelves.filter(|(index, _)| Some(*index) != featured_index)
+                    mixed_shelves.filter(|(index, _)| Some(*index) != featured.map(|(i, _)| i))
                 {
-                    hover_repaint |= render_m3e_mixed_selection_card(
+                    render_m3e_mixed_selection(
                         ui,
                         since,
                         arrive_idx,
                         shelf,
                         &cache.mixed_shelves[s_idx],
                         palette,
-                        card_r,
-                        motion,
-                        dt,
                         classic,
                         queue_open,
                         reset_scroll,
-                        hover_tiles,
                         input.artwork,
                         actions,
-                        false,
                     );
                     arrive_idx += 1;
                 }
 
                 if arrive_idx == 1 {
-                    Frame::new()
-                        .fill(unorm_tint(palette.surface_container_low, 0.88))
-                        .corner_radius(card_r)
-                        .inner_margin(Margin::same(24))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(i18n::m3e_text(lang, M3eTextKey::NoTracksYet))
-                                    .font(font_body(ui.ctx(), 14.0))
-                                    .color(palette.on_surface_variant),
-                            );
-                        });
+                    ui.label(
+                        RichText::new(i18n::m3e_text(lang, M3eTextKey::NoTracksYet))
+                            .font(font_body(ui.ctx(), 14.0))
+                            .color(palette.on_surface_variant),
+                    );
                 }
             });
         },
     );
     (hover_repaint, coarse_clock)
-}
-
-fn shelf_frame(
-    ui: &mut Ui,
-    palette: &M3ePalette,
-    radius: CornerRadius,
-    contents: impl FnOnce(&mut Ui),
-) {
-    Frame::new()
-        .fill(palette.surface_container_low)
-        .corner_radius(radius)
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            contents(ui);
-        });
 }
 
 const RECENT_SHELF: &str = "m3e_home_recent";
@@ -801,47 +664,34 @@ fn render_recent(
     classic: &ClassicShell,
     is_dark: bool,
     queue_open: bool,
-    reset_scroll: bool,
     input: &mut ClassicFrameInput<'_>,
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) {
-    render_m3e_shelf_header(
-        ui,
-        palette,
-        &classic.theme,
-        i18n::tr(lang, "Nghe gần đây", "Recently Played"),
-        RECENT_SHELF,
+    ui.label(
+        RichText::new(i18n::tr(lang, "Nghe gần đây", "Recently Played"))
+            .font(font_display_tall(ui.ctx(), 19.0))
+            .color(palette.on_surface),
     );
-    ui.add_space(10.0);
     let width = ui.available_width();
-    let columns = ((width + COMPACT_GAP) / 226.0).floor().clamp(2.0, 4.0);
-    let tile_w = ((width - COMPACT_GAP * (columns - 1.0)) / columns)
-        .floor()
-        .max(140.0);
+    let columns = (((width + COMPACT_GAP) / 226.0).floor() as usize).clamp(2, 4);
+    let tile_w = (width - COMPACT_GAP * (columns - 1) as f32) / columns as f32;
+    let size = vec2(tile_w, 56.0);
+    let stride = size + Vec2::splat(COMPACT_GAP);
+    let height = stride.y * recent.len().div_ceil(columns) as f32 - COMPACT_GAP;
+    let (grid, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let list = Id::new((RECENT_SHELF, "drag"));
     let mut rows =
         DiscoveryTrackUi::new(palette, lang, queue_open, input, actions, open_external_url);
-    SmoothShelf::new(RECENT_SHELF, &classic.theme)
-        .card_stride(tile_w + COMPACT_GAP)
-        .reset(reset_scroll)
-        .drag_scroll(!queue_open)
-        .show(ui, |ui| {
-            render_track_columns(
-                ui,
-                recent.len(),
-                2,
-                vec2(tile_w, 58.0),
-                |ui, index, rect| {
-                    let (entry, track) = &recent[index];
-                    let tile = DiscoveryTrackTile::compact(rect, 44.0, false, palette);
-                    if rows.tile(ui, list, index, track, tile) {
-                        rows.actions.play_history_entry = Some(entry.clone());
-                    }
-                },
-            );
-            rows.carry(ui, list, classic, is_dark);
-        });
+    for (index, (entry, track)) in recent.iter().enumerate() {
+        let offset = vec2((index % columns) as f32, (index / columns) as f32) * stride;
+        let rect = Rect::from_min_size(grid.min + offset, size);
+        let tile = DiscoveryTrackTile::recent(rect, palette, is_dark);
+        if rows.tile(ui, list, index, track, tile) {
+            rows.actions.play_history_entry = Some(entry.clone());
+        }
+    }
+    rows.carry(ui, list, classic, is_dark);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -864,7 +714,6 @@ fn render_quick_picks(
         i18n::tr(lang, "Gợi ý nhanh", "Quick Picks"),
         QUICK_PICKS_SHELF,
     );
-    ui.add_space(10.0);
     let column_w = 324.0;
     let list = Id::new((QUICK_PICKS_SHELF, "drag"));
     let tracks = &input.home_feed.quick_picks;
@@ -881,7 +730,8 @@ fn render_quick_picks(
                 4,
                 vec2(column_w, 54.0),
                 |ui, index, rect| {
-                    let tile = DiscoveryTrackTile::compact(rect, 42.0, true, palette);
+                    let mut tile = DiscoveryTrackTile::compact(rect, 42.0, true, palette);
+                    tile.hover_only = true;
                     if rows.tile(ui, list, index, &tracks[index], tile) {
                         rows.actions.set_queue_and_play = Some((tracks.clone(), index));
                     }
@@ -992,7 +842,6 @@ fn render_artists(
         i18n::tr(lang, "Nghệ sĩ nổi bật", "Featured Artists"),
         ARTISTS_SHELF,
     );
-    ui.add_space(10.0);
     SmoothShelf::new(ARTISTS_SHELF, &classic.theme)
         .card_stride(126.0 + SHELF_CARD_GAP)
         .reset(reset_scroll)
@@ -1003,7 +852,7 @@ fn render_artists(
                 for artist in artists.into_iter().flatten() {
                     let name = artist.name();
                     let (card, response) =
-                        ui.allocate_exact_size(vec2(126.0, 142.0), Sense::click());
+                        ui.allocate_exact_size(vec2(126.0, 150.0), Sense::click());
                     if !ui.is_rect_visible(card) {
                         continue;
                     }
@@ -1025,8 +874,8 @@ fn render_artists(
                     repaint |= st.step(response.hovered(), motion, dt);
                     let t = st.hover_spring.value.clamp(0.0, 1.0);
                     let art = Rect::from_center_size(
-                        pos2(card.center().x, card.top() + 54.0),
-                        Vec2::splat(100.0),
+                        pos2(card.center().x, card.top() + 56.0),
+                        Vec2::splat(112.0),
                     );
                     let tex = url.and_then(|url| artwork.get_or_request(ui.ctx(), url));
                     let fill = mix_rgb(
@@ -1052,7 +901,7 @@ fn render_artists(
                         shapes::paint_rounded_artwork(
                             ui.painter(),
                             art,
-                            CornerRadius::same(50),
+                            CornerRadius::same(56),
                             tex,
                             fill,
                             Color32::WHITE,
@@ -1096,195 +945,6 @@ fn render_artists(
     repaint
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_home_single_tracks_grid(
-    ui: &mut egui::Ui,
-    tracks: &[&Track],
-    active_track_id: Option<u64>,
-    palette: &M3ePalette,
-    lang: AppLanguage,
-    is_dark: bool,
-    queue_open: bool,
-    liked_ids: &HashSet<u64>,
-    downloads: &crate::ui::state::DownloadsUiState,
-    theme: &BongTheme,
-    artwork: &mut ArtworkCache,
-    row_drag: &mut Option<crate::ui::row_drag::RowDrag>,
-    actions: &mut ViewsActions,
-    open_external_url: &mut Option<String>,
-) {
-    let list_id = Id::new("m3e_home_singles_drag");
-    let avail_w = ui.available_width().max(240.0);
-    let two_cols = avail_w >= 640.0 && tracks.len() > 1;
-    let gap = 12.0;
-    let step = if two_cols { 2 } else { 1 };
-
-    for pair_start in (0..tracks.len()).step_by(step) {
-        let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, 54.0), Sense::hover());
-        if !ui.is_rect_visible(row_rect) {
-            continue;
-        }
-        let cells: [Option<Rect>; 2] = if two_cols {
-            let (l, r) = split_two_column_row(row_rect, gap);
-            [Some(l), Some(r)]
-        } else {
-            [Some(row_rect), None]
-        };
-
-        for (col, maybe_cell) in cells.into_iter().enumerate() {
-            let Some(cell_rect) = maybe_cell else {
-                continue;
-            };
-            let idx = pair_start + col;
-            if idx >= tracks.len() {
-                break;
-            }
-            let track = tracks[idx];
-            crate::ui::classic::queue::child_no_advance(
-                ui,
-                UiBuilder::new()
-                    .id_salt(("m3e_home_single_cell", idx, track.id))
-                    .max_rect(cell_rect),
-                |ui| {
-                    ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
-                    if queue_open {
-                        crate::ui::row_drag::grip_rect(
-                            ui, row_drag, list_id, idx, track, cell_rect,
-                        );
-                    }
-                    let resp = ui
-                        .interact(
-                            cell_rect,
-                            ui.id().with(("m3e_home_single_click", idx, track.id)),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    let is_active = active_track_id == Some(track.id);
-                    let bg = if is_active {
-                        palette.secondary_container
-                    } else if resp.hovered() {
-                        unorm_tint(palette.on_surface, 0.08)
-                    } else {
-                        unorm_tint(palette.surface_container, 0.65)
-                    };
-                    ui.painter()
-                        .rect_filled(cell_rect, CornerRadius::same(14), bg);
-
-                    let thumb_rect = Rect::from_center_size(
-                        pos2(cell_rect.left() + 26.0, cell_rect.center().y),
-                        vec2(38.0, 38.0),
-                    );
-                    paint_simple_thumb(
-                        ui,
-                        thumb_rect,
-                        track.artwork_url.as_deref(),
-                        artwork,
-                        palette,
-                    );
-
-                    let dur_color = if is_active {
-                        palette.on_secondary_container
-                    } else {
-                        palette.on_surface_variant
-                    };
-                    let dur_g = ui.painter().layout_no_wrap(
-                        format_duration_ms(track.duration_ms),
-                        controls::font_mono_bold(ui.ctx(), 11.0),
-                        dur_color,
-                    );
-                    let dur_x =
-                        (cell_rect.right() - 12.0 - dur_g.size().x).max(thumb_rect.right() + 24.0);
-                    ui.painter().galley(
-                        pos2(dur_x, cell_rect.center().y - dur_g.size().y * 0.5),
-                        dur_g,
-                        dur_color,
-                    );
-
-                    let text_rect = Rect::from_min_max(
-                        pos2(thumb_rect.right() + 10.0, cell_rect.top() + 7.0),
-                        pos2(
-                            (dur_x - 8.0).max(thumb_rect.right() + 20.0),
-                            cell_rect.bottom() - 7.0,
-                        ),
-                    );
-                    let mut artist_clicked = false;
-                    crate::ui::classic::queue::child_no_advance(
-                        ui,
-                        UiBuilder::new()
-                            .id_salt(("m3e_home_single_txt", idx, track.id))
-                            .max_rect(text_rect)
-                            .layout(Layout::top_down(Align::LEFT)),
-                        |ui| {
-                            ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&track.title)
-                                        .font(font_semibold(ui.ctx(), 13.0))
-                                        .color(if is_active {
-                                            palette.on_secondary_container
-                                        } else {
-                                            palette.on_surface
-                                        }),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                            let link_col = palette.primary;
-                            let art_hovered = ui.rect_contains_pointer(text_rect);
-                            let art_col = if art_hovered || is_active {
-                                link_col
-                            } else {
-                                dur_color
-                            };
-                            let art_resp = controls::render_artist_link(
-                                ui,
-                                &track.artist,
-                                art_col,
-                                link_col,
-                                is_active,
-                                1.0,
-                            );
-                            if art_resp.clicked() {
-                                actions.open_artist_by_name =
-                                    Some((track.artist.clone(), track.permalink_url.clone()));
-                                artist_clicked = true;
-                            }
-                        },
-                    );
-                    let menu_active = render_m3e_track_context_menu(
-                        ui.ctx(),
-                        ui.id().with((list_id, "menu", idx, track.id)),
-                        &resp,
-                        None,
-                        track,
-                        palette,
-                        lang,
-                        liked_ids,
-                        downloads,
-                        actions,
-                        open_external_url,
-                    );
-                    if resp.clicked() && !artist_clicked && !menu_active {
-                        let queue = tracks.iter().copied().cloned().collect();
-                        actions.set_queue_and_play = Some((queue, idx));
-                    }
-                },
-            );
-        }
-        ui.add_space(6.0);
-    }
-    if queue_open {
-        crate::ui::row_drag::carry(
-            ui,
-            row_drag,
-            list_id,
-            &m3e_drag_theme(theme, palette, is_dark),
-            artwork,
-        );
-    }
-}
-
 pub(super) fn render_m3e_shelf_header(
     ui: &mut egui::Ui,
     palette: &M3ePalette,
@@ -1304,203 +964,52 @@ pub(super) fn render_m3e_shelf_header(
     });
 }
 
-fn shelf_hover_morph_shape(shelf_salt: &str, row_idx: usize, seed: u64) -> M3eShapeKind {
-    let salt_hash = shelf_salt.bytes().fold(seed, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(u64::from(b))
-    });
-    shapes::seeded_official_shape(salt_hash, row_idx)
-}
+const PLAYLIST_ART_SIZE: f32 = 176.0;
 
-struct ShelfCardOutput {
-    art_resp: egui::Response,
-    text_resp: egui::Response,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_m3e_shelf_card(
-    ui: &mut egui::Ui,
-    salt_tag: &str,
-    item_id: u64,
-    idx: usize,
-    tile_key: u64,
-    artwork_url: Option<&str>,
-    fallback_icon: IconKey,
-    title: &str,
-    subtitle: &str,
-    card_w: f32,
-    row_h: f32,
-    palette: &M3ePalette,
-    motion: bong::config::M3eMotionPreset,
-    dt: f32,
-    hover_target: M3eShapeKind,
-    hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
-    artwork: &mut ArtworkCache,
-) -> (bool, Option<ShelfCardOutput>) {
-    let mut needs_repaint = false;
-    let mut card_out = None;
-    ui.allocate_ui_with_layout(vec2(card_w, row_h), Layout::top_down(Align::LEFT), |ui| {
-        ui.set_min_size(vec2(card_w, row_h));
-        ui.set_max_size(vec2(card_w, row_h));
-        let cell_rect = ui.max_rect();
-        if !ui.is_rect_visible(cell_rect) {
-            return;
-        }
-        ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
-
-        let art_dim = (card_w - 10.0).max(40.0);
-        let art_rect = Rect::from_min_size(
-            pos2(cell_rect.left() + 5.0, cell_rect.top() + 5.0),
-            Vec2::splat(art_dim),
-        );
-        let text_rect = Rect::from_min_max(
-            pos2(cell_rect.left() + 4.0, art_rect.bottom() + 6.0),
-            pos2(cell_rect.right() - 4.0, cell_rect.bottom()),
-        );
-
-        let art_resp = ui
-            .interact(
-                art_rect,
-                ui.id().with((salt_tag, "art", item_id, idx)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let text_resp = ui
-            .interact(
-                text_rect,
-                ui.id().with((salt_tag, "txt", item_id, idx)),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let st = hover_tiles.entry(tile_key).or_default();
-        needs_repaint |= st.step(art_resp.hovered(), motion, dt);
-
-        let tex_id = artwork_url.and_then(|u| artwork.get_or_request(ui.ctx(), u));
-        paint_hover_morph_tile(
-            ui.painter(),
-            art_rect,
-            M3eShapeKind::Squircle,
-            hover_target,
-            st.hover_spring.value,
-            tex_id,
-            palette.secondary_container,
-            palette,
-        );
-        if tex_id.is_none() && st.hover_spring.value < 0.2 {
-            vector::paint_icon(
-                ui.painter(),
-                fallback_icon,
-                art_rect.center(),
-                22.0,
-                palette.on_secondary_container,
-            );
-        }
-
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt((salt_tag, "cap", item_id, idx))
-                .max_rect(text_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-                ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
-                ui.set_max_width(text_rect.width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .font(font_semibold(ui.ctx(), 13.0))
-                            .color(palette.on_surface),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(subtitle)
-                            .font(font_body(ui.ctx(), 11.5))
-                            .color(palette.on_surface_variant),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-            },
-        );
-        card_out = Some(ShelfCardOutput {
-            art_resp,
-            text_resp,
-        });
-    });
-    (needs_repaint, card_out)
-}
-
-const FEATURED_CARD_W: f32 = 288.0;
-
-#[allow(clippy::too_many_arguments)]
-fn render_featured_playlist(
+fn render_artwork_first_playlist(
     ui: &mut Ui,
     playlist: &PlaylistSummary,
-    hover_target: M3eShapeKind,
     palette: &M3ePalette,
-    motion: M3eMotionPreset,
-    dt: f32,
-    state: &mut HashMap<u64, HoverMorphTileState>,
     artwork: &mut ArtworkCache,
     actions: &mut ViewsActions,
-) -> bool {
-    let (card, body) = ui.allocate_exact_size(vec2(FEATURED_CARD_W, 128.0), Sense::click());
-    if !ui.is_rect_visible(card) {
-        return false;
-    }
-    let body = body.on_hover_cursor(CursorIcon::PointingHand);
-    let art = Rect::from_min_size(card.min + vec2(14.0, 14.0), Vec2::splat(100.0));
-    let art_play = ui
-        .interact(art, body.id.with("art"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let text_left = art.right() + 14.0;
-    let pill = Rect::from_min_size(pos2(text_left, card.bottom() - 40.0), vec2(58.0, 28.0));
-    let pill_play = ui
-        .interact(pill, body.id.with("pill"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let art_state = state
-        .entry(Id::new(("featured_art", body.id, playlist.id)).value())
-        .or_default();
-    let repaint = art_state.step(art_play.hovered(), motion, dt);
-    let card_alpha = if ui.rect_contains_pointer(card) {
-        0.08
-    } else {
-        m3e_state_layer_alpha(&body)
-    };
-    let painter = ui.painter().with_clip_rect(card);
-    painter.rect_filled(
-        card,
-        CornerRadius::same(28),
-        mix_rgb(palette.surface_container, palette.on_surface, card_alpha),
+) {
+    let (card, response) = ui.allocate_exact_size(
+        vec2(PLAYLIST_ART_SIZE, PLAYLIST_ART_SIZE + 44.0),
+        Sense::hover(),
     );
+    if !ui.is_rect_visible(card) {
+        return;
+    }
+    let art = Rect::from_min_size(card.min, Vec2::splat(PLAYLIST_ART_SIZE));
+    let art_play = ui
+        .interact(art, response.id.with("art"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let caption = card.with_min_y(art.bottom() + 6.0);
+    let detail = ui
+        .interact(caption, response.id.with("caption"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     let tex = playlist
         .artwork_url
         .as_deref()
         .and_then(|url| artwork.get_or_request(ui.ctx(), url));
-    paint_hover_morph_tile(
-        &painter,
+    shapes::paint_rounded_artwork(
+        ui.painter(),
         art,
-        M3eShapeKind::Squircle,
-        hover_target,
-        art_state.hover_spring.value,
+        CornerRadius::same(18),
         tex,
         palette.secondary_container,
-        palette,
+        Color32::WHITE,
     );
-    if tex.is_none() && art_state.hover_spring.value < 0.2 {
+    if tex.is_none() {
         vector::paint_icon(
-            &painter,
+            ui.painter(),
             IconKey::Library,
             art.center(),
             26.0,
             palette.on_secondary_container,
         );
     }
-    let text_w = card.right() - 12.0 - text_left;
-    let title = Rect::from_min_size(pos2(text_left, card.top() + 12.0), vec2(text_w, 38.0));
-    let subtitle = Rect::from_min_size(pos2(text_left, title.bottom() + 2.0), vec2(text_w, 18.0));
+    let title = caption.with_max_y(caption.top() + 19.0);
     paint_shelf_label(
         ui,
         &playlist.title,
@@ -1508,120 +1017,40 @@ fn render_featured_playlist(
         font_semibold(ui.ctx(), 14.0),
         palette.on_surface,
         Align2::LEFT_CENTER,
-        2,
-    );
-    let creator = format!("{} · {}", playlist.track_count, playlist.creator);
-    paint_shelf_label(
-        ui,
-        &creator,
-        subtitle,
-        font_body(ui.ctx(), 11.5),
-        palette.on_surface_variant,
-        Align2::LEFT_CENTER,
         1,
     );
-    painter.rect_filled(
-        pill,
-        CornerRadius::same(14),
-        mix_rgb(
-            palette.primary_container,
-            palette.on_primary_container,
-            m3e_state_layer_alpha(&pill_play),
-        ),
+    paint_shelf_label(
+        ui,
+        &playlist.creator,
+        caption.with_min_y(title.bottom()),
+        font_body(ui.ctx(), 11.5),
+        palette.on_surface_variant,
+        Align2::LEFT_TOP,
+        1,
     );
-    vector::paint_icon(
-        &painter,
-        IconKey::Play,
-        pill.center(),
-        16.0,
-        palette.on_primary_container,
-    );
-    if art_play.clicked() || pill_play.clicked() {
+
+    if ui.rect_contains_pointer(card) {
+        let center = art.right_bottom() - Vec2::splat(28.0);
+        let button_hovered = ui
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| pos.distance(center) <= 20.0);
+        let fill = mix_rgb(
+            palette.primary,
+            palette.on_primary,
+            if button_hovered { 0.08 } else { 0.0 },
+        );
+        ui.painter().circle_filled(center, 20.0, fill);
+        vector::paint_icon(
+            ui.painter(),
+            IconKey::Play,
+            center,
+            20.0,
+            palette.on_primary,
+        );
+    }
+    if art_play.clicked() {
         actions.play_playlist = Some(playlist.clone());
-    } else if body.clicked() {
+    } else if detail.clicked() {
         actions.open_playlist_detail = Some(playlist.clone());
     }
-    repaint
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_m3e_playlist_shelf(
-    ui: &mut egui::Ui,
-    shelf_id: &str,
-    theme: &crate::ui::classic::theme::BongTheme,
-    playlists: &[PlaylistSummary],
-    palette: &M3ePalette,
-    motion: bong::config::M3eMotionPreset,
-    dt: f32,
-    decor_seed: u64,
-    queue_open: bool,
-    reset_scroll: bool,
-    hover_tiles: &mut HashMap<u64, HoverMorphTileState>,
-    artwork: &mut ArtworkCache,
-    actions: &mut ViewsActions,
-    featured: bool,
-) -> bool {
-    let mut needs_repaint = false;
-    let card_w = if featured {
-        FEATURED_CARD_W
-    } else {
-        SHELF_CARD_W
-    };
-    let gap = SHELF_CARD_GAP;
-    let row_h = SHELF_CARD_H;
-
-    SmoothShelf::new(shelf_id, theme)
-        .card_stride(card_w + gap)
-        .reset(reset_scroll)
-        .drag_scroll(!queue_open)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (idx, pl) in playlists.iter().take(24).enumerate() {
-                    let shape = shelf_hover_morph_shape(shelf_id, idx, decor_seed);
-                    if featured {
-                        needs_repaint |= render_featured_playlist(
-                            ui,
-                            pl,
-                            shape,
-                            palette,
-                            motion,
-                            dt,
-                            hover_tiles,
-                            artwork,
-                            actions,
-                        );
-                        continue;
-                    }
-                    let (rep, out_opt) = render_m3e_shelf_card(
-                        ui,
-                        "m3e_home_pl",
-                        pl.id,
-                        idx,
-                        pl.id ^ 0x5A5A,
-                        pl.artwork_url.as_deref(),
-                        IconKey::Library,
-                        &pl.title,
-                        &pl.creator,
-                        card_w,
-                        row_h,
-                        palette,
-                        motion,
-                        dt,
-                        shape,
-                        hover_tiles,
-                        artwork,
-                    );
-                    needs_repaint |= rep;
-                    if let Some(card_out) = out_opt {
-                        if card_out.art_resp.clicked() {
-                            actions.play_playlist = Some(pl.clone());
-                        } else if card_out.text_resp.clicked() {
-                            actions.open_playlist_detail = Some(pl.clone());
-                        }
-                    }
-                }
-            });
-        });
-    needs_repaint
 }

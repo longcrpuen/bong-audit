@@ -39,8 +39,6 @@ use crate::ui::i18n::{self, M3eTextKey};
 use super::action_island::{self, Chrome as ActionIsland};
 use super::home_view::HomeRenderCache;
 use super::{explore_view, home_view};
-#[cfg(test)]
-pub(crate) use super::home_view::home_shelf_order_keys;
 pub(crate) use super::home_view::resolve_home_greeting_name;
 use super::studio_decor_controls::trigger_m3e_randomize;
 use crate::ui::m3e::backdrop_cache::M3eBackdropCache;
@@ -1507,23 +1505,26 @@ impl M3eShellState {
                         input.playlist_page,
                     );
                     if cur_view_key != classic.last_view_key {
+                        let nav_changed = cur_view_key.nav != classic.last_view_key.nav;
+                        let detail_changed = cur_view_key.detail != classic.last_view_key.detail;
                         classic.last_view_key = cur_view_key;
-                        classic.pending_scroll_reset = true;
-                        classic.tab_changed_this_frame = true;
+                        classic.pending_scroll_reset |= nav_changed || detail_changed;
+                        classic.tab_changed_this_frame |= nav_changed;
                     }
                     let reset_scroll = std::mem::take(&mut classic.pending_scroll_reset);
                     let card_r = card_corner_radius(&classic.appearance.m3e);
 
-                    let is_explore_or_library_tab = matches!(
-                        self.destination,
-                        M3eDestination::Explore | M3eDestination::Library
-                    ) && input.playlist_page.is_none()
-                        && input.artist_page.is_none();
+                    let has_inline_skeleton = input.artist_page.is_some()
+                        || (input.playlist_page.is_none()
+                            && matches!(
+                                self.destination,
+                                M3eDestination::Explore
+                                    | M3eDestination::Library
+                                    | M3eDestination::Search
+                            ));
 
-                    if initial_loading && !is_explore_or_library_tab {
-                        let skel_kind = if input.playlist_page.is_some()
-                            || input.artist_page.is_some()
-                        {
+                    if initial_loading && !has_inline_skeleton {
+                        let skel_kind = if input.playlist_page.is_some() {
                             M3eSkeletonKind::Library
                         } else {
                             skeleton_kind_for(self.destination, input.explore_state.kind)
@@ -5092,6 +5093,8 @@ pub(super) struct DiscoveryTrackTile {
     pub controls: Option<Pos2>,
     pub colors: [Color32; 3],
     pub radius: u8,
+    pub hover_only: bool,
+    pub artwork_flush: bool,
 }
 
 impl DiscoveryTrackTile {
@@ -5115,7 +5118,24 @@ impl DiscoveryTrackTile {
                 palette.on_surface_variant,
             ],
             radius: 14,
+            hover_only: false,
+            artwork_flush: false,
         }
+    }
+
+    pub(super) fn recent(rect: Rect, palette: &M3ePalette, is_dark: bool) -> Self {
+        let art = Rect::from_min_size(rect.min, Vec2::splat(56.0));
+        let mut tile = Self::compact(rect, 56.0, false, palette);
+        tile.art = art;
+        tile.labels = Rect::from_min_max(
+            pos2(art.right() + 10.0, rect.top() + 6.0),
+            pos2(rect.right() - 42.0, rect.bottom() - 6.0),
+        );
+        if !is_dark {
+            tile.colors[0] = palette.surface_container_lowest;
+        }
+        tile.artwork_flush = true;
+        tile
     }
 }
 
@@ -5194,32 +5214,61 @@ impl<'a> DiscoveryTrackUi<'a> {
         } else {
             m3e_state_layer_alpha(&click)
         };
-        ui.painter().rect_filled(
-            tile.rect,
-            CornerRadius::same(tile.radius),
-            mix_rgb(bg, ink, state_alpha),
-        );
-        paint_simple_thumb(
+        if !tile.hover_only || state_alpha > 0.0 {
+            let fill = if tile.hover_only {
+                unorm_tint(ink, state_alpha)
+            } else {
+                mix_rgb(bg, ink, state_alpha)
+            };
+            ui.painter().rect_filled(tile.rect, tile.radius, fill);
+        }
+        let art_rounding = if tile.artwork_flush {
+            CornerRadius {
+                nw: tile.radius,
+                sw: tile.radius,
+                ne: 0,
+                se: 0,
+            }
+        } else {
+            CornerRadius::same(10)
+        };
+        paint_simple_thumb_rounded(
             ui,
             tile.art,
+            art_rounding,
             track.artwork_url.as_deref(),
             self.artwork,
             self.palette,
         );
-        if hovered || click.has_focus() {
-            ui.painter()
-                .circle_filled(tile.art.center(), 12.0, self.palette.primary);
+        if hovered || (!tile.artwork_flush && click.has_focus()) {
+            let (center, radius) = if tile.artwork_flush {
+                (pos2(tile.rect.right() - 21.0, tile.rect.center().y), 15.0)
+            } else {
+                (tile.art.center(), 12.0)
+            };
+            let on_button = ui
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|pos| pos.distance(center) <= radius);
+            let fill = mix_rgb(
+                self.palette.primary,
+                self.palette.on_primary,
+                if on_button { 0.08 } else { 0.0 },
+            );
+            ui.painter().circle_filled(center, radius, fill);
             vector::paint_icon(
                 ui.painter(),
                 IconKey::Play,
-                tile.art.center(),
-                14.0,
+                center,
+                if tile.artwork_flush { 16.0 } else { 14.0 },
                 self.palette.on_primary,
             );
         }
 
-        let title = tile.labels.with_max_y(tile.labels.top() + 18.0);
-        let artist = tile.labels.with_min_y(title.bottom());
+        let title = if tile.artwork_flush {
+            tile.labels
+        } else {
+            tile.labels.with_max_y(tile.labels.top() + 18.0)
+        };
         paint_shelf_label(
             ui,
             &track.title,
@@ -5227,17 +5276,19 @@ impl<'a> DiscoveryTrackUi<'a> {
             font_semibold(ui.ctx(), 13.0),
             ink,
             Align2::LEFT_CENTER,
-            1,
+            if tile.artwork_flush { 2 } else { 1 },
         );
-        paint_shelf_label(
-            ui,
-            &track.artist,
-            artist,
-            font_body(ui.ctx(), 11.5),
-            subtle,
-            Align2::LEFT_CENTER,
-            1,
-        );
+        if !tile.artwork_flush {
+            paint_shelf_label(
+                ui,
+                &track.artist,
+                tile.labels.with_min_y(title.bottom()),
+                font_body(ui.ctx(), 11.5),
+                subtle,
+                Align2::LEFT_CENTER,
+                1,
+            );
+        }
 
         let mut menu_trigger = click.clone();
         let mut like_clicked = false;
@@ -5253,7 +5304,7 @@ impl<'a> DiscoveryTrackUi<'a> {
                     } else {
                         IconKey::HeartOutline
                     },
-                    hovered || liked,
+                    hovered || (!tile.hover_only && liked),
                 ),
                 (1, IconKey::MoreHoriz, hovered),
             ] {
@@ -5614,7 +5665,6 @@ fn render_search_tab(
     actions: &mut ViewsActions,
     open_external_url: &mut Option<String>,
 ) -> bool {
-    let since = crate::ui::arrive::group(ui, "m3e_search_group");
     let mut needs_repaint = false;
 
     m3e_page_scroll(
@@ -5643,15 +5693,22 @@ fn render_search_tab(
                 actions.select_search_tab = Some(tab);
             }
 
-            let top = input
-                .search_state
-                .results
+            let search = input.search_state;
+            let active_tab = search.active_tab;
+            let results = &search.results;
+            let show_tracks = matches!(active_tab, SearchTab::All | SearchTab::Tracks);
+            let show_playlists = matches!(active_tab, SearchTab::All | SearchTab::Playlists);
+            let show_artists = matches!(active_tab, SearchTab::All | SearchTab::Artists);
+            let empty = (!show_tracks || results.tracks.is_empty())
+                && (!show_playlists || results.playlists.is_empty())
+                && (!show_artists || results.artists.is_empty());
+            let content_since = crate::ui::arrive::group(ui, ("m3e_search_content", empty));
+            let top = results
                 .top_track
                 .as_ref()
-                .or_else(|| input.search_state.results.tracks.first());
-
-            if let Some(top_track) = top {
-                crate::ui::arrive::item(ui, since, 1, crate::ui::arrive::RISE, |ui| {
+                .or_else(|| results.tracks.first());
+            if let Some(top_track) = top.filter(|_| show_tracks) {
+                crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
                     let top_list_id = Id::new("m3e_search_top_drag");
                     let m3e_cfg = &classic.appearance.m3e;
                     let decor_enabled =
@@ -5834,31 +5891,21 @@ fn render_search_tab(
                 });
             }
 
-            let results = &input.search_state.results;
             let tracks = &results.tracks;
             let playlists = &results.playlists;
             let artists = &results.artists;
 
-            crate::ui::arrive::item(ui, since, 2, crate::ui::arrive::RISE, |ui| {
+            crate::ui::arrive::item(ui, content_since, 2, crate::ui::arrive::RISE, |ui| {
                 Frame::new()
                     .fill(unorm_tint(palette.surface_container_low, 0.90))
                     .corner_radius(card_r)
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let show_tracks = matches!(
-                            input.search_state.active_tab,
-                            SearchTab::All | SearchTab::Tracks
-                        );
-                        let show_playlists = matches!(
-                            input.search_state.active_tab,
-                            SearchTab::All | SearchTab::Playlists
-                        );
-                        let show_artists = matches!(
-                            input.search_state.active_tab,
-                            SearchTab::All | SearchTab::Artists
-                        );
-
+                        if empty && (input.is_searching || search.tab_loading == Some(active_tab)) {
+                            render_two_column_track_skeleton(ui, palette);
+                            return;
+                        }
                         if show_tracks && !tracks.is_empty() {
                             render_spacious_track_rows(
                                 ui,
@@ -5903,15 +5950,20 @@ fn render_search_tab(
                                 None,
                             );
                         }
-                        if tracks.is_empty() && playlists.is_empty() && artists.is_empty() {
-                            ui.label(
-                                RichText::new(i18n::tr(
+                        if empty {
+                            let message = if search.last_query.is_empty() {
+                                i18n::tr(
                                     lang,
                                     "Nhập từ khóa để tìm nhạc trên SoundCloud",
                                     "Type a query to search SoundCloud",
-                                ))
-                                .font(font_body(ui.ctx(), 14.0))
-                                .color(palette.on_surface_variant),
+                                )
+                            } else {
+                                i18n::tr(lang, "Không tìm thấy kết quả", "No results found")
+                            };
+                            ui.label(
+                                RichText::new(message)
+                                    .font(font_body(ui.ctx(), 14.0))
+                                    .color(palette.on_surface_variant),
                             );
                         }
                         if input.search_state.active_next_href().is_some() {
@@ -6436,6 +6488,12 @@ fn render_artist_detail_view(
             } else {
                 !page.active_tracks().is_empty()
             };
+            let loading = match page.active_tab {
+                ArtistSubTab::TopTracks => page.is_profile_loading || page.top_tracks.loading,
+                ArtistSubTab::LatestTracks => page.latest_tracks.loading,
+                ArtistSubTab::Playlists => page.playlists.loading,
+                ArtistSubTab::Reposts => page.reposts.loading,
+            };
             let content_since = crate::ui::arrive::group(
                 ui,
                 (
@@ -6451,7 +6509,9 @@ fn render_artist_detail_view(
                 .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if page.active_tab == ArtistSubTab::Playlists {
+                    if loading && !has_art_items {
+                        render_two_column_track_skeleton(ui, palette);
+                    } else if page.active_tab == ArtistSubTab::Playlists {
                         render_playlist_rows(
                             ui,
                             &page.playlists.items,
@@ -6863,7 +6923,17 @@ pub(super) fn paint_simple_thumb(
     artwork: &mut ArtworkCache,
     palette: &M3ePalette,
 ) {
-    let rounding = CornerRadius::same(10);
+    paint_simple_thumb_rounded(ui, rect, CornerRadius::same(10), url, artwork, palette);
+}
+
+fn paint_simple_thumb_rounded(
+    ui: &mut Ui,
+    rect: Rect,
+    rounding: CornerRadius,
+    url: Option<&str>,
+    artwork: &mut ArtworkCache,
+    palette: &M3ePalette,
+) {
     let tex_id = url.and_then(|u| artwork.get_or_request(ui.ctx(), u));
     if let Some(id) = tex_id {
         egui::Image::from_texture(egui::load::SizedTexture::new(id, rect.size()))
@@ -8822,9 +8892,9 @@ mod tests {
     }
 
     #[test]
-    fn home_shelves_render_single_row_horizontal_carousels() {
+    fn home_quick_picks_keep_four_rows_and_use_the_full_shelf_width() {
         let mut h = TestShellHarness::new(M3eDestination::Home);
-        h.home_feed.quick_picks = (0..12)
+        h.home_feed.quick_picks = (0..20)
             .map(|i| sample_track(100 + i, &format!("QuickTrack {i}")))
             .collect();
 
@@ -8847,6 +8917,8 @@ mod tests {
             assert!((row.top() - first.top() - index as f32 * 60.0).abs() < 1.0);
             assert!((row.left() - first.left()).abs() < 1.0);
         }
+        let fourth_column = title(12);
+        assert!((fourth_column.left() - first.left() - 990.0).abs() < 1.0);
         let second_column = title(4);
         assert!((second_column.top() - first.top()).abs() < 1.0);
         assert!((second_column.left() - first.left() - 330.0).abs() < 1.0);
@@ -8918,7 +8990,7 @@ mod tests {
             id: "featured".into(),
             title: "More of what you like".into(),
             description: None,
-            playlists: (0..6)
+            playlists: (0..8)
                 .map(|index| PlaylistSummary {
                     id: 100 + index,
                     system_urn: None,
@@ -8936,12 +9008,12 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1000.0));
         h.step(&ctx, screen, 0.016, Vec::new(), false);
         let (full, _) = h.step(&ctx, screen, 2.0, Vec::new(), false);
-        let card = find_discovery_card(&full.shapes, 288.0, 128.0, 28).expect("wide featured card");
+        let card = find_discovery_card(&full.shapes, 176.0, 176.0, 18).expect("featured artwork");
         assert!(crate::ui::classic::shelf::shelf_is_overflowing(
             &ctx,
             "m3e_home_mix_0"
         ));
-        for (time, offset) in [(2.1, vec2(65.0, 64.0)), (2.2, vec2(157.0, 101.0))] {
+        for (time, offset) in [(2.1, vec2(65.0, 64.0)), (2.2, vec2(148.0, 148.0))] {
             let play = click_discovery(&mut h, &ctx, screen, card.min + offset, time);
             assert_eq!(play.play_playlist.unwrap().id, 100);
             assert!(play.open_playlist_detail.is_none());
@@ -8956,14 +9028,14 @@ mod tests {
             "m3e_home_artists"
         ));
         let avatar =
-            find_discovery_card(&full.shapes, 100.0, 100.0, 50).expect("round artist artwork");
+            find_discovery_card(&full.shapes, 112.0, 112.0, 56).expect("round artist artwork");
         let artist = click_discovery(&mut h, &ctx, screen, avatar.center(), 2.4);
         assert_eq!(artist.open_artist_detail.unwrap().id, 200);
 
         h.account.profile = None;
         h.home_feed.artist_pick_names = vec!["Guest Artist".into(), "guest artist".into()];
         let (guest, _) = h.step(&ctx, screen, 4.0, Vec::new(), false);
-        assert!(find_discovery_card(&guest.shapes, 288.0, 128.0, 28).is_some());
+        assert!(find_discovery_card(&guest.shapes, 176.0, 176.0, 18).is_some());
         let guest_artist = find_discovery_text(&guest.shapes, "Guest Artist").unwrap();
         let action = click_discovery(&mut h, &ctx, screen, guest_artist.center(), 4.1);
         assert_eq!(action.open_artist_by_name.unwrap().0, "Guest Artist");
@@ -10520,14 +10592,14 @@ mod tests {
             y_more < y_recent && y_recent < y_quick && y_quick < y_other,
             "unexpected Home shelf order: more={y_more}, recent={y_recent}, quick={y_quick}, other={y_other}"
         );
-        let y_singles = find_y(
+        assert!(find_y(
             &full.shapes,
-            i18n::m3e_text(AppLanguage::Vi, M3eTextKey::HomeSingles),
+            i18n::m3e_text(AppLanguage::Vi, M3eTextKey::HomeSingles)
         )
-        .expect("Interleaved Single Tracks must render");
-        assert!(
-            y_quick < y_singles && y_singles < y_other,
-            "Single Tracks must interleave after Quick Picks and before remaining shelves: quick={y_quick}, singles={y_singles}, other={y_other}"
+        .is_none());
+        assert_eq!(
+            collect_rendered_text(&full.shapes).matches("QuickPickSong").count(),
+            1
         );
     }
 
@@ -10702,7 +10774,7 @@ mod tests {
     }
 
     #[test]
-    fn home_editorial_hero_guest_name_fallback_override_and_locked_shelf_order() {
+    fn home_editorial_hero_guest_name_fallback_and_override() {
         let mut cfg = bong::config::M3eConfig::default();
         let account = AccountUiState::default();
         assert_eq!(
@@ -10717,19 +10789,6 @@ mod tests {
         assert_eq!(
             resolve_home_greeting_name(&account, &cfg, AppLanguage::En),
             "Bông Listener"
-        );
-
-        let order = home_shelf_order_keys(true, true, true, true, true, 2);
-        assert_eq!(
-            order,
-            vec![
-                "more_of_what_you_like",
-                "recent",
-                "quick_picks",
-                "single_tracks",
-                "mixed_selection",
-                "mixed_selection",
-            ]
         );
     }
 
@@ -13573,6 +13632,34 @@ mod tests {
             assert_eq!(h.shell.decor_prev_seed, None);
             assert!(h.shell.decor_morph_spring.is_settled());
             assert!(!h.shell.needs_repaint());
+        }
+    }
+
+    #[test]
+    fn search_tabs_only_show_top_result_and_empty_states_for_their_own_results() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_vietnamese_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut h = TestShellHarness::new(M3eDestination::Search);
+        h.classic.appearance.language = AppLanguage::En;
+        h.search_state.last_query = "Test".into();
+        h.search_state.results.tracks = vec![sample_track(17, "Test Track")];
+        for (idx, tab) in SearchTab::ALL.into_iter().enumerate() {
+            h.search_state.active_tab = tab;
+            let time = 2.0 * idx as f64;
+            h.step(&ctx, screen, time, Vec::new(), false);
+            let (full, _) = h.step(&ctx, screen, time + 1.9, Vec::new(), false);
+            let tracks_visible = matches!(tab, SearchTab::All | SearchTab::Tracks);
+            assert_eq!(
+                find_discovery_text(&full.shapes, "Top Result").is_some(),
+                tracks_visible,
+                "{tab:?}",
+            );
+            assert_eq!(
+                find_discovery_text(&full.shapes, "No results found").is_some(),
+                !tracks_visible,
+                "{tab:?}",
+            );
         }
     }
 

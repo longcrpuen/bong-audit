@@ -227,6 +227,11 @@ enum SearchOutcome {
         genre_id: &'static str,
         message: String,
     },
+    ExploreVibeFinished {
+        gen_id: u64,
+        vibe_id: &'static str,
+        result: Result<Vec<Track>, String>,
+    },
     ExploreMoreLoaded {
         gen_id: u64,
         kind: ChartKind,
@@ -440,6 +445,7 @@ pub struct BongApp {
     playlist_cache_order: VecDeque<u64>,
     explore_state: ExploreState,
     explore_cancel: Option<CancellationToken>,
+    explore_vibe_cancel: Option<CancellationToken>,
     explore_more_cancel: Option<CancellationToken>,
     home_feed: HomeFeedState,
     home_feed_auto_started: bool,
@@ -697,6 +703,7 @@ impl BongApp {
             playlist_cache_order: VecDeque::new(),
             explore_state,
             explore_cancel: None,
+            explore_vibe_cancel: None,
             explore_more_cancel: None,
             home_feed: HomeFeedState::default(),
             home_feed_auto_started: false,
@@ -1595,6 +1602,51 @@ impl BongApp {
                 },
             };
             let _ = tx.send(outcome);
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn select_explore_vibe(&mut self, ctx: &egui::Context, vibe_id: &'static str) {
+        let explore = &mut self.explore_state;
+        explore.selected_vibe_id = vibe_id;
+        explore.error_msg = None;
+        explore.vibe_error_msg = None;
+        let vibe = explore.selected_vibe();
+        if explore.loading_vibe == Some(vibe.id) {
+            return;
+        }
+
+        if let Some(prev) = self.explore_vibe_cancel.take() {
+            prev.cancel();
+        }
+        if explore
+            .tracks_by_vibe
+            .get(vibe.id)
+            .is_some_and(|tracks| !tracks.is_empty())
+        {
+            explore.loading_vibe = None;
+            return;
+        }
+
+        explore.vibe_request_gen = explore.vibe_request_gen.wrapping_add(1);
+        let gen_id = explore.vibe_request_gen;
+        explore.loading_vibe = Some(vibe.id);
+        let cancel = CancellationToken::new();
+        self.explore_vibe_cancel = Some(cancel.clone());
+        let sc = self.sc.clone();
+        let tx = self.search_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let result = match sc.search_tracks(vibe.query, 30, &cancel).await {
+                Ok(tracks) => Ok(tracks),
+                Err(ScError::Cancelled) => return,
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(SearchOutcome::ExploreVibeFinished {
+                gen_id,
+                vibe_id: vibe.id,
+                result,
+            });
             repaint_ctx.request_repaint();
         });
     }
@@ -3668,6 +3720,24 @@ impl BongApp {
                     }
                     self.explore_state.error_msg = Some(message);
                 }
+                SearchOutcome::ExploreVibeFinished {
+                    gen_id,
+                    vibe_id,
+                    result,
+                } => {
+                    let explore = &mut self.explore_state;
+                    if gen_id != explore.vibe_request_gen || explore.loading_vibe != Some(vibe_id) {
+                        continue;
+                    }
+                    self.explore_vibe_cancel = None;
+                    explore.loading_vibe = None;
+                    match result {
+                        Ok(tracks) => {
+                            explore.tracks_by_vibe.insert(vibe_id, tracks);
+                        }
+                        Err(message) => explore.vibe_error_msg = Some(message),
+                    }
+                }
                 SearchOutcome::ExploreMoreLoaded {
                     gen_id,
                     kind,
@@ -4840,13 +4910,13 @@ impl BongApp {
         if actions.refresh_history {
             self.refresh_history(ctx);
         }
+        let reset_subtab_scroll = !self.is_m3e_active();
         if let Some(sub) = actions.switch_library_subtab {
             {
                 let classic = self.shell.classic_mut();
                 classic.library_subtab = sub;
                 classic.now_playing_open = false;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
+                classic.pending_scroll_reset |= reset_subtab_scroll;
             }
             match sub {
                 LibrarySubTab::Liked => self.refresh_liked(ctx),
@@ -4868,14 +4938,17 @@ impl BongApp {
                 LibrarySubTab::Downloads => {}
             }
         }
+        if let Some(vibe_id) = actions.select_explore_vibe {
+            self.select_explore_vibe(ctx, vibe_id);
+            ctx.request_repaint();
+        }
         if let Some(kind) = actions.select_explore_kind {
             let genre_id = self.explore_state.selected_genre_id;
             self.select_explore_chart(ctx, kind, genre_id, false);
             {
                 let classic = self.shell.classic_mut();
                 classic.now_playing_open = false;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
+                classic.pending_scroll_reset |= reset_subtab_scroll;
             }
             ctx.request_repaint();
         }
@@ -4885,8 +4958,7 @@ impl BongApp {
             {
                 let classic = self.shell.classic_mut();
                 classic.now_playing_open = false;
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
+                classic.pending_scroll_reset |= reset_subtab_scroll;
             }
             ctx.request_repaint();
         }
@@ -4896,11 +4968,7 @@ impl BongApp {
         }
         if let Some(tab) = actions.select_search_tab {
             self.select_search_tab(ctx, tab);
-            {
-                let classic = self.shell.classic_mut();
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-            }
+            self.shell.classic_mut().pending_scroll_reset |= reset_subtab_scroll;
             ctx.request_repaint();
         }
         if let Some(tab) = actions.load_more_search {
@@ -4909,11 +4977,7 @@ impl BongApp {
         }
         if let Some(tab) = actions.select_artist_tab {
             self.select_artist_tab(ctx, tab, false);
-            {
-                let classic = self.shell.classic_mut();
-                classic.pending_scroll_reset = true;
-                classic.tab_changed_this_frame = true;
-            }
+            self.shell.classic_mut().pending_scroll_reset |= reset_subtab_scroll;
             ctx.request_repaint();
         }
         if let Some(tab) = actions.load_more_artist_tab {
@@ -5529,7 +5593,8 @@ impl BongApp {
             return;
         }
 
-        let navigated = current.nav != previous.nav || current.detail != previous.detail;
+        let nav_changed = current.nav != previous.nav;
+        let navigated = nav_changed || current.detail != previous.detail;
         if navigated {
             arrive::page(ctx, ctx.input(|i| i.time));
         } else if !self.reset_view_content_arrival(ctx, previous, current) {
@@ -5537,10 +5602,11 @@ impl BongApp {
             return;
         }
 
+        let m3e = self.is_m3e_active();
         let classic = self.shell.classic_mut();
         classic.last_view_key = current;
-        classic.pending_scroll_reset = true;
-        classic.tab_changed_this_frame = true;
+        classic.pending_scroll_reset |= navigated || !m3e;
+        classic.tab_changed_this_frame |= nav_changed;
         classic.arrive_active = true;
         if current.nav != NavDestination::Settings {
             classic.cache_status = None;
@@ -5563,16 +5629,23 @@ impl BongApp {
             {
                 let explore = &self.explore_state;
                 if m3e {
-                    for has_items in [false, true] {
-                        arrive::reset_group(
-                            ctx,
-                            (
-                                "m3e_explore_content",
-                                current.explore_kind,
-                                current.explore_genre,
-                                has_items,
-                            ),
-                        );
+                    if previous.explore_vibe != current.explore_vibe {
+                        arrive::reset_group(ctx, ("m3e_explore_vibe_content", current.explore_vibe));
+                    }
+                    if (previous.explore_kind, previous.explore_genre)
+                        != (current.explore_kind, current.explore_genre)
+                    {
+                        for has_items in [false, true] {
+                            arrive::reset_group(
+                                ctx,
+                                (
+                                    "m3e_explore_content",
+                                    current.explore_kind,
+                                    current.explore_genre,
+                                    has_items,
+                                ),
+                            );
+                        }
                     }
                 } else {
                     let kind = current.explore_kind.as_api_str();
@@ -5590,7 +5663,9 @@ impl BongApp {
                         != (current.search_tab, current.search_gen) =>
             {
                 if m3e {
-                    arrive::reset_group(ctx, "m3e_search_group");
+                    for empty in [false, true] {
+                        arrive::reset_group(ctx, ("m3e_search_content", empty));
+                    }
                 } else {
                     let results = &self.search_state.results;
                     match current.search_tab {
@@ -5954,7 +6029,7 @@ impl BongApp {
             }
         } else if self.shell.classic().nav == NavDestination::Explore
             && self.playlist_page.is_none()
-            && self.explore_state.current_tracks().is_empty()
+            && self.explore_state.current_page().is_none()
             && self.explore_state.loading_key.is_none()
             && self.explore_state.error_msg.is_none()
         {
@@ -8558,6 +8633,68 @@ mod tests {
             }),
             Some(Duration::from_millis(42))
         );
+    }
+
+    #[test]
+    fn explore_vibe_action_loads_caches_and_rejects_superseded_results() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let db = Db::open_in_memory().expect("in-memory db");
+        let sc = ScClient::new(db.clone()).expect("sc client");
+        let engine = AudioEngine::new(sc.clone(), db.clone(), rt.handle().clone());
+        let mut app = BongApp::new(rt, db, sc, engine, None, "Test GPU".into());
+        let ctx = egui::Context::default();
+        let audio = app.engine.snapshot();
+        let [first, second, ..] = bong::models::EXPLORE_VIBES else {
+            panic!("expected at least two vibes");
+        };
+        app.explore_state.error_msg = Some("old chart error".into());
+        app.explore_state.request_gen = 7;
+        for vibe in [first, second] {
+            app.apply_views_actions(
+                &ctx,
+                &audio,
+                ViewsActions {
+                    select_explore_vibe: Some(vibe.id),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(app.explore_state.selected_vibe().id, vibe.id);
+            assert_eq!(app.explore_state.loading_vibe, Some(vibe.id));
+            assert!(app.explore_state.error_msg.is_none());
+            assert_eq!(app.explore_state.request_gen, 7);
+        }
+        let gen_id = app.explore_state.vibe_request_gen;
+        app.search_tx
+            .send(SearchOutcome::ExploreVibeFinished {
+                gen_id: gen_id.wrapping_sub(1),
+                vibe_id: first.id,
+                result: Err("superseded request".into()),
+            })
+            .unwrap();
+        app.poll_async_results();
+        assert_eq!(app.explore_state.loading_vibe, Some(second.id));
+        assert!(app.explore_state.vibe_error_msg.is_none());
+
+        app.search_tx
+            .send(SearchOutcome::ExploreVibeFinished {
+                gen_id,
+                vibe_id: second.id,
+                result: Ok(vec![sample_track(1, "Vibe Track")]),
+            })
+            .unwrap();
+        app.poll_async_results();
+        assert_eq!(app.explore_state.loading_vibe, None);
+        assert_eq!(
+            app.explore_state.tracks_by_vibe[second.id][0].title,
+            "Vibe Track"
+        );
+        app.select_explore_vibe(&ctx, first.id);
+        app.select_explore_vibe(&ctx, second.id);
+        assert_eq!(app.explore_state.loading_vibe, None);
+        assert!(app.explore_vibe_cancel.is_none());
     }
 
     #[test]

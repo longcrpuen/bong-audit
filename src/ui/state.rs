@@ -4,12 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bong::downloads::DownloadEvent;
-#[cfg(test)]
-use bong::models::ExploreVibe;
 use bong::models::{
     AccountProfile, ArtistSummary, ChartKind, CrossfadeStyle, DownloadedTrack, EXPLORE_GENRES,
-    EXPLORE_VIBES, ExploreGenre, FeedItem, MixedSelection, PlayHistoryEntry, PlaylistSummary,
-    Track, UnifiedSearchResults,
+    EXPLORE_VIBES, ExploreGenre, ExploreVibe, FeedItem, MixedSelection, PlayHistoryEntry,
+    PlaylistSummary, Track, UnifiedSearchResults,
 };
 use winit::window::ResizeDirection;
 
@@ -569,6 +567,8 @@ pub struct ExploreState {
     pub selected_vibe_id: &'static str,
     pub tracks_by_vibe: HashMap<&'static str, Vec<Track>>,
     pub loading_vibe: Option<&'static str>,
+    pub vibe_request_gen: u64,
+    pub vibe_error_msg: Option<String>,
     pub error_msg: Option<String>,
 }
 
@@ -584,6 +584,8 @@ impl Default for ExploreState {
             selected_vibe_id: EXPLORE_VIBES[0].id,
             tracks_by_vibe: HashMap::new(),
             loading_vibe: None,
+            vibe_request_gen: 0,
+            vibe_error_msg: None,
             error_msg: None,
         }
     }
@@ -632,7 +634,6 @@ impl ExploreState {
             .unwrap_or(&EXPLORE_GENRES[0])
     }
 
-    #[cfg(test)]
     pub fn selected_vibe(&self) -> &'static ExploreVibe {
         EXPLORE_VIBES
             .iter()
