@@ -13,6 +13,7 @@ pub const STEP: f64 = 0.045;
 pub const MAX_SEQ: usize = 14;
 pub const SLOWEST: f64 = 1.5;
 pub const RISE: f32 = 16.0;
+const MAX_TRACKED_GROUPS: usize = 512;
 
 #[derive(Clone, Copy)]
 struct ArriveFrameCache {
@@ -221,11 +222,26 @@ pub fn group(ui: &egui::Ui, key: impl Hash) -> Option<f64> {
         return None;
     }
 
-    ui.ctx().data_mut(|d| {
+    Some(ui.ctx().data_mut(|d| {
         let state = d.get_temp_mut_or_default::<Shown>(state_id());
+        if state.groups.len() >= MAX_TRACKED_GROUPS && !state.groups.contains_key(&id) {
+            // Treat invalid timestamps as oldest. Break ties by ID for groups first seen together.
+            let oldest = state
+                .groups
+                .iter()
+                .min_by(|(a_id, a), (b_id, b)| {
+                    let timestamp = |t: f64| if t.is_nan() { f64::NEG_INFINITY } else { t };
+                    timestamp(**a)
+                        .total_cmp(&timestamp(**b))
+                        .then_with(|| a_id.value().cmp(&b_id.value()))
+                })
+                .map(|(&id, _)| id);
+            if let Some(oldest) = oldest {
+                state.groups.remove(&oldest);
+            }
+        }
         *state.groups.entry(id).or_insert(now)
-    });
-    Some(now)
+    }))
 }
 
 pub fn ease_out_quint(t: f32) -> f32 {
@@ -347,6 +363,35 @@ mod tests {
             progress(FADE + MAX_SEQ as f64 * STEP + 0.01, MAX_SEQ + 5),
             1.0
         );
+    }
+
+    #[test]
+    fn group_tracking_evicts_oldest_and_retains_recent_arrivals() {
+        let ctx = egui::Context::default();
+        let total = MAX_TRACKED_GROUPS + 8;
+        for key in 0..total {
+            let now = key as f64;
+            let _ = ctx.run(
+                egui::RawInput { time: Some(now), ..Default::default() },
+                |ctx| {
+                    begin_frame(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert_eq!(group(ui, key), Some(now));
+                    });
+                },
+            );
+            ctx.data(|d| {
+                let state = d.get_temp::<Shown>(state_id()).unwrap();
+                assert_eq!(state.groups.len(), (key + 1).min(MAX_TRACKED_GROUPS));
+            });
+        }
+        ctx.data(|d| {
+            let state = d.get_temp::<Shown>(state_id()).unwrap();
+            for key in 0..total {
+                let expected = (key >= total - MAX_TRACKED_GROUPS).then_some(key as f64);
+                assert_eq!(state.groups.get(&group_id(key)).copied(), expected);
+            }
+        });
     }
 
     #[test]

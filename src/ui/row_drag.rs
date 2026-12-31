@@ -207,11 +207,10 @@ pub fn grip_rect(
 
     if is_finger && ui.ctx().is_being_dragged(id) {
         let resp = ui.interact(rect, id, Sense::drag());
-        handoff_vertical_scroll_drag(
-            ui.ctx(),
-            resp.drag_delta().y,
-            ui.input(|inp| inp.stable_dt),
-        );
+        let dt = crate::ui::m3e::motion::frame_animation_dt(ui.ctx());
+        if dt > 0.0 {
+            handoff_vertical_scroll_drag(ui.ctx(), resp.drag_delta().y, dt);
+        }
     } else if !is_finger {
         let grip_resp = ui.interact(rect, id, Sense::drag());
         let held = drag.as_ref().is_some_and(|d| d.list == list && d.from == i);
@@ -282,13 +281,8 @@ fn feedback_inner(
     artwork: &mut ArtworkCache,
 ) -> Option<QueueDragOutcome> {
     let (from, track_id) = keep(ui, drag, list)?;
-    let (pos, down, dt) = ui.input(|i| {
-        (
-            i.pointer.latest_pos(),
-            i.pointer.primary_down(),
-            i.stable_dt,
-        )
-    });
+    let (pos, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+    let dt = crate::ui::m3e::motion::frame_animation_dt(ui.ctx());
     let clip = ui.clip_rect();
     let width = ui.max_rect().x_range();
     let outside_remove = remove
@@ -324,7 +318,7 @@ fn feedback_inner(
         }
         if let Some(p) = over {
             let speed = edge_speed(p.y, clip.top(), clip.bottom());
-            if speed != 0.0 {
+            if speed != 0.0 && dt > 0.0 {
                 ui.scroll_with_delta(vec2(0.0, speed * dt));
             }
         }
@@ -341,13 +335,8 @@ pub fn receive(ui: &Ui, drag: &mut Option<RowDrag>, list: Id, rows: Rows) -> Opt
     if !live(ui, drag) || drag.as_ref().is_some_and(|d| d.list == list) {
         return None;
     }
-    let (pos, down, dt) = ui.input(|i| {
-        (
-            i.pointer.latest_pos(),
-            i.pointer.primary_down(),
-            i.stable_dt,
-        )
-    });
+    let (pos, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+    let dt = crate::ui::m3e::motion::frame_animation_dt(ui.ctx());
     let clip = ui.clip_rect();
     let p = pos.filter(|p| clip.contains(*p))?;
     let gap = rows.gap_at(p.y);
@@ -356,7 +345,7 @@ pub fn receive(ui: &Ui, drag: &mut Option<RowDrag>, list: Id, rows: Rows) -> Opt
     }
     line(ui, rows.gap_y(gap), ui.max_rect().x_range(), rows.accent);
     let speed = edge_speed(p.y, clip.top(), clip.bottom());
-    if speed != 0.0 {
+    if speed != 0.0 && dt > 0.0 {
         ui.scroll_with_delta(vec2(0.0, speed * dt));
     }
     None

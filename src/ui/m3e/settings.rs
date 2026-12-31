@@ -527,7 +527,7 @@ pub fn render_m3e_settings_drawer(
     ctx.data_mut(|d| d.insert_temp(Id::new(SETTINGS_DRAWER_OPEN_KEY), open));
     let mut out = M3eSettingsOutput::default();
 
-    let dt = ctx.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ctx);
     drawer_state.open_spring.set_spec(PANEL_SLIDE);
     drawer_state
         .open_spring
@@ -1060,43 +1060,8 @@ fn render_settings_navigation(
     ];
     let modules = StudioModule::options(lang);
     let previous = (state.active_tab, state.studio_module);
-    let dt = ui.input(|i| i.stable_dt);
     if rail {
-        for (tab, label, icon) in tabs {
-            if tab == M3eSettingsTab::Studio {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if settings_nav_pill(
-                        ui,
-                        palette,
-                        SettingsNavId::Tab(tab),
-                        label,
-                        state.active_tab == tab,
-                        true,
-                        vec2(ui.available_width(), 34.0),
-                        SettingsNavItem::Primary(icon),
-                    ) {
-                        state.active_tab = tab;
-                    }
-                    state
-                        .studio_sub_spring
-                        .set_target(f32::from(state.active_tab == M3eSettingsTab::Studio));
-                    *needs_repaint |= state.studio_sub_spring.step(dt);
-                    render_studio_submodules(ui, state, palette, is_dark, modules);
-                });
-            } else if settings_nav_pill(
-                ui,
-                palette,
-                SettingsNavId::Tab(tab),
-                label,
-                state.active_tab == tab,
-                true,
-                vec2(ui.available_width(), 34.0),
-                SettingsNavItem::Primary(icon),
-            ) {
-                state.active_tab = tab;
-            }
-        }
+        *needs_repaint |= render_settings_nav_rail(ui, state, palette, is_dark, &tabs, modules);
     } else {
         let tabs = tabs.map(|(tab, label, _)| (tab, SettingsNavId::Tab(tab), label));
         if let Some(tab) = settings_nav_row(ui, palette, tabs, state.active_tab, 32.0) {
@@ -1111,12 +1076,7 @@ fn render_settings_navigation(
     }
     if previous != (state.active_tab, state.studio_module) {
         let target = f32::from(state.active_tab == M3eSettingsTab::Studio);
-        if rail {
-            state.studio_sub_spring.set_target(target);
-            if previous.0 == M3eSettingsTab::Studio && state.active_tab != M3eSettingsTab::Studio {
-                *needs_repaint |= state.studio_sub_spring.step(dt);
-            }
-        } else {
+        if !rail {
             state.studio_sub_spring.snap(target);
         }
         state.arrive_epoch = state.arrive_epoch.wrapping_add(1);
@@ -1124,6 +1084,73 @@ fn render_settings_navigation(
         *needs_repaint = true;
         ui.ctx().request_repaint();
     }
+}
+
+fn render_settings_nav_rail(
+    ui: &mut Ui,
+    state: &mut M3eSettingsDrawerState,
+    palette: &M3ePalette,
+    is_dark: bool,
+    tabs: &[(M3eSettingsTab, &str, IconKey)],
+    modules: [(StudioModule, &str); 4],
+) -> bool {
+    let previous_tab = state.active_tab;
+    let dt = super::motion::frame_animation_dt(ui.ctx());
+    let mut needs_repaint = false;
+    let mut stepped_closing = false;
+    let mut deferred_step = false;
+    for (index, &(tab, label, icon)) in tabs.iter().enumerate() {
+        if tab == M3eSettingsTab::Studio {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if settings_nav_pill(
+                    ui,
+                    palette,
+                    SettingsNavId::Tab(tab),
+                    label,
+                    state.active_tab == tab,
+                    true,
+                    vec2(ui.available_width(), 34.0),
+                    SettingsNavItem::Primary(icon),
+                ) {
+                    state.active_tab = tab;
+                }
+                let open = state.active_tab == M3eSettingsTab::Studio;
+                // egui resolves clicks from the previous layout before this rail is drawn.
+                // If a later tab was clicked, let that tab handle the frame's closing step.
+                deferred_step = previous_tab == M3eSettingsTab::Studio
+                    && open
+                    && tabs[index + 1..].iter().any(|&(later, _, _)| {
+                        ui.ctx()
+                            .read_response(settings_nav_widget_id(SettingsNavId::Tab(later)))
+                            .is_some_and(|response| response.clicked())
+                    });
+                if !deferred_step {
+                    state.studio_sub_spring.set_target(f32::from(open));
+                    needs_repaint |= state.studio_sub_spring.step(dt);
+                    stepped_closing = previous_tab == M3eSettingsTab::Studio && !open;
+                }
+                render_studio_submodules(ui, state, palette, is_dark, modules);
+            });
+        } else if settings_nav_pill(
+            ui,
+            palette,
+            SettingsNavId::Tab(tab),
+            label,
+            state.active_tab == tab,
+            true,
+            vec2(ui.available_width(), 34.0),
+            SettingsNavItem::Primary(icon),
+        ) {
+            state.active_tab = tab;
+        }
+    }
+    let open = state.active_tab == M3eSettingsTab::Studio;
+    state.studio_sub_spring.set_target(f32::from(open));
+    if deferred_step || (previous_tab == M3eSettingsTab::Studio && !open && !stepped_closing) {
+        needs_repaint |= state.studio_sub_spring.step(dt);
+    }
+    needs_repaint
 }
 
 fn render_studio_submodules(
@@ -1236,6 +1263,10 @@ fn settings_nav_row<T: Copy + Eq, const N: usize>(
     .inner
 }
 
+fn settings_nav_widget_id(nav_id: SettingsNavId) -> Id {
+    Id::new(("m3e_settings_nav", nav_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settings_nav_pill(
     ui: &mut Ui,
@@ -1248,7 +1279,7 @@ fn settings_nav_pill(
     item: SettingsNavItem,
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(size, Sense::empty());
-    let id = Id::new(("m3e_settings_nav", nav_id));
+    let id = settings_nav_widget_id(nav_id);
     let response = if interactive {
         ui.interact(rect, id, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -1736,7 +1767,7 @@ fn render_group_font_pairing(
         .map(|&fp| fp == appearance.m3e.font_pairing)
         .collect();
     let prev_pressed = drawer_state.font_pairing_group.last_pressed.clone();
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     out.needs_repaint |= drawer_state
         .font_pairing_group
         .step(&prev_pressed, &selected, motion, dt);
@@ -2031,7 +2062,7 @@ fn render_group_seed_and_wallpaper(
             .map(|&s| s == appearance.m3e.seed_source)
             .collect();
         let prev_pressed = drawer_state.seed_source_group.last_pressed.clone();
-        let dt = ui.input(|i| i.stable_dt);
+        let dt = super::motion::frame_animation_dt(ui.ctx());
         out.needs_repaint |= drawer_state
             .seed_source_group
             .step(&prev_pressed, &selected, motion, dt);
@@ -2686,7 +2717,7 @@ fn render_group_player_and_typography(
         .map(|&s| s == appearance.m3e.player_bar_style)
         .collect();
     let prev_pressed = drawer_state.player_bar_style_group.last_pressed.clone();
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     out.needs_repaint |= drawer_state
         .player_bar_style_group
         .step(&prev_pressed, &selected, motion, dt);
@@ -6358,6 +6389,65 @@ mod tests {
         let out_flip = run_full(&mut state, 600.0, 0.032);
         assert_eq!(state.last_desktop_rail, Some(false));
         assert_eq!(out_flip.scroll_offset_y, 0.0);
+    }
+
+    #[test]
+    fn studio_accordion_steps_once_on_close_click_in_either_tab_order() {
+        let palette = generate_palette(
+            DEFAULT_M3E_SEED,
+            M3eColorScheme::Expressive,
+            M3eContrast::Standard,
+            true,
+        );
+        let studio = (M3eSettingsTab::Studio, "M3E Studio", IconKey::Tune);
+        let audio = (M3eSettingsTab::Audio, "Audio", IconKey::MusicNote);
+        for tabs in [[audio, studio], [studio, audio]] {
+            let ctx = egui::Context::default();
+            fonts::configure_vietnamese_fonts(&ctx);
+            let mut state = M3eSettingsDrawerState::default();
+            let mut dt = 0.0;
+            let mut frame = |state: &mut M3eSettingsDrawerState, events| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 640.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if ctx.output(|out| out.num_completed_passes == 0) {
+                            dt = super::super::motion::frame_animation_dt(ctx);
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_settings_nav_rail(
+                                ui, state, &palette, true, &tabs, StudioModule::options(AppLanguage::En),
+                            );
+                        });
+                    },
+                );
+                dt
+            };
+            frame(&mut state, Vec::new());
+            let audio_pos = ctx
+                .read_response(settings_nav_widget_id(SettingsNavId::Tab(M3eSettingsTab::Audio)))
+                .expect("Audio rail button")
+                .rect
+                .center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: audio_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut state, vec![egui::Event::PointerMoved(audio_pos), button(true)]);
+            // Closing can interrupt an opening spring that has not yet settled.
+            state.studio_sub_spring.value = 0.95;
+            let mut expected = state.studio_sub_spring;
+            let dt = frame(&mut state, vec![button(false)]);
+            expected.set_target(0.0);
+            assert!(dt > 0.0 && expected.step(dt));
+            assert_eq!(state.active_tab, M3eSettingsTab::Audio);
+            assert_eq!(state.studio_sub_spring, expected);
+        }
     }
 
     #[test]

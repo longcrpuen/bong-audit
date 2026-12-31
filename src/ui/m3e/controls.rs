@@ -220,7 +220,7 @@ fn paint_play_button_impl(
     let (rect, mut response) = ui.allocate_exact_size(size.max(Vec2::ZERO), Sense::click());
     response = response.on_hover_cursor(CursorIcon::PointingHand);
 
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     let is_pressed = response.is_pointer_button_down_on();
     let needs_repaint = state.step(is_playing, is_pressed, motion, dt);
 
@@ -385,7 +385,7 @@ pub fn m3e_squircle_icon_button(
     let (rect, mut response) = ui.allocate_exact_size(size.max(Vec2::ZERO), Sense::click());
     response = response.on_hover_cursor(CursorIcon::PointingHand);
 
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     let needs_repaint = state.step(selected, motion, dt);
 
     if ui.is_rect_visible(rect) {
@@ -707,7 +707,7 @@ fn m3e_expressive_seekbar_with_height(
     };
     state.handle_width_spring.set_spec(handle_spec);
 
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     let needs_repaint = state.step(is_dragging, show_bubble, wave_active, dt);
 
     if ui.is_rect_visible(rect) {
@@ -1040,7 +1040,7 @@ fn interact_button_group<const N: usize>(
             .on_hover_cursor(CursorIcon::PointingHand)
     });
     let pressed: [bool; N] = std::array::from_fn(|i| responses[i].is_pointer_button_down_on());
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     let needs_repaint = state.step(pressed, selected, motion, dt);
     let draw_rects = compute_group_rects(outer_rect, gap, state.width_factors());
     (outer_rect, draw_rects, responses, needs_repaint)
@@ -1164,28 +1164,18 @@ pub struct DynamicButtonGroupState {
     pub select_springs: Vec<Spring1D>,
     pub last_pressed: Vec<bool>,
     synced_len: usize,
+    selected_buf: Vec<bool>,
+    now_pressed_buf: Vec<bool>,
+    factors_buf: Vec<f32>,
+    galleys: Vec<Option<std::sync::Arc<egui::Galley>>>,
+    base_widths: Vec<f32>,
+    rows: Vec<std::ops::Range<usize>>,
+    widths: Vec<f32>,
 }
 
 impl DynamicButtonGroupState {
-    fn ensure_synced(&mut self, selected: &[bool], motion: M3eMotionPreset) {
-        let n = selected.len();
-        if self.synced_len != n
-            || self.select_springs.len() != n
-            || self.press_springs.len() != n
-            || self.last_pressed.len() != n
-        {
-            let spec = SpringSpec::from_preset(motion);
-            self.press_springs = vec![Spring1D::new(0.0, FAST_SPATIAL); n];
-            self.select_springs = selected
-                .iter()
-                .map(|&sel| Spring1D::new(if sel { 1.0 } else { 0.0 }, spec))
-                .collect();
-            self.last_pressed = vec![false; n];
-            self.synced_len = n;
-        }
-    }
-
     /// Advances all press/selection springs; snaps `select_springs` on first call or length change.
+    #[allow(dead_code, reason = "Kept for callers that supply their own button state")]
     pub fn step(
         &mut self,
         pressed: &[bool],
@@ -1193,8 +1183,34 @@ impl DynamicButtonGroupState {
         motion: M3eMotionPreset,
         dt_secs: f32,
     ) -> bool {
-        self.ensure_synced(selected, motion);
+        self.step_springs(Some((pressed, selected)), motion, dt_secs)
+    }
+
+    fn step_springs(
+        &mut self,
+        inputs: Option<(&[bool], &[bool])>,
+        motion: M3eMotionPreset,
+        dt_secs: f32,
+    ) -> bool {
+        let selected = inputs.map_or(self.selected_buf.as_slice(), |(_, selected)| selected);
+        let n = selected.len();
         let spec = SpringSpec::from_preset(motion);
+        if self.synced_len != n
+            || self.select_springs.len() != n
+            || self.press_springs.len() != n
+            || self.last_pressed.len() != n
+        {
+            self.press_springs.clear();
+            self.press_springs.resize(n, Spring1D::new(0.0, FAST_SPATIAL));
+            self.select_springs.clear();
+            self.select_springs
+                .extend(selected.iter().map(|&sel| Spring1D::new(f32::from(sel), spec)));
+            self.last_pressed.clear();
+            self.last_pressed.resize(n, false);
+            self.synced_len = n;
+        }
+
+        let pressed = inputs.map_or(self.last_pressed.as_slice(), |(pressed, _)| pressed);
         let mut needs_repaint = false;
         for (i, &is_selected) in selected.iter().enumerate() {
             let is_pressed = pressed.get(i).copied().unwrap_or(false);
@@ -1207,12 +1223,35 @@ impl DynamicButtonGroupState {
         needs_repaint
     }
 
-    fn factors(&self) -> Vec<f32> {
-        self.select_springs
-            .iter()
-            .zip(self.press_springs.iter())
-            .map(|(sel, press)| sel.value.max(press.value).clamp(0.0, 1.0))
-            .collect()
+    fn prepare_frame(
+        &mut self,
+        selected: impl ExactSizeIterator<Item = bool>,
+        motion: M3eMotionPreset,
+        dt: f32,
+    ) -> bool {
+        self.now_pressed_buf.clear();
+        self.now_pressed_buf.resize(selected.len(), false);
+        self.selected_buf.clear();
+        self.selected_buf.extend(selected);
+        self.step_springs(None, motion, dt)
+    }
+
+    fn update_factors(&mut self) {
+        self.factors_buf.clear();
+        self.factors_buf.extend(
+            self.select_springs
+                .iter()
+                .zip(&self.press_springs)
+                .map(|(sel, press)| sel.value.max(press.value).clamp(0.0, 1.0)),
+        );
+    }
+
+    fn update_pressed(&mut self) -> bool {
+        let changed = self.now_pressed_buf != self.last_pressed;
+        if changed {
+            self.last_pressed.copy_from_slice(&self.now_pressed_buf);
+        }
+        changed
     }
 }
 
@@ -1264,21 +1303,24 @@ fn paint_button_group_item(
 
 /// Partitions `base_widths` into 1 row when everything fits, 2 balanced rows when a 2-row
 /// split fits within `avail_w`, or greedy wrapped rows for narrow multi-item lists.
-pub fn standard_button_group_rows(
+fn standard_button_group_rows(
     base_widths: &[f32],
     avail_w: f32,
     gap: f32,
-) -> Vec<std::ops::Range<usize>> {
+    rows: &mut Vec<std::ops::Range<usize>>,
+) {
+    rows.clear();
     let n = base_widths.len();
     if n == 0 {
-        return Vec::new();
+        return;
     }
     let row_width = |range: std::ops::Range<usize>| -> f32 {
         let count = range.end.saturating_sub(range.start);
         base_widths[range].iter().sum::<f32>() + gap * (count.saturating_sub(1) as f32)
     };
     if n == 1 || row_width(0..n) <= avail_w + 0.5 {
-        return std::iter::once(0..n).collect();
+        rows.push(0..n);
+        return;
     }
 
     let mut best_two: Option<(usize, f32, f32)> = None;
@@ -1301,10 +1343,10 @@ pub fn standard_button_group_rows(
         }
     }
     if let Some((split, _, _)) = best_two {
-        return vec![0..split, split..n];
+        rows.extend([0..split, split..n]);
+        return;
     }
 
-    let mut rows = Vec::new();
     let mut start = 0;
     while start < n {
         let mut end = start + 1;
@@ -1321,24 +1363,21 @@ pub fn standard_button_group_rows(
         rows.push(start..end);
         start = end;
     }
-    rows
 }
 
 /// Computes row item widths by expanding each active item `i` up to `+15%` and squishing
 /// immediate adjacent neighbors (`i - 1`, `i + 1`) symmetrically while clamping each neighbor
 /// to `>= 0.72 * base_widths[n]` so the total row width remains strictly constant.
-pub fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32]) -> Vec<f32> {
+fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32], widths: &mut Vec<f32>) {
     let n = base_widths.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let base: Vec<f32> = base_widths
-        .iter()
-        .map(|&w| if w.is_finite() { w.max(0.0) } else { 0.0 })
-        .collect();
-    let mut widths = base.clone();
-    if n == 1 {
-        return widths;
+    let base = |i: usize| {
+        let w = base_widths[i];
+        if w.is_finite() { w.max(0.0) } else { 0.0 }
+    };
+    widths.clear();
+    widths.extend((0..n).map(base));
+    if n <= 1 {
+        return;
     }
 
     for i in 0..n {
@@ -1348,16 +1387,16 @@ pub fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32])
         } else {
             0.0
         };
-        if t <= 0.0 || base[i] <= 0.0 {
+        if t <= 0.0 || base(i) <= 0.0 {
             continue;
         }
-        let desired_extra = base[i] * 0.15 * t;
+        let desired_extra = base(i) * 0.15 * t;
         let left = i.checked_sub(1);
         let right = (i + 1 < n).then_some(i + 1);
         match (left, right) {
             (Some(l), Some(r)) => {
-                let avail_l = (widths[l] - 0.72 * base[l]).max(0.0);
-                let avail_r = (widths[r] - 0.72 * base[r]).max(0.0);
+                let avail_l = (widths[l] - 0.72 * base(l)).max(0.0);
+                let avail_r = (widths[r] - 0.72 * base(r)).max(0.0);
                 let half = desired_extra * 0.5;
                 let mut take_l = half.min(avail_l);
                 let mut take_r = half.min(avail_r);
@@ -1377,7 +1416,7 @@ pub fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32])
                 widths[i] += actual_extra;
             }
             (Some(k), None) | (None, Some(k)) => {
-                let avail = (widths[k] - 0.72 * base[k]).max(0.0);
+                let avail = (widths[k] - 0.72 * base(k)).max(0.0);
                 let actual_extra = desired_extra.min(avail);
                 widths[k] -= actual_extra;
                 widths[i] += actual_extra;
@@ -1385,7 +1424,6 @@ pub fn standard_button_group_widths(base_widths: &[f32], active_factors: &[f32])
             (None, None) => {}
         }
     }
-    widths
 }
 
 /// M3E Standard Button Group (`12 px` horizontal gaps, clean balanced multi-row wrap when
@@ -1409,38 +1447,43 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
 
     let h = height.clamp(24.0, 72.0);
     let font = font_medium(ui.ctx(), 12.5);
-    let mut galleys: Vec<Option<std::sync::Arc<egui::Galley>>> = Vec::with_capacity(n);
-    let mut base_widths = Vec::with_capacity(n);
+    state.galleys.clear();
+    state.base_widths.clear();
     for (_, label) in options {
         let g = ui
             .painter()
             .layout_no_wrap((*label).to_owned(), font.clone(), Color32::PLACEHOLDER);
-        base_widths.push((g.size().x + 26.0).max(h));
-        galleys.push(Some(g));
+        state.base_widths.push((g.size().x + 26.0).max(h));
+        state.galleys.push(Some(g));
     }
 
-    let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
-    state.ensure_synced(&selected, motion);
-    let prev_pressed = state.last_pressed.clone();
-    let dt = ui.input(|i| i.stable_dt);
-    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
+    let mut needs_repaint = state.prepare_frame(options.iter().map(|(v, _)| *v == active), motion, dt);
 
-    let factors = state.factors();
+    state.update_factors();
+    let factors = state.factors_buf.as_slice();
     let avail_w = ui.available_width().max(48.0);
-    let rows = standard_button_group_rows(&base_widths, avail_w, STANDARD_BUTTON_GROUP_GAP);
+    standard_button_group_rows(
+        &state.base_widths,
+        avail_w,
+        STANDARD_BUTTON_GROUP_GAP,
+        &mut state.rows,
+    );
     let base_id = ui.id().with(id_salt);
     let pill_r = h * 0.5;
     let squircle_r = (h * 0.28).clamp(8.0, 12.0).min(pill_r);
 
     let mut chosen = None;
-    let mut now_pressed = vec![false; n];
-
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = STANDARD_BUTTON_GROUP_ROW_GAP;
-        for row_range in rows {
+        for row_range in &state.rows {
             let row_len = row_range.end - row_range.start;
-            let mut widths =
-                standard_button_group_widths(&base_widths[row_range.clone()], &factors[row_range.clone()]);
+            standard_button_group_widths(
+                &state.base_widths[row_range.clone()],
+                &factors[row_range.clone()],
+                &mut state.widths,
+            );
+            let widths = &mut state.widths;
             if row_len == 1 {
                 widths[0] = widths[0].min(avail_w);
             }
@@ -1460,7 +1503,7 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
                 let resp = ui
                     .interact(rect, base_id.with(i), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                now_pressed[i] = resp.is_pointer_button_down_on();
+                state.now_pressed_buf[i] = resp.is_pointer_button_down_on();
                 if resp.clicked() && *val != active {
                     chosen = Some(*val);
                 }
@@ -1477,7 +1520,7 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
                         t_col,
                         &resp,
                         label,
-                        galleys[i].take(),
+                        state.galleys[i].take(),
                         &font,
                         palette,
                     );
@@ -1486,10 +1529,8 @@ pub fn m3e_standard_button_group<T: Copy + PartialEq>(
         }
     });
 
-    if now_pressed != state.last_pressed {
-        state.last_pressed = now_pressed;
-        needs_repaint = true;
-    }
+    state.galleys.clear();
+    needs_repaint |= state.update_pressed();
 
     (chosen, needs_repaint)
 }
@@ -1521,12 +1562,8 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
 
     let content_w = (outer_rect.width() - total_gap).max(n as f32);
     let seg_w = content_w / (n as f32);
-    let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
-    state.ensure_synced(&selected, motion);
-
-    let prev_pressed = state.last_pressed.clone();
-    let dt = ui.input(|i| i.stable_dt);
-    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
+    let mut needs_repaint = state.prepare_frame(options.iter().map(|(v, _)| *v == active), motion, dt);
 
     let mut chosen = None;
     let visible = ui.is_rect_visible(outer_rect);
@@ -1534,7 +1571,6 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
     let font = font_medium(ui.ctx(), 12.5);
     let pill_r = h * 0.5;
     let inner_r = 8.0_f32.min(pill_r);
-    let mut now_pressed = vec![false; n];
 
     let mut dx = outer_rect.left();
     for (i, (val, label)) in options.iter().enumerate() {
@@ -1544,7 +1580,7 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
         let resp = ui
             .interact(rect, outer_resp.id.with((id_salt, i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        now_pressed[i] = resp.is_pointer_button_down_on();
+        state.now_pressed_buf[i] = resp.is_pointer_button_down_on();
 
         if resp.clicked() && *val != active {
             chosen = Some(*val);
@@ -1578,10 +1614,7 @@ pub fn m3e_connected_button_group<T: Copy + PartialEq>(
         }
     }
 
-    if now_pressed != state.last_pressed {
-        state.last_pressed = now_pressed;
-        needs_repaint = true;
-    }
+    needs_repaint |= state.update_pressed();
 
     (chosen, needs_repaint)
 }
@@ -1663,7 +1696,7 @@ pub fn m3e_expressive_switch_alpha(
     response = response.on_hover_cursor(CursorIcon::PointingHand);
 
     let is_pressed = response.is_pointer_button_down_on();
-    let dt = ui.input(|i| i.stable_dt);
+    let dt = super::motion::frame_animation_dt(ui.ctx());
     let needs_repaint = state.step(on, is_pressed, motion, dt);
 
     if ui.is_rect_visible(rect) {
@@ -1752,8 +1785,11 @@ pub fn m3e_skeleton_rect_alpha(
     ui.ctx().data_mut(|d| {
         d.insert_temp(crate::ui::classic::widgets::skeleton_id(), pass);
     });
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(66));
+    let window_active = ui.input(|i| i.viewport().minimized != Some(true));
+    if window_active {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(66));
+    }
     true
 }
 
@@ -1957,12 +1993,8 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
     if options.is_empty() {
         return (None, false);
     }
-    let selected: Vec<bool> = options.iter().map(|(v, _)| *v == active).collect();
-    state.ensure_synced(&selected, motion);
-    let prev_pressed = state.last_pressed.clone();
-    let dt = ui.input(|i| i.stable_dt);
-    let mut needs_repaint = state.step(&prev_pressed, &selected, motion, dt);
-    let mut now_pressed = vec![false; options.len()];
+    let dt = super::motion::frame_animation_dt(ui.ctx());
+    let mut needs_repaint = state.prepare_frame(options.iter().map(|(v, _)| *v == active), motion, dt);
 
     let font = font_medium(ui.ctx(), 12.5);
     let mut chosen = None;
@@ -2000,7 +2032,7 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
                 let w = widths[i];
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                now_pressed[i] = resp.is_pointer_button_down_on();
+                state.now_pressed_buf[i] = resp.is_pointer_button_down_on();
                 if resp.clicked() {
                     chosen = Some(*val);
                 }
@@ -2026,10 +2058,7 @@ fn m3e_stationary_selection_group<T: Copy + PartialEq>(
         }
     });
 
-    if now_pressed != state.last_pressed {
-        state.last_pressed = now_pressed;
-        needs_repaint = true;
-    }
+    needs_repaint |= state.update_pressed();
     (chosen, needs_repaint)
 }
 
@@ -3619,20 +3648,110 @@ mod tests {
     }
 
     #[test]
+    fn skeleton_repaint_is_gated_by_viewport_minimization() {
+        use std::time::Duration;
+
+        let palette = test_palette();
+        for minimized in [None, Some(false), Some(true)] {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput { predicted_dt: 0.0, ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = minimized;
+            // Warm up egui's own initial repaints before checking the widget's request.
+            for _ in 0..3 {
+                let _ = ctx.run(input.clone(), draw_test_panel);
+            }
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(ui.cursor().min, vec2(64.0, 24.0));
+                    assert!(m3e_skeleton_rect_alpha(
+                        ui, rect, CornerRadius::same(4), true, &palette, 1.0,
+                    ));
+                });
+            });
+            let expected = if minimized == Some(true) {
+                Duration::MAX
+            } else {
+                Duration::from_millis(66)
+            };
+            assert_eq!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay, expected);
+            assert!(ctx.data(|data| data
+                .get_temp::<u64>(crate::ui::classic::widgets::skeleton_id())
+                .is_some()));
+        }
+    }
+
+    fn draw_test_panel(ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |_| {});
+    }
+
+    #[test]
+    fn dynamic_button_groups_reuse_steady_state_buffers() {
+        let options = [(0, "Alpha"), (1, "Bravo"), (2, "Charlie"), (3, "Delta")];
+        let palette = test_palette();
+        for draw_group in [m3e_standard_button_group::<u8>, m3e_connected_button_group::<u8>] {
+            let ctx = egui::Context::default();
+            let mut state = DynamicButtonGroupState::default();
+            let frame = |state: &mut DynamicButtonGroupState, active| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(180.0, 300.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            draw_group(
+                                ui, "buffers", &options, active, 32.0, &palette,
+                                M3eMotionPreset::Expressive, state,
+                            );
+                        });
+                    },
+                );
+            };
+            let buffers = |state: &DynamicButtonGroupState| {
+                [
+                    (state.press_springs.as_ptr() as usize, state.press_springs.capacity()),
+                    (state.select_springs.as_ptr() as usize, state.select_springs.capacity()),
+                    (state.last_pressed.as_ptr() as usize, state.last_pressed.capacity()),
+                    (state.selected_buf.as_ptr() as usize, state.selected_buf.capacity()),
+                    (state.now_pressed_buf.as_ptr() as usize, state.now_pressed_buf.capacity()),
+                    (state.factors_buf.as_ptr() as usize, state.factors_buf.capacity()),
+                    (state.galleys.as_ptr() as usize, state.galleys.capacity()),
+                    (state.base_widths.as_ptr() as usize, state.base_widths.capacity()),
+                    (state.rows.as_ptr() as usize, state.rows.capacity()),
+                    (state.widths.as_ptr() as usize, state.widths.capacity()),
+                ]
+            };
+            frame(&mut state, 0);
+            let warm = buffers(&state);
+            for active in 0..4 {
+                state.last_pressed[0] = true;
+                frame(&mut state, active);
+                assert!(!state.last_pressed[0]);
+                assert_eq!(buffers(&state), warm);
+            }
+        }
+    }
+
+    #[test]
     fn standard_button_group_widens_active_by_15_percent_and_squishes_neighbors() {
-        let mid = standard_button_group_widths(&[100.0, 100.0, 100.0], &[0.0, 1.0, 0.0]);
+        let widths = |base: &[f32], factors: &[f32]| {
+            let mut widths = Vec::new();
+            standard_button_group_widths(base, factors, &mut widths);
+            widths
+        };
+        let mid = widths(&[100.0, 100.0, 100.0], &[0.0, 1.0, 0.0]);
         assert!((mid[1] - 115.0).abs() < 1e-4);
         assert!((mid[0] - 92.5).abs() < 1e-4);
         assert!((mid[2] - 92.5).abs() < 1e-4);
         assert!((mid.iter().sum::<f32>() - 300.0).abs() < 1e-4);
 
-        let edge = standard_button_group_widths(&[100.0, 100.0, 100.0], &[1.0, 0.0, 0.0]);
+        let edge = widths(&[100.0, 100.0, 100.0], &[1.0, 0.0, 0.0]);
         assert!((edge[0] - 115.0).abs() < 1e-4);
         assert!((edge[1] - 85.0).abs() < 1e-4);
         assert!((edge[2] - 100.0).abs() < 1e-4);
         assert!((edge.iter().sum::<f32>() - 300.0).abs() < 1e-4);
 
-        let clamped = standard_button_group_widths(&[200.0, 30.0, 100.0], &[1.0, 0.0, 0.0]);
+        let clamped = widths(&[200.0, 30.0, 100.0], &[1.0, 0.0, 0.0]);
         assert!((clamped[1] - 21.6).abs() < 1e-3);
         assert!((clamped[0] - 208.4).abs() < 1e-3);
         assert!((clamped.iter().sum::<f32>() - 330.0).abs() < 1e-3);

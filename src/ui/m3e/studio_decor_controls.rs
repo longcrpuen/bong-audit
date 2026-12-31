@@ -273,7 +273,7 @@ pub fn render_morphing_randomizer_control(
     });
 
     sync_morph.set_target(f32::from(cfg.sync_decor_random));
-    out.needs_repaint |= sync_morph.step(ui.input(|i| i.stable_dt));
+    out.needs_repaint |= sync_morph.step(super::motion::frame_animation_dt(ui.ctx()));
     ui.data_mut(|data| data.insert_temp(id, (sync_morph, toggle)));
     let t = sync_morph.value.clamp(0.0, 1.0);
     let (bar, _) = ui.allocate_exact_size(

@@ -277,7 +277,7 @@ fn render_toast_with_style(
     if dismiss {
         toast.clear();
         if style.is_some() {
-            ctx.data_mut(|data| data.remove::<Duration>(pause_id));
+            ctx.data_mut(|data| data.remove_temp::<Duration>(pause_id));
         }
     }
     triggered_undo
@@ -453,6 +453,51 @@ mod tests {
         let (_, clicked) = render(&mut toast, later + TOAST_DURATION, vec![button(false)]);
         assert_eq!(clicked, Some(undo));
         assert!(toast.message.is_none());
+    }
+
+    #[test]
+    fn dismissing_hovered_m3e_toast_clears_temporary_pause_duration() {
+        let style = inverse_style(M3eColorPreset::Indigo, false);
+        let ctx = egui::Context::default();
+        configure_vietnamese_fonts(&ctx);
+        let theme = BongTheme::from_preset(ThemePreset::BongWarm);
+        let now = Instant::now();
+        let pause_id = egui::Id::new("m3e_toast_remaining");
+        let mut toast = ToastState::default();
+        let render = |toast: &mut ToastState, at, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                render_m3e_toast(ctx, &theme, toast, 86.0, at, style);
+            })
+        };
+        toast.show("Removed from queue", None, now);
+        let frame = render(&mut toast, now, Vec::new());
+        let rect = frame.shapes.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Rect(shape) if shape.fill == style.inverse_surface => Some(shape.rect),
+            _ => None,
+        }).expect("M3E toast surface");
+        let pos = pos2(rect.right() - 28.0, rect.center().y);
+        let remaining = Duration::from_millis(200);
+        let hovered_at = now + TOAST_DURATION - remaining;
+        render(&mut toast, hovered_at, vec![egui::Event::PointerMoved(pos)]);
+        assert_eq!(ctx.data(|data| data.get_temp::<Duration>(pause_id)), Some(remaining));
+        assert_eq!(toast.expires_at, None);
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(&mut toast, hovered_at, vec![button(true)]);
+        render(&mut toast, hovered_at, vec![button(false)]);
+        assert!(toast.message.is_none());
+        assert_eq!(ctx.data(|data| data.get_temp::<Duration>(pause_id)), None);
+
+        toast.show("Removed from queue", None, hovered_at);
+        render(&mut toast, hovered_at, Vec::new());
+        assert_eq!(ctx.data(|data| data.get_temp::<Duration>(pause_id)), Some(TOAST_DURATION));
+        render(&mut toast, hovered_at, vec![egui::Event::PointerGone]);
+        assert_eq!(toast.remaining(hovered_at), Some(TOAST_DURATION));
     }
 
     #[test]
