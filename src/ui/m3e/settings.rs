@@ -74,11 +74,12 @@ fn group_inner_corner_radius() -> CornerRadius {
     concentric_corner_radius(group_outer_radius_px(), GROUP_PAD_PX)
 }
 
-/// Active tab inside the 5-tab M3E Full Settings view.
+/// Active tab inside the 6-tab M3E Full Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum M3eSettingsTab {
     #[default]
     Studio,
+    BongPet,
     Audio,
     Equalizer,
     System,
@@ -467,6 +468,7 @@ pub struct M3eFullSettingsExtras<'a> {
     pub storage: Option<(&'a mut cache::Storage, &'a Path, &'a mut Option<String>)>,
     pub downloads: Option<&'a mut DownloadsUiState>,
     pub account: Option<&'a mut AccountUiState>,
+    pub mascot: Option<&'a mut crate::ui::mascot::MascotEngine>,
     pub actions: &'a mut ViewsActions,
 }
 
@@ -880,6 +882,19 @@ fn render_full_settings_content(
             M3eSettingsTab::Studio => {
                 render_studio_module(ui, appearance, drawer_state, input, out, content_since);
             }
+            M3eSettingsTab::BongPet => {
+                crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
+                    if let Some(mascot) = extras.and_then(|e| e.mascot.as_deref_mut()) {
+                        let panel_theme = crate::ui::mascot::MascotPanelTheme::from_m3e(
+                            input.palette,
+                            input.is_dark,
+                            input.lang,
+                        );
+                        out.needs_repaint |=
+                            crate::ui::mascot::render_bong_pet_settings(ui, mascot, &panel_theme);
+                    }
+                });
+            }
             M3eSettingsTab::Audio => {
                 crate::ui::arrive::item(ui, content_since, 1, crate::ui::arrive::RISE, |ui| {
                     render_settings_audio_tab(
@@ -948,7 +963,7 @@ fn render_settings_rail(
     needs_repaint: &mut bool,
 ) {
     const WIDTH: f32 = 196.0;
-    const RAIL_BASE_H: f32 = 5.0 * 34.0 + 4.0 * 4.0 + RAIL_BOTTOM_SPACE as f32;
+    const RAIL_BASE_H: f32 = 6.0 * 34.0 + 5.0 * 4.0 + RAIL_BOTTOM_SPACE as f32;
     const PAD: Margin = Margin {
         left: 14,
         right: 14,
@@ -1041,6 +1056,7 @@ fn render_settings_navigation(
 ) {
     let tabs = [
         (M3eSettingsTab::Studio, "M3E Studio", IconKey::Tune),
+        (M3eSettingsTab::BongPet, "Bông Pet", IconKey::Randomize),
         (
             M3eSettingsTab::Audio,
             tr(lang, "Âm thanh", "Audio"),
@@ -5648,6 +5664,7 @@ mod tests {
                                     )),
                                     downloads: Some(&mut self.downloads),
                                     account: Some(&mut self.account),
+                                    mascot: None,
                                     actions: &mut actions,
                                 }),
                             );

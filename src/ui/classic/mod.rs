@@ -39,7 +39,7 @@ use crate::ui::classic::pages::{
     artist::render_artist_view_with_drag, explore::render_explore_view_with_drag,
     feed::render_feed_view_with_drag, home::render_home_view_with_drag,
     library::render_library_view_with_drag, playlist::render_playlist_view_with_drag,
-    search::render_search_view_with_drag, settings::render_settings_view_with_downloads,
+    search::render_search_view_with_drag, settings::render_settings_view_with_mascot,
 };
 use crate::ui::classic::player_bar::{
     DISC_ANGLE_KEY, DISC_SLIDE_ANIM_KEY, compute_floating_bar_rect, render_player_bar_ex,
@@ -126,6 +126,7 @@ pub struct ClassicShell {
     pub applied_zoom: f32,
     pub last_theme_accent: Option<Color32>,
     pub mascot_slots: MascotSlots,
+    pub mascot: crate::ui::mascot::MascotEngine,
     pub nav: NavDestination,
     pub library_subtab: LibrarySubTab,
     pub settings_tab: SettingsTab,
@@ -189,6 +190,7 @@ impl ClassicShell {
             applied_zoom,
             last_theme_accent: None,
             mascot_slots: MascotSlots::default(),
+            mascot: crate::ui::mascot::MascotEngine::default(),
             nav: NavDestination::Home,
             library_subtab: LibrarySubTab::History,
             settings_tab: SettingsTab::default(),
@@ -336,6 +338,7 @@ impl ClassicShell {
             || self.queue_drawer_animating
             || self.now_playing_animating
             || self.disc_slide_animating
+            || self.mascot.is_transitioning()
     }
 
     pub fn has_active_scroll(&self) -> bool {
@@ -858,7 +861,7 @@ impl ClassicShell {
                                 ),
                                 NavDestination::Settings => {
                                     let (actions, scrolled, sid, changed) =
-                                        render_settings_view_with_downloads(
+                                        render_settings_view_with_mascot(
                                             ui,
                                             &self.theme,
                                             input.state,
@@ -873,6 +876,7 @@ impl ClassicShell {
                                                 &mut self.cache_status,
                                             )),
                                             Some(input.downloads),
+                                            Some(&mut self.mascot),
                                         );
                                     if changed {
                                         appearance_changed = true;
@@ -1005,6 +1009,23 @@ impl ClassicShell {
             &mut out.view_actions,
         );
         icons::render_unlike_hold_hint(ctx, &self.theme);
+        let track_progress = if input.state.duration_ms > 0 {
+            (input.state.position_ms as f32 / input.state.duration_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let _ = crate::ui::mascot::render_mascot_overlay(
+            ctx,
+            &mut self.mascot,
+            self.mascot_slots,
+            crate::ui::mascot::MascotRenderTheme::from_classic(&self.theme),
+            input.state.is_playing,
+            !input.window_visible || input.window_minimized,
+            track_progress,
+        );
+        if self.mascot.settings.enabled && input.window_visible && !input.window_minimized {
+            crate::ui::m3e::layers::raise_mascot_layer_for_classic(ctx);
+        }
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
 
         out.win_actions.toggle_mini_player |= out.player_actions.toggle_mini_player;

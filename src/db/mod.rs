@@ -21,6 +21,84 @@ const KEY_SHUFFLE_ENABLED: &str = "shuffle_enabled";
 const KEY_VOLUME: &str = "volume";
 const KEY_AUTO_RADIO_ENABLED: &str = "auto_radio_enabled";
 const KEY_INSTANT_PAUSE: &str = "instant_pause";
+const KEY_MASCOT_ENABLED: &str = "mascot_enabled";
+const KEY_MASCOT_INTRO_ENABLED: &str = "mascot_intro_enabled";
+const KEY_MASCOT_DOCK_SLOT: &str = "mascot_dock_slot";
+const KEY_MASCOT_FORM_MODE: &str = "mascot_form_mode";
+const KEY_MASCOT_FIXED_FORM: &str = "mascot_fixed_form";
+const KEY_MASCOT_POOL_MASK: &str = "mascot_pool_mask";
+const KEY_MASCOT_SWAP_INTERVAL: &str = "mascot_swap_interval";
+const KEY_MASCOT_DECAY_OVERRIDE: &str = "mascot_decay_override";
+const KEY_MASCOT_DOCK_SCALE: &str = "mascot_dock_scale";
+const KEY_MASCOT_MOTION_SPEED: &str = "mascot_motion_speed";
+
+/// Persisted mascot preferences stored in the SQLite `settings` key-value table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MascotDbSettings {
+    pub enabled: bool,          // default true
+    pub intro_enabled: bool,    // default true
+    pub dock_slot: u8,          // 0=TopLeft, 1=AbovePlaybar [default], 2=Both
+    pub form_mode: u8,          // 0=Fixed, 1=PoolRandom [default]
+    pub fixed_form: u8,         // 0..=4, default 0
+    pub pool_mask: u8,          // 1..=31, default 0b1_1111 (31)
+    pub swap_interval: u8,      // 0=ClickOnly, 1=Every1Track [default], 2=Every2Tracks
+    pub decay_override: f32,    // 0.0..=1.0, default 0.35
+    pub dock_scale: f32,        // 0.75..=1.35, default 1.0
+    pub motion_speed: f32,      // 0.4..=2.0, default 1.0
+}
+
+impl Default for MascotDbSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intro_enabled: true,
+            dock_slot: 1,
+            form_mode: 1,
+            fixed_form: 0,
+            pool_mask: 0b1_1111,
+            swap_interval: 1,
+            decay_override: 0.35,
+            dock_scale: 1.0,
+            motion_speed: 1.0,
+        }
+    }
+}
+
+impl MascotDbSettings {
+    /// Clamps numeric fields, resets non-finite floats to defaults, and guarantees a non-zero 5-bit pool mask.
+    pub fn sanitize(self) -> Self {
+        let defaults = Self::default();
+        let masked_pool = self.pool_mask & 0x1F;
+        Self {
+            enabled: self.enabled,
+            intro_enabled: self.intro_enabled,
+            dock_slot: self.dock_slot.min(2),
+            form_mode: self.form_mode.min(1),
+            fixed_form: self.fixed_form.min(4),
+            pool_mask: if masked_pool == 0 {
+                defaults.pool_mask
+            } else {
+                masked_pool
+            },
+            swap_interval: self.swap_interval.min(2),
+            decay_override: if self.decay_override.is_finite() {
+                self.decay_override.clamp(0.0, 1.0)
+            } else {
+                defaults.decay_override
+            },
+            dock_scale: if self.dock_scale.is_finite() {
+                self.dock_scale.clamp(0.75, 1.35)
+            } else {
+                defaults.dock_scale
+            },
+            motion_speed: if self.motion_speed.is_finite() {
+                self.motion_speed.clamp(0.4, 2.0)
+            } else {
+                defaults.motion_speed
+            },
+        }
+    }
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS client_id_cache (
@@ -930,6 +1008,106 @@ impl Db {
         )
     }
 
+    pub fn get_mascot_settings(&self) -> Result<MascotDbSettings, DbError> {
+        let mut settings = MascotDbSettings::default();
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                KEY_MASCOT_ENABLED,
+                KEY_MASCOT_INTRO_ENABLED,
+                KEY_MASCOT_DOCK_SLOT,
+                KEY_MASCOT_FORM_MODE,
+                KEY_MASCOT_FIXED_FORM,
+                KEY_MASCOT_POOL_MASK,
+                KEY_MASCOT_SWAP_INTERVAL,
+                KEY_MASCOT_DECAY_OVERRIDE,
+                KEY_MASCOT_DOCK_SCALE,
+                KEY_MASCOT_MOTION_SPEED,
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+
+        let parse_bool = |v: &str, fallback: bool| match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => fallback,
+        };
+        let parse_u8 = |v: &str, fallback: u8| match v.trim().parse::<u8>() {
+            Ok(n) => n,
+            Err(_) => fallback,
+        };
+        let parse_f32 = |v: &str, fallback: f32| match v.trim().parse::<f32>() {
+            Ok(n) if n.is_finite() => n,
+            _ => fallback,
+        };
+
+        for row in rows {
+            let (key, value) = row?;
+            match key.as_str() {
+                KEY_MASCOT_ENABLED => settings.enabled = parse_bool(&value, settings.enabled),
+                KEY_MASCOT_INTRO_ENABLED => {
+                    settings.intro_enabled = parse_bool(&value, settings.intro_enabled);
+                }
+                KEY_MASCOT_DOCK_SLOT => settings.dock_slot = parse_u8(&value, settings.dock_slot),
+                KEY_MASCOT_FORM_MODE => settings.form_mode = parse_u8(&value, settings.form_mode),
+                KEY_MASCOT_FIXED_FORM => {
+                    settings.fixed_form = parse_u8(&value, settings.fixed_form);
+                }
+                KEY_MASCOT_POOL_MASK => settings.pool_mask = parse_u8(&value, settings.pool_mask),
+                KEY_MASCOT_SWAP_INTERVAL => {
+                    settings.swap_interval = parse_u8(&value, settings.swap_interval);
+                }
+                KEY_MASCOT_DECAY_OVERRIDE => {
+                    settings.decay_override = parse_f32(&value, settings.decay_override);
+                }
+                KEY_MASCOT_DOCK_SCALE => {
+                    settings.dock_scale = parse_f32(&value, settings.dock_scale);
+                }
+                KEY_MASCOT_MOTION_SPEED => {
+                    settings.motion_speed = parse_f32(&value, settings.motion_speed);
+                }
+                _ => {}
+            }
+        }
+        Ok(settings.sanitize())
+    }
+
+    pub fn set_mascot_settings(&self, s: &MascotDbSettings) -> Result<(), DbError> {
+        let clean = s.sanitize();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let entries: [(&str, String); 10] = [
+            (
+                KEY_MASCOT_ENABLED,
+                if clean.enabled { "true" } else { "false" }.to_string(),
+            ),
+            (
+                KEY_MASCOT_INTRO_ENABLED,
+                if clean.intro_enabled { "true" } else { "false" }.to_string(),
+            ),
+            (KEY_MASCOT_DOCK_SLOT, clean.dock_slot.to_string()),
+            (KEY_MASCOT_FORM_MODE, clean.form_mode.to_string()),
+            (KEY_MASCOT_FIXED_FORM, clean.fixed_form.to_string()),
+            (KEY_MASCOT_POOL_MASK, clean.pool_mask.to_string()),
+            (KEY_MASCOT_SWAP_INTERVAL, clean.swap_interval.to_string()),
+            (KEY_MASCOT_DECAY_OVERRIDE, clean.decay_override.to_string()),
+            (KEY_MASCOT_DOCK_SCALE, clean.dock_scale.to_string()),
+            (KEY_MASCOT_MOTION_SPEED, clean.motion_speed.to_string()),
+        ];
+        for (key, value) in entries {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_download(&self, item: &DownloadedTrack) -> Result<(), DbError> {
         let downloaded_at = if item.downloaded_at > 0 {
             item.downloaded_at
@@ -1671,6 +1849,78 @@ mod tests {
             db.get_crossfade_style(),
             Err(DbError::InvalidSetting { .. })
         ));
+    }
+
+    #[test]
+    fn settings_mascot_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+
+        let defaults = db.get_mascot_settings().unwrap();
+        assert_eq!(defaults, MascotDbSettings::default());
+        assert!(defaults.enabled);
+        assert!(defaults.intro_enabled);
+        assert_eq!(defaults.dock_slot, 1);
+        assert_eq!(defaults.form_mode, 1);
+        assert_eq!(defaults.fixed_form, 0);
+        assert_eq!(defaults.pool_mask, 0b1_1111);
+        assert_eq!(defaults.swap_interval, 1);
+        assert!((defaults.decay_override - 0.35).abs() < f32::EPSILON);
+        assert!((defaults.dock_scale - 1.0).abs() < f32::EPSILON);
+        assert!((defaults.motion_speed - 1.0).abs() < f32::EPSILON);
+
+        let custom = MascotDbSettings {
+            enabled: false,
+            intro_enabled: false,
+            dock_slot: 2,
+            form_mode: 0,
+            fixed_form: 3,
+            pool_mask: 0b0_1010,
+            swap_interval: 2,
+            decay_override: 0.72,
+            dock_scale: 1.25,
+            motion_speed: 1.6,
+        };
+        db.set_mascot_settings(&custom).unwrap();
+        assert_eq!(db.get_mascot_settings().unwrap(), custom);
+
+        // Out-of-range, non-finite, and zero-mask inputs sanitize cleanly.
+        let wild = MascotDbSettings {
+            enabled: true,
+            intro_enabled: true,
+            dock_slot: 99,
+            form_mode: 7,
+            fixed_form: 42,
+            pool_mask: 0,
+            swap_interval: 9,
+            decay_override: f32::NAN,
+            dock_scale: 9.0,
+            motion_speed: -2.0,
+        };
+        db.set_mascot_settings(&wild).unwrap();
+        let clamped = db.get_mascot_settings().unwrap();
+        assert_eq!(clamped.dock_slot, 2);
+        assert_eq!(clamped.form_mode, 1);
+        assert_eq!(clamped.fixed_form, 4);
+        assert_eq!(clamped.pool_mask, 0b1_1111);
+        assert_eq!(clamped.swap_interval, 2);
+        assert!((clamped.decay_override - 0.35).abs() < f32::EPSILON);
+        assert!((clamped.dock_scale - 1.35).abs() < f32::EPSILON);
+        assert!((clamped.motion_speed - 0.4).abs() < f32::EPSILON);
+
+        // High-bit-only pool_mask and corrupt raw strings fall back safely.
+        db.set_setting(KEY_MASCOT_POOL_MASK, "224").unwrap();
+        db.set_setting(KEY_MASCOT_DOCK_SCALE, "not_a_float").unwrap();
+        db.set_setting(KEY_MASCOT_MOTION_SPEED, "inf").unwrap();
+        db.set_setting(KEY_MASCOT_ENABLED, "garbage").unwrap();
+        db.set_setting(KEY_MASCOT_DOCK_SLOT, "-1").unwrap();
+        db.set_setting(KEY_MASCOT_DECAY_OVERRIDE, "1.8").unwrap();
+        let recovered = db.get_mascot_settings().unwrap();
+        assert_eq!(recovered.pool_mask, 0b1_1111);
+        assert!((recovered.dock_scale - 1.0).abs() < f32::EPSILON);
+        assert!((recovered.motion_speed - 1.0).abs() < f32::EPSILON);
+        assert!(recovered.enabled);
+        assert_eq!(recovered.dock_slot, 1);
+        assert!((recovered.decay_override - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]

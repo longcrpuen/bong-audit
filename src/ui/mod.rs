@@ -6,6 +6,7 @@ pub mod fonts;
 pub mod hotkeys;
 pub mod i18n;
 pub mod m3e;
+pub mod mascot;
 pub mod row_drag;
 pub mod seek_wheel;
 pub mod state;

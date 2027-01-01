@@ -600,7 +600,12 @@ impl BongApp {
             .and_then(|p| p.parent())
             .map(|dir| dir.join("thumbs"));
         let has_config_path = config_path.is_some();
-        let shell = UiShell::Classic(ClassicShell::new(config_path));
+        let mut shell = UiShell::Classic(ClassicShell::new(config_path));
+        let mascot_prefs = db.get_mascot_settings().unwrap_or_default();
+        shell
+            .classic_mut()
+            .mascot
+            .apply_db_settings(mascot_prefs, has_config_path);
         let last_applied_dsp = shell.classic().appearance.audio_dsp.clone();
         engine.apply_dsp_config(&last_applied_dsp);
         let theme_preset = ThemePreset::BongWarm;
@@ -1722,6 +1727,9 @@ impl BongApp {
         let was_liked = self.liked_ids.contains(&track.id);
         let now_liked = !was_liked;
         self.apply_local_like_state(track, now_liked);
+        if now_liked {
+            self.shell.classic_mut().mascot.on_track_liked();
+        }
         if show_toast {
             let msg = if now_liked {
                 format!("{} \"{}\"", self.tr("Đã thích", "Liked"), track.title)
@@ -5848,8 +5856,12 @@ impl BongApp {
         // Clear any stale seek latch the exact frame the audible active track changes (Auto-Advance or manual).
         let current_active_id = state.active_track.as_ref().map(|t| t.id);
         if current_active_id != self.last_active_track_id {
+            let switched_tracks = current_active_id.is_some() && self.last_active_track_id.is_some();
             self.last_active_track_id = current_active_id;
             self.shell.classic_mut().seek_latch.clear();
+            if switched_tracks {
+                self.shell.classic_mut().mascot.on_track_changed();
+            }
         }
         crate::ui::row_drag::cancel_if_requested(ctx, &mut self.row_drag);
         self.handle_keyboard_shortcuts(ctx, &state);
@@ -5977,6 +5989,12 @@ impl BongApp {
         };
         // Sweep stale/over-budget covers AFTER render_frame updates `drawn` on visible covers.
         self.artwork.sweep(Instant::now());
+        if self.shell.classic_mut().mascot.take_settings_dirty() {
+            let prefs: bong::db::MascotDbSettings = self.shell.classic().mascot.settings.into();
+            let _ = self.db_ui_tx.send(Box::new(move |db| {
+                let _ = db.set_mascot_settings(&prefs);
+            }));
+        }
 
         if self.shell.classic().appearance.audio_dsp != self.last_applied_dsp {
             let dsp = self.shell.classic().appearance.audio_dsp.clone();
@@ -6093,6 +6111,8 @@ impl BongApp {
             self.m3e_shell.disc_motion_active()
         } else {
             self.shell.classic().disc_spin_active
+                || (self.shell.classic().mascot.settings.enabled
+                    && self.shell.classic().mascot.needs_repaint())
         };
         let eq_shown = if use_m3e {
             self.m3e_shell.playing_motion_active()

@@ -110,6 +110,7 @@ pub fn render_settings_view_with_storage(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_settings_view_with_downloads(
     ui: &mut egui::Ui,
@@ -123,8 +124,38 @@ pub fn render_settings_view_with_downloads(
     storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
     downloads: Option<&mut DownloadsUiState>,
 ) -> (ViewsActions, f32, Id, bool) {
+    render_settings_view_with_mascot(
+        ui,
+        theme,
+        state,
+        appearance,
+        active_tab,
+        ram,
+        gpu_adapter_name,
+        reset_scroll,
+        storage,
+        downloads,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_settings_view_with_mascot(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    state: &AudioState,
+    appearance: &mut AppearanceConfig,
+    active_tab: &mut SettingsTab,
+    ram: ProcessMemoryMb,
+    gpu_adapter_name: &str,
+    reset_scroll: bool,
+    storage: Option<(&mut cache::Storage, &Path, &mut Option<String>)>,
+    downloads: Option<&mut DownloadsUiState>,
+    mascot: Option<&mut crate::ui::mascot::MascotEngine>,
+) -> (ViewsActions, f32, Id, bool) {
     let mut actions = ViewsActions::default();
     let mut appearance_changed = false;
+    let mascot_available = mascot.is_some();
 
     let salt = NavDestination::Settings.scroll_id_salt();
     let scroll_out = show_vertical_scroll(ui, salt, reset_scroll, |ui| {
@@ -139,49 +170,64 @@ pub fn render_settings_view_with_downloads(
                 );
                 ui.add_space(10.0);
 
-                render_settings_tab_bar(ui, theme, active_tab);
+                let pet_tab_active =
+                    render_settings_tab_bar(ui, theme, active_tab, mascot_available);
                 ui.add_space(16.0);
 
                 let settings_since = arrive::group(ui, "settings_cards");
 
-                match *active_tab {
-                    SettingsTab::Appearance => render_appearance_section(
-                        ui,
-                        theme,
-                        appearance,
-                        settings_since,
-                        &mut appearance_changed,
-                        &mut actions,
-                    ),
-                    SettingsTab::Audio => render_audio_tab(
-                        ui,
-                        theme,
-                        state,
-                        appearance,
-                        settings_since,
-                        &mut appearance_changed,
-                        &mut actions,
-                    ),
-                    SettingsTab::Equalizer => render_equalizer_tab(
-                        ui,
-                        theme,
-                        &mut appearance.audio_dsp,
-                        settings_since,
-                        &mut actions,
-                    ),
-                    SettingsTab::System => render_system_tab(
-                        ui,
-                        theme,
-                        state,
-                        appearance,
-                        ram,
-                        gpu_adapter_name,
-                        settings_since,
-                        storage,
-                        downloads,
-                        &mut appearance_changed,
-                        &mut actions,
-                    ),
+                if pet_tab_active {
+                    if let Some(mascot) = mascot {
+                        let panel_theme =
+                            crate::ui::mascot::MascotPanelTheme::from_classic(theme);
+                        arrive::item(ui, settings_since, 0, arrive::RISE, |ui| {
+                            let _ = crate::ui::mascot::render_bong_pet_settings(
+                                ui,
+                                mascot,
+                                &panel_theme,
+                            );
+                        });
+                    }
+                } else {
+                    match *active_tab {
+                        SettingsTab::Appearance => render_appearance_section(
+                            ui,
+                            theme,
+                            appearance,
+                            settings_since,
+                            &mut appearance_changed,
+                            &mut actions,
+                        ),
+                        SettingsTab::Audio => render_audio_tab(
+                            ui,
+                            theme,
+                            state,
+                            appearance,
+                            settings_since,
+                            &mut appearance_changed,
+                            &mut actions,
+                        ),
+                        SettingsTab::Equalizer => render_equalizer_tab(
+                            ui,
+                            theme,
+                            &mut appearance.audio_dsp,
+                            settings_since,
+                            &mut actions,
+                        ),
+                        SettingsTab::System => render_system_tab(
+                            ui,
+                            theme,
+                            state,
+                            appearance,
+                            ram,
+                            gpu_adapter_name,
+                            settings_since,
+                            storage,
+                            downloads,
+                            &mut appearance_changed,
+                            &mut actions,
+                        ),
+                    }
                 }
 
                 let bottom_sp = theme.page_bottom_spacer();
@@ -199,10 +245,64 @@ pub fn render_settings_view_with_downloads(
     )
 }
 
-fn render_settings_tab_bar(ui: &mut egui::Ui, theme: &BongTheme, active_tab: &mut SettingsTab) {
+fn render_settings_tab_bar(
+    ui: &mut egui::Ui,
+    theme: &BongTheme,
+    active_tab: &mut SettingsTab,
+    mascot_available: bool,
+) -> bool {
+    let pet_tab_id = Id::new("classic_settings_bong_pet_tab");
+    let mut pet_tab_active = mascot_available
+        && ui
+            .ctx()
+            .data_mut(|d| d.get_persisted::<bool>(pet_tab_id))
+            .unwrap_or(false);
     let outer_radius = CornerRadius::same(theme.classic.chip_radius.saturating_add(4));
     let pill_radius = CornerRadius::same(theme.classic.chip_radius);
     let (active_fill, _, active_fg) = theme.chip(true);
+
+    let paint_pill = |ui: &mut egui::Ui, label: &str, selected: bool| -> egui::Response {
+        let font = if selected {
+            theme.medium(13.0)
+        } else {
+            theme.ui_font(13.0)
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+        let text_size = galley.size();
+        let size = vec2(text_size.x + 28.0, theme.classic.chip_height);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let fill = if selected {
+            active_fill
+        } else if hovered {
+            unorm_ink(theme.is_light, 0.09)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let fg = if selected {
+            active_fg
+        } else if hovered {
+            theme.on_surface
+        } else {
+            theme.on_surface_variant
+        };
+
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, pill_radius, fill);
+        }
+        let text_pos = pos2(
+            rect.center().x - text_size.x * 0.5,
+            rect.center().y - text_size.y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+        resp
+    };
 
     Frame::new()
         .fill(unorm_ink(theme.is_light, 0.05))
@@ -213,55 +313,31 @@ fn render_settings_tab_bar(ui: &mut egui::Ui, theme: &BongTheme, active_tab: &mu
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 for tab in SettingsTab::ALL {
-                    let selected = *active_tab == tab;
-                    let font = if selected {
-                        theme.medium(13.0)
-                    } else {
-                        theme.ui_font(13.0)
-                    };
-                    let galley = ui.painter().layout_no_wrap(
-                        i18n::settings_tab_label(theme.lang, tab).to_owned(),
-                        font,
-                        Color32::PLACEHOLDER,
-                    );
-                    let text_size = galley.size();
-                    let size = vec2(text_size.x + 28.0, theme.classic.chip_height);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    let hovered = resp.hovered();
-                    if hovered {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-
-                    let fill = if selected {
-                        active_fill
-                    } else if hovered {
-                        unorm_ink(theme.is_light, 0.09)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let fg = if selected {
-                        active_fg
-                    } else if hovered {
-                        theme.on_surface
-                    } else {
-                        theme.on_surface_variant
-                    };
-
-                    if fill != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, pill_radius, fill);
-                    }
-                    let text_pos = pos2(
-                        rect.center().x - text_size.x * 0.5,
-                        rect.center().y - text_size.y * 0.5,
-                    );
-                    ui.painter().galley(text_pos, galley, fg);
-
+                    let selected = !pet_tab_active && *active_tab == tab;
+                    let resp = paint_pill(ui, i18n::settings_tab_label(theme.lang, tab), selected);
                     if resp.clicked() && !selected {
                         *active_tab = tab;
+                        if pet_tab_active {
+                            arrive::reset_group(ui.ctx(), "settings_cards");
+                        }
+                        pet_tab_active = false;
+                        ui.ctx()
+                            .data_mut(|d| d.insert_persisted(pet_tab_id, false));
+                    }
+                    if mascot_available && tab == SettingsTab::Appearance {
+                        let pet_resp = paint_pill(ui, "Bông Pet", pet_tab_active);
+                        if pet_resp.clicked() && !pet_tab_active {
+                            pet_tab_active = true;
+                            arrive::reset_group(ui.ctx(), "settings_cards");
+                            ui.ctx()
+                                .data_mut(|d| d.insert_persisted(pet_tab_id, true));
+                        }
                     }
                 }
             });
         });
+
+    pet_tab_active
 }
 
 fn render_theme_family_header(

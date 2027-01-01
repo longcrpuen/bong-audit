@@ -548,6 +548,7 @@ pub struct M3eShellState {
     last_settings_drawer_rect: Option<Rect>,
     last_queue_drawer_rect: Option<Rect>,
     last_mini_dock_rect: Option<Rect>,
+    last_top_left_mascot_rect: Option<Rect>,
     #[cfg(test)]
     last_central_panel_rect: Option<Rect>,
     #[cfg(test)]
@@ -646,6 +647,7 @@ impl Default for M3eShellState {
             last_settings_drawer_rect: None,
             last_queue_drawer_rect: None,
             last_mini_dock_rect: None,
+            last_top_left_mascot_rect: None,
             #[cfg(test)]
             last_central_panel_rect: None,
             #[cfg(test)]
@@ -1323,6 +1325,7 @@ impl M3eShellState {
         let (top_actions, mut top_nav_repaint) =
             self.prepare_top_actions(ctx, bar_rect, &input, lang, in_focus, bg_loading, dt);
         self.last_right_island_rect = top_actions.rect;
+        self.last_top_left_mascot_rect = None;
         if !focus_opaque {
             let top_resp = egui::TopBottomPanel::top("m3e_floating_top_bar")
                 .exact_height(TOP_BAR_H)
@@ -1826,7 +1829,38 @@ impl M3eShellState {
             );
         }
 
-        // 8) Centralized Z-Order Stack + Edge Resize Hit Targets + <=60 Hz Paced Repaints.
+        // 8) Mascot Overlay + Centralized Z-Order Stack + Edge Resize Hit Targets + <=60 Hz Paced Repaints.
+        let m3e_mascot_slots = crate::ui::state::MascotSlots {
+            top_left_rect: if !focus_opaque {
+                self.last_top_left_mascot_rect
+            } else {
+                None
+            },
+            above_player_rect: self.last_mini_dock_rect.map(|bar_rect| {
+                let pad = if bar_rect.width() > 40.0 { 20.0 } else { 0.0 };
+                Rect::from_min_max(
+                    pos2(bar_rect.left() + pad, bar_rect.top() - 42.0),
+                    pos2(
+                        (bar_rect.right() - pad).max(bar_rect.left() + pad),
+                        bar_rect.top(),
+                    ),
+                )
+            }),
+        };
+        let track_progress = if input.state.duration_ms > 0 {
+            (input.state.position_ms as f32 / input.state.duration_ms as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mascot_repaint = crate::ui::mascot::render_mascot_overlay(
+            ctx,
+            &mut classic.mascot,
+            m3e_mascot_slots,
+            crate::ui::mascot::MascotRenderTheme::from_m3e(&palette, is_dark),
+            input.state.is_playing,
+            !input.window_visible || input.window_minimized,
+            track_progress,
+        );
         layers::enforce_m3e_layer_stack(ctx);
         self.sync_arrive_transition(ctx, detail_open);
         handle_edge_resize_hit_targets(ctx, input.window_maximized, &mut out.win_actions);
@@ -1870,7 +1904,8 @@ impl M3eShellState {
             || queue_drawer_repaint
             || dock_or_nav_toggled
             || input.state.is_buffering
-            || classic.arrive_active;
+            || classic.arrive_active
+            || mascot_repaint;
 
         out
     }
@@ -2791,7 +2826,21 @@ impl M3eShellState {
             pos2(bar_rect.left() + side_pad, island_top),
             vec2(brand_w, ISLAND_H),
         );
-        let center_min_x = brand_rect.right() + gap;
+        let mascot_top_left = if classic.mascot.settings.enabled
+            && classic.mascot.settings.dock_slot.includes_top_left()
+            && brand_rect.right() + 6.0 + 36.0 + gap < right_rect.left() - gap
+        {
+            let slot_rect = Rect::from_min_size(
+                pos2(brand_rect.right() + 6.0, bar_rect.center().y - 18.0),
+                vec2(36.0, 36.0),
+            );
+            self.last_top_left_mascot_rect = Some(slot_rect);
+            Some(slot_rect)
+        } else {
+            self.last_top_left_mascot_rect = None;
+            None
+        };
+        let center_min_x = mascot_top_left.map_or(brand_rect.right() + gap, |r| r.right() + gap);
         let center_max_x = (right_rect.left() - gap).max(center_min_x);
         let nav_x = center_min_x;
         let nav_rect = Rect::from_min_size(
@@ -4126,6 +4175,7 @@ impl M3eShellState {
                         )),
                         downloads: Some(input.downloads),
                         account: Some(input.account),
+                        mascot: Some(&mut classic.mascot),
                         actions: &mut actions,
                     }),
                 );
