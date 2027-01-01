@@ -1986,6 +1986,7 @@ pub struct BentoRenderOutput {
     pub playing_motion_active: bool,
     pub hero_disc_visible: bool,
     pub coarse_repaint_after: Option<Duration>,
+    pub player_card_rect: Option<Rect>,
 }
 
 /// Optional widget IDs currently hidden from the Bento canvas (shown in the morphed Edit Top Bar).
@@ -2824,6 +2825,7 @@ fn render_player_card(
     }
 
     ui.painter().rect_filled(card_rect, card_r, card_fill);
+    out.player_card_rect = Some(card_rect);
     paint_seeded_block_decor(
         ui.painter(),
         card_rect,

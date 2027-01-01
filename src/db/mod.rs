@@ -31,20 +31,29 @@ const KEY_MASCOT_SWAP_INTERVAL: &str = "mascot_swap_interval";
 const KEY_MASCOT_DECAY_OVERRIDE: &str = "mascot_decay_override";
 const KEY_MASCOT_DOCK_SCALE: &str = "mascot_dock_scale";
 const KEY_MASCOT_MOTION_SPEED: &str = "mascot_motion_speed";
+const KEY_MASCOT_PARTIAL_DECAY: &str = "mascot_partial_decay";
+const KEY_MASCOT_FULL_MATRIX: &str = "mascot_full_matrix";
+const KEY_MASCOT_MELT_ACTIVE: &str = "mascot_melt_active";
+
+const MASCOT_FULL_POOL_MASK: u16 = 0x01FF; // 9 base forms
+const MASCOT_MAX_FIXED_FORM: u8 = 9; // 0=BasicAuto + 1..=9 base forms
 
 /// Persisted mascot preferences stored in the SQLite `settings` key-value table.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MascotDbSettings {
-    pub enabled: bool,          // default true
-    pub intro_enabled: bool,    // default true
-    pub dock_slot: u8,          // 0=TopLeft, 1=AbovePlaybar [default], 2=Both
-    pub form_mode: u8,          // 0=Fixed, 1=PoolRandom [default]
-    pub fixed_form: u8,         // 0..=4, default 0
-    pub pool_mask: u8,          // 1..=31, default 0b1_1111 (31)
-    pub swap_interval: u8,      // 0=ClickOnly, 1=Every1Track [default], 2=Every2Tracks
-    pub decay_override: f32,    // 0.0..=1.0, default 0.35
-    pub dock_scale: f32,        // 0.75..=1.35, default 1.0
-    pub motion_speed: f32,      // 0.4..=2.0, default 1.0
+    pub enabled: bool,              // default true
+    pub intro_enabled: bool,        // default true
+    pub dock_slot: u8,              // 0=Auto (Badge primary) [default], 1=TopLeft, 2=Playbar
+    pub form_mode: u8,              // 0=Fixed, 1=PoolRandom [default]
+    pub fixed_form: u8,             // 0=BasicAuto, 1..=4 Basic*, 5..=9 Material*
+    pub pool_mask: u16,             // 1..=0x01FF (9 base forms), default 0x01FF
+    pub swap_interval: u8,          // 0=ClickOnly, 1=Every1Track [default], 2=Every2Tracks
+    pub decay_override: f32,        // 0.0..=1.0, default 0.35
+    pub dock_scale: f32,            // 0.75..=1.35, default 1.0
+    pub motion_speed: f32,          // 0.4..=2.0, default 1.0
+    pub partial_decay_active: bool, // default false
+    pub full_matrix_active: bool,   // default false
+    pub melt_active: bool,          // default false
 }
 
 impl Default for MascotDbSettings {
@@ -52,29 +61,32 @@ impl Default for MascotDbSettings {
         Self {
             enabled: true,
             intro_enabled: true,
-            dock_slot: 1,
+            dock_slot: 0,
             form_mode: 1,
             fixed_form: 0,
-            pool_mask: 0b1_1111,
+            pool_mask: MASCOT_FULL_POOL_MASK,
             swap_interval: 1,
             decay_override: 0.35,
             dock_scale: 1.0,
             motion_speed: 1.0,
+            partial_decay_active: false,
+            full_matrix_active: false,
+            melt_active: false,
         }
     }
 }
 
 impl MascotDbSettings {
-    /// Clamps numeric fields, resets non-finite floats to defaults, and guarantees a non-zero 5-bit pool mask.
+    /// Clamps numeric fields, resets non-finite floats to defaults, and guarantees a non-zero 9-bit pool mask.
     pub fn sanitize(self) -> Self {
         let defaults = Self::default();
-        let masked_pool = self.pool_mask & 0x1F;
+        let masked_pool = self.pool_mask & MASCOT_FULL_POOL_MASK;
         Self {
             enabled: self.enabled,
             intro_enabled: self.intro_enabled,
             dock_slot: self.dock_slot.min(2),
             form_mode: self.form_mode.min(1),
-            fixed_form: self.fixed_form.min(4),
+            fixed_form: self.fixed_form.min(MASCOT_MAX_FIXED_FORM),
             pool_mask: if masked_pool == 0 {
                 defaults.pool_mask
             } else {
@@ -96,6 +108,9 @@ impl MascotDbSettings {
             } else {
                 defaults.motion_speed
             },
+            partial_decay_active: self.partial_decay_active,
+            full_matrix_active: self.full_matrix_active,
+            melt_active: self.melt_active,
         }
     }
 }
@@ -1012,7 +1027,7 @@ impl Db {
         let mut settings = MascotDbSettings::default();
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         let rows = stmt.query_map(
             params![
@@ -1026,6 +1041,9 @@ impl Db {
                 KEY_MASCOT_DECAY_OVERRIDE,
                 KEY_MASCOT_DOCK_SCALE,
                 KEY_MASCOT_MOTION_SPEED,
+                KEY_MASCOT_PARTIAL_DECAY,
+                KEY_MASCOT_FULL_MATRIX,
+                KEY_MASCOT_MELT_ACTIVE,
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
@@ -1039,10 +1057,21 @@ impl Db {
             Ok(n) => n,
             Err(_) => fallback,
         };
+        let parse_u16 = |v: &str, fallback: u16| match v.trim().parse::<u16>() {
+            Ok(n) => n,
+            Err(_) => fallback,
+        };
         let parse_f32 = |v: &str, fallback: f32| match v.trim().parse::<f32>() {
             Ok(n) if n.is_finite() => n,
             _ => fallback,
         };
+
+        let mut explicit_melt: Option<bool> = None;
+        let mut explicit_decay: Option<bool> = None;
+        let mut explicit_matrix: Option<bool> = None;
+        let mut legacy_melt = false;
+        let mut legacy_decay = false;
+        let mut legacy_matrix = false;
 
         for row in rows {
             let (key, value) = row?;
@@ -1054,9 +1083,34 @@ impl Db {
                 KEY_MASCOT_DOCK_SLOT => settings.dock_slot = parse_u8(&value, settings.dock_slot),
                 KEY_MASCOT_FORM_MODE => settings.form_mode = parse_u8(&value, settings.form_mode),
                 KEY_MASCOT_FIXED_FORM => {
-                    settings.fixed_form = parse_u8(&value, settings.fixed_form);
+                    let norm = value.trim().to_ascii_lowercase();
+                    match norm.as_str() {
+                        "melt_drip" | "meltdrip" => {
+                            settings.fixed_form = 0; // BasicAuto
+                            legacy_melt = true;
+                        }
+                        "partial_decay" | "partialdecay" => {
+                            settings.fixed_form = 0;
+                            legacy_decay = true;
+                        }
+                        "full_matrix" | "fullmatrix" => {
+                            settings.fixed_form = 0;
+                            legacy_matrix = true;
+                        }
+                        "basic" | "basic_auto" => settings.fixed_form = 0,
+                        "basic_morning" => settings.fixed_form = 1,
+                        "basic_noon" => settings.fixed_form = 2,
+                        "basic_evening" => settings.fixed_form = 3,
+                        "basic_night" => settings.fixed_form = 4,
+                        "spirit_core" => settings.fixed_form = 5,
+                        "fluffy" => settings.fixed_form = 6,
+                        "quicksand_glow" => settings.fixed_form = 7,
+                        "frosted" => settings.fixed_form = 8,
+                        "titanium" => settings.fixed_form = 9,
+                        _ => settings.fixed_form = parse_u8(&value, settings.fixed_form),
+                    }
                 }
-                KEY_MASCOT_POOL_MASK => settings.pool_mask = parse_u8(&value, settings.pool_mask),
+                KEY_MASCOT_POOL_MASK => settings.pool_mask = parse_u16(&value, settings.pool_mask),
                 KEY_MASCOT_SWAP_INTERVAL => {
                     settings.swap_interval = parse_u8(&value, settings.swap_interval);
                 }
@@ -1069,9 +1123,21 @@ impl Db {
                 KEY_MASCOT_MOTION_SPEED => {
                     settings.motion_speed = parse_f32(&value, settings.motion_speed);
                 }
+                KEY_MASCOT_PARTIAL_DECAY => {
+                    explicit_decay = Some(parse_bool(&value, settings.partial_decay_active));
+                }
+                KEY_MASCOT_FULL_MATRIX => {
+                    explicit_matrix = Some(parse_bool(&value, settings.full_matrix_active));
+                }
+                KEY_MASCOT_MELT_ACTIVE => {
+                    explicit_melt = Some(parse_bool(&value, settings.melt_active));
+                }
                 _ => {}
             }
         }
+        settings.partial_decay_active = explicit_decay.unwrap_or(legacy_decay);
+        settings.full_matrix_active = explicit_matrix.unwrap_or(legacy_matrix);
+        settings.melt_active = explicit_melt.unwrap_or(legacy_melt);
         Ok(settings.sanitize())
     }
 
@@ -1079,7 +1145,7 @@ impl Db {
         let clean = s.sanitize();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let entries: [(&str, String); 10] = [
+        let entries: [(&str, String); 13] = [
             (
                 KEY_MASCOT_ENABLED,
                 if clean.enabled { "true" } else { "false" }.to_string(),
@@ -1096,6 +1162,28 @@ impl Db {
             (KEY_MASCOT_DECAY_OVERRIDE, clean.decay_override.to_string()),
             (KEY_MASCOT_DOCK_SCALE, clean.dock_scale.to_string()),
             (KEY_MASCOT_MOTION_SPEED, clean.motion_speed.to_string()),
+            (
+                KEY_MASCOT_PARTIAL_DECAY,
+                if clean.partial_decay_active {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ),
+            (
+                KEY_MASCOT_FULL_MATRIX,
+                if clean.full_matrix_active {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ),
+            (
+                KEY_MASCOT_MELT_ACTIVE,
+                if clean.melt_active { "true" } else { "false" }.to_string(),
+            ),
         ];
         for (key, value) in entries {
             tx.execute(
@@ -1859,26 +1947,32 @@ mod tests {
         assert_eq!(defaults, MascotDbSettings::default());
         assert!(defaults.enabled);
         assert!(defaults.intro_enabled);
-        assert_eq!(defaults.dock_slot, 1);
+        assert_eq!(defaults.dock_slot, 0);
         assert_eq!(defaults.form_mode, 1);
         assert_eq!(defaults.fixed_form, 0);
-        assert_eq!(defaults.pool_mask, 0b1_1111);
+        assert_eq!(defaults.pool_mask, MASCOT_FULL_POOL_MASK);
         assert_eq!(defaults.swap_interval, 1);
         assert!((defaults.decay_override - 0.35).abs() < f32::EPSILON);
         assert!((defaults.dock_scale - 1.0).abs() < f32::EPSILON);
         assert!((defaults.motion_speed - 1.0).abs() < f32::EPSILON);
+        assert!(!defaults.partial_decay_active);
+        assert!(!defaults.full_matrix_active);
+        assert!(!defaults.melt_active);
 
         let custom = MascotDbSettings {
             enabled: false,
             intro_enabled: false,
             dock_slot: 2,
             form_mode: 0,
-            fixed_form: 3,
-            pool_mask: 0b0_1010,
+            fixed_form: 7,
+            pool_mask: 0b1_0101_0011,
             swap_interval: 2,
             decay_override: 0.72,
             dock_scale: 1.25,
             motion_speed: 1.6,
+            partial_decay_active: true,
+            full_matrix_active: true,
+            melt_active: true,
         };
         db.set_mascot_settings(&custom).unwrap();
         assert_eq!(db.get_mascot_settings().unwrap(), custom);
@@ -1895,32 +1989,44 @@ mod tests {
             decay_override: f32::NAN,
             dock_scale: 9.0,
             motion_speed: -2.0,
+            partial_decay_active: false,
+            full_matrix_active: false,
+            melt_active: false,
         };
         db.set_mascot_settings(&wild).unwrap();
         let clamped = db.get_mascot_settings().unwrap();
         assert_eq!(clamped.dock_slot, 2);
         assert_eq!(clamped.form_mode, 1);
-        assert_eq!(clamped.fixed_form, 4);
-        assert_eq!(clamped.pool_mask, 0b1_1111);
+        assert_eq!(clamped.fixed_form, MASCOT_MAX_FIXED_FORM);
+        assert_eq!(clamped.pool_mask, MASCOT_FULL_POOL_MASK);
         assert_eq!(clamped.swap_interval, 2);
         assert!((clamped.decay_override - 0.35).abs() < f32::EPSILON);
         assert!((clamped.dock_scale - 1.35).abs() < f32::EPSILON);
         assert!((clamped.motion_speed - 0.4).abs() < f32::EPSILON);
 
         // High-bit-only pool_mask and corrupt raw strings fall back safely.
-        db.set_setting(KEY_MASCOT_POOL_MASK, "224").unwrap();
+        db.set_setting(KEY_MASCOT_POOL_MASK, "65024").unwrap();
         db.set_setting(KEY_MASCOT_DOCK_SCALE, "not_a_float").unwrap();
         db.set_setting(KEY_MASCOT_MOTION_SPEED, "inf").unwrap();
         db.set_setting(KEY_MASCOT_ENABLED, "garbage").unwrap();
         db.set_setting(KEY_MASCOT_DOCK_SLOT, "-1").unwrap();
         db.set_setting(KEY_MASCOT_DECAY_OVERRIDE, "1.8").unwrap();
         let recovered = db.get_mascot_settings().unwrap();
-        assert_eq!(recovered.pool_mask, 0b1_1111);
+        assert_eq!(recovered.pool_mask, MASCOT_FULL_POOL_MASK);
         assert!((recovered.dock_scale - 1.0).abs() < f32::EPSILON);
         assert!((recovered.motion_speed - 1.0).abs() < f32::EPSILON);
         assert!(recovered.enabled);
-        assert_eq!(recovered.dock_slot, 1);
+        assert_eq!(recovered.dock_slot, 0);
         assert!((recovered.decay_override - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn settings_mascot_migrates_legacy_melt_drip_string() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting(KEY_MASCOT_FIXED_FORM, "melt_drip").unwrap();
+        let migrated = db.get_mascot_settings().unwrap();
+        assert_eq!(migrated.fixed_form, 0); // BasicAuto
+        assert!(migrated.melt_active);
     }
 
     #[test]

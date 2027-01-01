@@ -1,19 +1,25 @@
-//! Overlay renderer for Bông's living cloud mascot.
+//! Overlay renderer for Bông Pet's 3-layer living cloud mascot.
 //!
 //! Renders strictly onto `M3eLayer::Mascot` with tight cloud-sized click hitboxes
-//! that never intercept Playbar buttons, seekbar drags, top-bar drags, or window
-//! controls. Preserves strict 0 Hz idle repainting when paused and settled.
+//! (`mascot_hit_id(0/1)` with explicit `.default_size(...)`) that never intercept
+//! Playbar buttons, seekbar drags, top-bar drags, or window controls.
+//!
+//! Preserves strict 0 Hz idle repainting when perched and settled, defaults to the
+//! `(B) Bông` top-left badge on 100% of tabs including Vibe, and hops smoothly away
+//! from the Playbar whenever the Queue Sheet opens or intersects the Playbar slot.
 
 use egui::{Color32, Context, Pos2, Rect, Sense, pos2, vec2};
 
 use crate::ui::m3e::layers::M3eLayer;
 use crate::ui::m3e::motion::frame_animation_dt;
-use crate::ui::state::MascotSlots;
 
-use super::forms::{MascotPaintParams, paint_mascot_form, paint_shatter_swap};
+use super::forms::{
+    MascotPaintParams, SPRITE_CLOUD_BOTTOM_V, paint_mascot_3layer, paint_shatter_swap_3layer,
+};
 use super::motion::MascotMotion;
-use super::sdf;
-use super::state::{MascotEngine, MascotFrameContext, MascotLifecycle};
+use super::state::{
+    MascotAnchorKind, MascotAnchors, MascotEngine, MascotFrameContext, MascotLifecycle,
+};
 
 /// Resolved theme tokens used when painting the floating mascot overlay.
 #[derive(Debug, Clone, Copy)]
@@ -38,19 +44,81 @@ impl MascotRenderTheme {
     }
 }
 
-/// Steps and paints the mascot overlay onto `M3eLayer::Mascot`.
+/// Computes `(perch_center, sprite_size)` for a specific shell anchor.
+pub fn resolve_anchor_pose(
+    anchor: MascotAnchorKind,
+    anchors: &MascotAnchors,
+    screen_rect: Rect,
+    dock_scale: f32,
+) -> (Pos2, f32) {
+    let scale = dock_scale.clamp(0.75, 1.35);
+    let perch_size = (54.0 * scale).clamp(40.0, 68.0);
+    let compact_size = (46.0 * scale).clamp(36.0, 58.0);
+    let bottom_offset = (SPRITE_CLOUD_BOTTOM_V - 0.5) * perch_size;
+
+    let clamp_to_screen = |p: Pos2, sz: f32| -> Pos2 {
+        let half = sz * 0.45;
+        pos2(
+            p.x.clamp(screen_rect.left() + half, (screen_rect.right() - half).max(screen_rect.left() + half)),
+            p.y.clamp(screen_rect.top() + half * 0.6, (screen_rect.bottom() - half).max(screen_rect.top() + half)),
+        )
+    };
+
+    match anchor {
+        MascotAnchorKind::TopLeftBadge => {
+            if let Some(slot) = anchors.top_left_badge.filter(|r| r.width() >= 12.0 && r.height() >= 12.0) {
+                // Visually center the cloud body (v in 0.27..0.83 -> midpoint 0.55) inside the top bar slot.
+                let center = pos2(slot.center().x, slot.center().y - perch_size * 0.04);
+                (clamp_to_screen(center, perch_size), perch_size)
+            } else {
+                let fallback = pos2(screen_rect.left() + 132.0, screen_rect.top() + 26.0);
+                (clamp_to_screen(fallback, perch_size), perch_size)
+            }
+        }
+        MascotAnchorKind::Playbar => {
+            if let Some(slot) = anchors.above_playbar.filter(|r| r.width() >= 24.0 && r.height() >= 12.0) {
+                // Perch flush on the Playbar rim with bottom cloud edge aligned to `slot.bottom()`.
+                let center = pos2(slot.center().x, slot.bottom() - bottom_offset + 1.0);
+                (clamp_to_screen(center, perch_size), perch_size)
+            } else {
+                resolve_anchor_pose(MascotAnchorKind::TopLeftBadge, anchors, screen_rect, scale)
+            }
+        }
+        MascotAnchorKind::SearchBar => {
+            if let Some(slot) = anchors.search_bar.filter(|r| r.width() >= 40.0 && r.height() >= 20.0) {
+                let center = pos2(slot.right() - compact_size * 0.42, slot.center().y - compact_size * 0.04);
+                (clamp_to_screen(center, compact_size), compact_size)
+            } else {
+                resolve_anchor_pose(MascotAnchorKind::TopLeftBadge, anchors, screen_rect, scale)
+            }
+        }
+        MascotAnchorKind::VibePlayerCard => {
+            if let Some(card) = anchors.vibe_player_card.filter(|r| r.width() >= 80.0 && r.height() >= 60.0) {
+                let center = pos2(
+                    card.right() - perch_size * 0.72,
+                    card.top() - bottom_offset + 6.0,
+                );
+                (clamp_to_screen(center, perch_size), perch_size)
+            } else {
+                resolve_anchor_pose(MascotAnchorKind::TopLeftBadge, anchors, screen_rect, scale)
+            }
+        }
+    }
+}
+
+/// Steps and paints the 3-layer mascot overlay onto `M3eLayer::Mascot`.
 ///
-/// Returns `true` only when the mascot still needs another animation frame; returns
-/// `false` immediately with zero painter calls when disabled, hidden, or settled.
+/// Returns `true` ONLY while a short transient animation or unsettled spring is active;
+/// returns `false` immediately when disabled, hidden, or settled (**0 Hz idle GPU**).
 pub fn render_mascot_overlay(
     ctx: &Context,
     mascot: &mut MascotEngine,
-    slots: MascotSlots,
+    anchors: MascotAnchors,
     theme: MascotRenderTheme,
     is_playing: bool,
     window_hidden: bool,
-    track_progress: f32,
 ) -> bool {
+    mascot.last_anchors = anchors;
     if !mascot.settings.enabled || window_hidden {
         return false;
     }
@@ -68,43 +136,15 @@ pub fn render_mascot_overlay(
     let screen_rect = ctx.screen_rect();
     let dock_scale = mascot.settings.dock_scale.clamp(0.75, 1.35);
 
-    let (bmin, bmax) = sdf::cloud_bounds_normalized();
-    let aspect_h = ((bmax.y - bmin.y) * 0.5).max(0.5);
+    // Sync active anchor with live shell anchors & Queue Sheet exclusion before stepping.
+    mascot.sync_anchors(&anchors);
 
-    let top_left_target = if mascot.settings.dock_slot.includes_top_left() {
-        slots.top_left_rect.filter(|r| r.width() > 8.0 && r.height() > 8.0)
-    } else {
-        None
-    };
-    let above_bar_target = if mascot.settings.dock_slot.includes_above_playbar() {
-        slots.above_player_rect.filter(|r| r.width() > 24.0 && r.height() > 16.0)
-    } else {
-        None
-    };
+    let (active_pose_center, active_pose_size) =
+        resolve_anchor_pose(mascot.active_anchor, &anchors, screen_rect, dock_scale);
 
-    let primary_anchor = above_bar_target
-        .map(|slot| {
-            let w = (40.0 * dock_scale).clamp(28.0, 54.0);
-            let half_w = w * 0.5;
-            let half_h = half_w * aspect_h;
-            (
-                pos2(slot.center().x, slot.bottom() - half_h - 1.0),
-                w,
-            )
-        })
-        .or_else(|| {
-            top_left_target.map(|slot| {
-                let w = (34.0 * dock_scale).clamp(26.0, 46.0);
-                (slot.center(), w)
-            })
-        })
-        .unwrap_or_else(|| {
-            let w = (40.0 * dock_scale).clamp(28.0, 54.0);
-            (pos2(screen_rect.right() - 80.0, screen_rect.bottom() - 100.0), w)
-        });
-
+    let reference_pos = mascot.last_perch_pos.unwrap_or(active_pose_center);
     let pointer_offset = pointer_pos.map(|pos| {
-        let delta = pos - primary_anchor.0;
+        let delta = pos - reference_pos;
         vec2(
             (delta.x / 180.0).clamp(-1.0, 1.0),
             (delta.y / 140.0).clamp(-1.0, 1.0),
@@ -114,8 +154,8 @@ pub fn render_mascot_overlay(
     let needs_repaint = mascot.step(MascotFrameContext {
         is_playing,
         window_hidden,
-        track_progress,
         pointer_offset,
+        hour,
         dt,
     });
 
@@ -123,110 +163,160 @@ pub fn render_mascot_overlay(
     let paint_params = MascotPaintParams {
         squash_x: mascot.motion.squash_x.value,
         squash_y: mascot.motion.squash_y.value,
-        phase: mascot.motion.bob_phase,
+        celestial_offset: vec2(
+            mascot.motion.celestial_x.value,
+            mascot.motion.celestial_y.value,
+        ),
         eye_expression: mascot.eye_expression,
-        blink_openness: mascot.blink_openness(),
         gaze: mascot.motion.gaze,
         dizzy_angle: mascot.motion.dizzy_angle,
+        partial_decay_active: mascot.settings.partial_decay_active,
         decay_progress: mascot.decay_progress,
-        hour,
+        full_matrix_active: mascot.settings.full_matrix_active,
+        melt_t: mascot.melt_t,
+        glitch_phase: mascot.motion.glitch_phase,
         accent: theme.accent,
         is_light: theme.is_light,
         ppp,
     };
 
-    let bob_y = if is_playing {
-        mascot.motion.bob_phase.sin() * 2.2
-    } else {
-        0.0
-    };
     let hop_y = mascot.motion.hop_y.value;
 
+    // 1) Intro hop: center-screen (~88px) -> TopLeft `(B) Bông` badge (~54px), works on Vibe too.
     if let MascotLifecycle::IntroHop { progress } = mascot.lifecycle {
-        let (pos, diameter) = MascotMotion::eval_intro_pose(
+        let (badge_center, badge_size) =
+            resolve_anchor_pose(MascotAnchorKind::TopLeftBadge, &anchors, screen_rect, dock_scale);
+        let (pos, size) = MascotMotion::eval_intro_pose(
             progress,
             screen_rect.center(),
-            primary_anchor.0,
-            primary_anchor.1,
+            badge_center,
+            badge_size,
         );
-        paint_mascot_form(&painter, pos, diameter * 0.5, mascot.active_form, &paint_params);
+        mascot.last_perch_pos = Some(pos);
+        paint_mascot_3layer(
+            ctx,
+            &painter,
+            pos,
+            size,
+            mascot.active_base_form,
+            &paint_params,
+            1.0,
+        );
         return needs_repaint;
     }
 
-    let patrol_t = (mascot.motion.patrol_norm + 1.0) * 0.5;
-    let mut draw_slot = |tag: u8, center: Pos2, width: f32, slot: Rect| {
-        let radius = width * 0.5;
-        let half_h = radius * aspect_h;
-        match mascot.lifecycle {
-            MascotLifecycle::ShatterSwap {
-                progress,
-                outgoing,
-                incoming,
-                dir,
-            } => {
-                paint_shatter_swap(
-                    &painter,
-                    center,
-                    radius,
-                    outgoing,
-                    incoming,
-                    progress,
-                    dir,
-                    &paint_params,
-                );
-            }
-            _ => {
-                paint_mascot_form(&painter, center, radius, mascot.active_form, &paint_params);
+    // 2) Context-aware parabolic hop (with optional Ekko afterimage ghosts).
+    if let MascotLifecycle::AnchorHop {
+        progress,
+        from,
+        to_anchor,
+        ekko_dash,
+    } = mascot.lifecycle
+    {
+        let (to_center, to_size) = resolve_anchor_pose(to_anchor, &anchors, screen_rect, dock_scale);
+        let pos = MascotMotion::eval_hop_arc(progress, from, to_center) + vec2(0.0, hop_y * 0.25);
+        mascot.last_perch_pos = Some(pos);
+
+        if ekko_dash {
+            for (lag, alpha) in [(0.14_f32, 0.16_f32), (0.07_f32, 0.28_f32)] {
+                let ghost_t = (progress - lag).clamp(0.0, 1.0);
+                if ghost_t > 0.01 {
+                    let ghost_pos = MascotMotion::eval_hop_arc(ghost_t, from, to_center);
+                    paint_mascot_3layer(
+                        ctx,
+                        &painter,
+                        ghost_pos,
+                        to_size,
+                        mascot.active_base_form,
+                        &paint_params,
+                        alpha,
+                    );
+                }
             }
         }
 
-        let hit_rect = Rect::from_center_size(
-            center,
-            vec2(width + 4.0, half_h * 2.0 + 2.0),
-        )
-        .intersect(slot)
-        .intersect(screen_rect);
-
-        if hit_rect.width() > 6.0 && hit_rect.height() > 6.0 {
-            let area_id = crate::ui::m3e::layers::mascot_hit_id(tag);
-            M3eLayer::Mascot
-                .area_with(area_id)
-                .fixed_pos(hit_rect.min)
-                .default_size(hit_rect.size())
-                .movable(false)
-                .fade_in(false)
-                .constrain(false)
-                .show(ctx, |ui| {
-                    ui.set_min_size(hit_rect.size());
-                    ui.set_max_size(hit_rect.size());
-                    let (rect, resp) = ui.allocate_exact_size(hit_rect.size(), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() && !is_dragging {
-                        mascot.on_clicked(now_secs);
-                        ui.ctx().request_repaint();
-                    }
-                    let _ = rect;
-                });
-        }
-    };
-
-    if let Some(slot) = top_left_target {
-        let w = (34.0 * dock_scale).clamp(26.0, 46.0);
-        let center = pos2(slot.center().x, slot.center().y + bob_y * 0.55 + hop_y * 0.4);
-        draw_slot(0, center, w, slot);
+        paint_mascot_3layer(
+            ctx,
+            &painter,
+            pos,
+            to_size,
+            mascot.active_base_form,
+            &paint_params,
+            1.0,
+        );
+        return needs_repaint;
     }
 
-    if let Some(slot) = above_bar_target {
-        let w = (40.0 * dock_scale).clamp(28.0, 54.0);
-        let half_w = w * 0.5;
-        let half_h = half_w * aspect_h;
-        let min_x = (slot.left() + half_w + 6.0).min(slot.center().x);
-        let max_x = (slot.right() - half_w - 6.0).max(slot.center().x);
-        let cx = min_x + (max_x - min_x) * patrol_t;
-        let cy = slot.bottom() - half_h - 1.0 + bob_y + hop_y;
-        draw_slot(1, pos2(cx, cy), w, slot);
+    // 3) Perched (or ShatterSwap at perch).
+    let center = pos2(active_pose_center.x, active_pose_center.y + hop_y);
+    mascot.last_perch_pos = Some(active_pose_center);
+
+    match mascot.lifecycle {
+        MascotLifecycle::ShatterSwap {
+            progress,
+            outgoing,
+            incoming,
+            dir,
+        } => {
+            paint_shatter_swap_3layer(
+                ctx,
+                &painter,
+                center,
+                active_pose_size,
+                outgoing,
+                incoming,
+                progress,
+                dir,
+                &paint_params,
+            );
+        }
+        _ => {
+            paint_mascot_3layer(
+                ctx,
+                &painter,
+                center,
+                active_pose_size,
+                mascot.active_base_form,
+                &paint_params,
+                1.0,
+            );
+        }
+    }
+
+    // Tight cloud-sized click hitbox using `mascot_hit_id(0/1)` with explicit `.default_size(...)`.
+    let hit_tag: u8 = if mascot.active_anchor == MascotAnchorKind::Playbar {
+        1
+    } else {
+        0
+    };
+    let hit_center = pos2(center.x, center.y + active_pose_size * 0.05);
+    let hit_rect = Rect::from_center_size(
+        hit_center,
+        vec2(active_pose_size * 0.86, active_pose_size * 0.64),
+    )
+    .intersect(screen_rect);
+
+    if hit_rect.width() > 6.0 && hit_rect.height() > 6.0 {
+        let area_id = crate::ui::m3e::layers::mascot_hit_id(hit_tag);
+        M3eLayer::Mascot
+            .area_with(area_id)
+            .fixed_pos(hit_rect.min)
+            .default_size(hit_rect.size())
+            .movable(false)
+            .fade_in(false)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(hit_rect.size());
+                ui.set_max_size(hit_rect.size());
+                let (_rect, resp) = ui.allocate_exact_size(hit_rect.size(), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() && !is_dragging {
+                    mascot.on_clicked(now_secs);
+                    ui.ctx().request_repaint();
+                }
+            });
     }
 
     needs_repaint

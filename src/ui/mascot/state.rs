@@ -1,20 +1,22 @@
-//! State machine, settings model, and deterministic animation clock for the living cloud mascot.
+//! State machine, 2-group 9-form model, orthogonal code effects, context-aware
+//! perch anchors, and strict 0 Hz idle settle behavior for Bông Pet.
 
 use bong::db::MascotDbSettings;
+use egui::{Pos2, Rect};
 
 use crate::ui::i18n::{AppLanguage, tr};
 
 use super::motion::MascotMotion;
+use super::sprites::MascotSpriteId;
 
 const DEFAULT_PRNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-const FULL_POOL_MASK: u8 = 0b1_1111;
-const INTRO_DURATION_SECS: f32 = 1.15;
+const FULL_POOL_MASK: u16 = 0x01FF; // 9 base forms
+const INTRO_DURATION_SECS: f32 = 1.05;
 const SWAP_DURATION_SECS: f32 = 0.48;
-const BLINK_DURATION_SECS: f32 = 0.16;
-const BLINK_MIN_SECS: f32 = 3.0;
-const BLINK_MAX_SECS: f32 = 6.0;
+const HOP_DURATION_SECS: f32 = 0.52;
+const EKKO_DASH_DURATION_SECS: f32 = 0.34;
+const MELT_ANIM_DURATION_SECS: f32 = 0.80;
 const MULTI_CLICK_WINDOW_SECS: f64 = 1.5;
-const DECAY_AUTO_RATE_PER_SEC: f32 = 0.04;
 
 /// Deterministic xorshift64 PRNG (avoids pulling in the `rand` crate).
 pub fn next_random_u64(state: &mut u64) -> u64 {
@@ -30,110 +32,400 @@ pub fn next_random_u64(state: &mut u64) -> u64 {
     x
 }
 
-/// Five visual forms of the living cloud mascot.
+/// The 9 concrete cloud body forms across 2 groups (4 Basic + 5 Material).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum MascotBaseForm {
+    // Group 1 — Basic (with Layer 0 separated floating celestial orb)
+    BasicMorning = 0,
+    #[default]
+    BasicNoon = 1,
+    BasicEvening = 2,
+    BasicNight = 3,
+    // Group 2 — Material (5 textured 3D cloud bodies)
+    SpiritCore = 4,
+    Fluffy = 5,
+    QuicksandGlow = 6,
+    Frosted = 7,
+    Titanium = 8,
+}
+
+impl MascotBaseForm {
+    pub const ALL: [Self; 9] = [
+        Self::BasicMorning,
+        Self::BasicNoon,
+        Self::BasicEvening,
+        Self::BasicNight,
+        Self::SpiritCore,
+        Self::Fluffy,
+        Self::QuicksandGlow,
+        Self::Frosted,
+        Self::Titanium,
+    ];
+
+    pub const BASIC_ALL: [Self; 4] = [
+        Self::BasicMorning,
+        Self::BasicNoon,
+        Self::BasicEvening,
+        Self::BasicNight,
+    ];
+
+    pub const MATERIAL_ALL: [Self; 5] = [
+        Self::SpiritCore,
+        Self::Fluffy,
+        Self::QuicksandGlow,
+        Self::Frosted,
+        Self::Titanium,
+    ];
+
+    /// Resolves local hour (`0..=23`) to the Basic time-of-day cloud form:
+    /// Morning `5..10`, Noon `10..16`, Evening `16..19`, Night `19..24 | 0..5`.
+    #[inline]
+    pub const fn resolve_basic_for_hour(hour: u8) -> Self {
+        match hour {
+            5..10 => Self::BasicMorning,
+            10..16 => Self::BasicNoon,
+            16..19 => Self::BasicEvening,
+            _ => Self::BasicNight,
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    #[inline]
+    pub const fn is_basic(self) -> bool {
+        matches!(
+            self,
+            Self::BasicMorning | Self::BasicNoon | Self::BasicEvening | Self::BasicNight
+        )
+    }
+
+    /// Returns `true` for dark cloud bodies requiring luminous pale eye ink.
+    #[inline]
+    pub const fn is_dark_body(self) -> bool {
+        matches!(self, Self::BasicNight | Self::SpiritCore | Self::Titanium)
+    }
+
+    #[inline]
+    pub const fn sprite_id(self) -> MascotSpriteId {
+        match self {
+            Self::BasicMorning => MascotSpriteId::BasicMorning,
+            Self::BasicNoon => MascotSpriteId::BasicNoon,
+            Self::BasicEvening => MascotSpriteId::BasicEvening,
+            Self::BasicNight => MascotSpriteId::BasicNight,
+            Self::SpiritCore => MascotSpriteId::SpiritCore,
+            Self::Fluffy => MascotSpriteId::Fluffy,
+            Self::QuicksandGlow => MascotSpriteId::QuicksandGlow,
+            Self::Frosted => MascotSpriteId::Frosted,
+            Self::Titanium => MascotSpriteId::Titanium,
+        }
+    }
+
+    #[inline]
+    pub const fn celestial_sprite_id(self) -> Option<MascotSpriteId> {
+        match self {
+            Self::BasicMorning => Some(MascotSpriteId::CelestialMorning),
+            Self::BasicNoon => Some(MascotSpriteId::CelestialNoon),
+            Self::BasicEvening => Some(MascotSpriteId::CelestialEvening),
+            Self::BasicNight => Some(MascotSpriteId::CelestialNight),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn to_form_choice(self) -> MascotForm {
+        match self {
+            Self::BasicMorning => MascotForm::BasicMorning,
+            Self::BasicNoon => MascotForm::BasicNoon,
+            Self::BasicEvening => MascotForm::BasicEvening,
+            Self::BasicNight => MascotForm::BasicNight,
+            Self::SpiritCore => MascotForm::SpiritCore,
+            Self::Fluffy => MascotForm::Fluffy,
+            Self::QuicksandGlow => MascotForm::QuicksandGlow,
+            Self::Frosted => MascotForm::Frosted,
+            Self::Titanium => MascotForm::Titanium,
+        }
+    }
+
+    pub fn label(self, lang: AppLanguage) -> &'static str {
+        match self {
+            Self::BasicMorning => tr(lang, "Bình minh", "Morning"),
+            Self::BasicNoon => tr(lang, "Ban trưa", "Noon"),
+            Self::BasicEvening => tr(lang, "Hoàng hôn", "Evening"),
+            Self::BasicNight => tr(lang, "Ban đêm", "Night"),
+            Self::SpiritCore => tr(lang, "Lõi tinh linh", "Spirit Core"),
+            Self::Fluffy => tr(lang, "Bông xốp", "Fluffy"),
+            Self::QuicksandGlow => tr(lang, "Cát ánh sáng", "Quicksand Glow"),
+            Self::Frosted => tr(lang, "Băng mờ", "Frosted"),
+            Self::Titanium => tr(lang, "Titan", "Titanium"),
+        }
+    }
+}
+
+/// User-selectable form choice (Group 1: `BasicAuto` + 4 time overrides; Group 2: 5 Material forms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
 pub enum MascotForm {
     #[default]
-    Basic,
-    SpiritCore,
-    Fluffy,
-    PartialDecay,
-    FullMatrix,
+    BasicAuto = 0,
+    BasicMorning = 1,
+    BasicNoon = 2,
+    BasicEvening = 3,
+    BasicNight = 4,
+    SpiritCore = 5,
+    Fluffy = 6,
+    QuicksandGlow = 7,
+    Frosted = 8,
+    Titanium = 9,
 }
 
 impl MascotForm {
-    pub const ALL: [Self; 5] = [
-        Self::Basic,
+    pub const BASIC_CHOICES: [Self; 5] = [
+        Self::BasicAuto,
+        Self::BasicMorning,
+        Self::BasicNoon,
+        Self::BasicEvening,
+        Self::BasicNight,
+    ];
+
+    pub const MATERIAL_CHOICES: [Self; 5] = [
         Self::SpiritCore,
         Self::Fluffy,
-        Self::PartialDecay,
-        Self::FullMatrix,
+        Self::QuicksandGlow,
+        Self::Frosted,
+        Self::Titanium,
     ];
 
     #[inline]
     pub const fn to_u8(self) -> u8 {
-        match self {
-            Self::Basic => 0,
-            Self::SpiritCore => 1,
-            Self::Fluffy => 2,
-            Self::PartialDecay => 3,
-            Self::FullMatrix => 4,
-        }
+        self as u8
     }
 
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            0 => Self::Basic,
-            1 => Self::SpiritCore,
-            2 => Self::Fluffy,
-            3 => Self::PartialDecay,
-            4 => Self::FullMatrix,
-            _ => Self::Basic,
+            0 => Self::BasicAuto,
+            1 => Self::BasicMorning,
+            2 => Self::BasicNoon,
+            3 => Self::BasicEvening,
+            4 => Self::BasicNight,
+            5 => Self::SpiritCore,
+            6 => Self::Fluffy,
+            7 => Self::QuicksandGlow,
+            8 => Self::Frosted,
+            9 => Self::Titanium,
+            _ => Self::BasicAuto,
         }
     }
 
     #[inline]
-    pub const fn bit(self) -> u8 {
-        1u8 << self.to_u8()
+    pub const fn resolve(self, hour: u8) -> MascotBaseForm {
+        match self {
+            Self::BasicAuto => MascotBaseForm::resolve_basic_for_hour(hour),
+            Self::BasicMorning => MascotBaseForm::BasicMorning,
+            Self::BasicNoon => MascotBaseForm::BasicNoon,
+            Self::BasicEvening => MascotBaseForm::BasicEvening,
+            Self::BasicNight => MascotBaseForm::BasicNight,
+            Self::SpiritCore => MascotBaseForm::SpiritCore,
+            Self::Fluffy => MascotBaseForm::Fluffy,
+            Self::QuicksandGlow => MascotBaseForm::QuicksandGlow,
+            Self::Frosted => MascotBaseForm::Frosted,
+            Self::Titanium => MascotBaseForm::Titanium,
+        }
     }
 
     pub fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::Basic => tr(lang, "Cơ bản", "Basic"),
-            Self::SpiritCore => tr(lang, "Lõi tinh linh", "Spirit Core"),
-            Self::Fluffy => tr(lang, "Bông xốp", "Fluffy"),
-            Self::PartialDecay => tr(lang, "Phân rã dần", "Partial Decay"),
-            Self::FullMatrix => tr(lang, "Ma trận pixel", "Full Matrix"),
+            Self::BasicAuto => tr(lang, "Tự động (Giờ)", "Auto (Time)"),
+            Self::BasicMorning => MascotBaseForm::BasicMorning.label(lang),
+            Self::BasicNoon => MascotBaseForm::BasicNoon.label(lang),
+            Self::BasicEvening => MascotBaseForm::BasicEvening.label(lang),
+            Self::BasicNight => MascotBaseForm::BasicNight.label(lang),
+            Self::SpiritCore => MascotBaseForm::SpiritCore.label(lang),
+            Self::Fluffy => MascotBaseForm::Fluffy.label(lang),
+            Self::QuicksandGlow => MascotBaseForm::QuicksandGlow.label(lang),
+            Self::Frosted => MascotBaseForm::Frosted.label(lang),
+            Self::Titanium => MascotBaseForm::Titanium.label(lang),
         }
     }
 }
 
-/// Dock slot placement for the mascot inside the app shell.
+/// Available perch anchor targets inside the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MascotAnchorKind {
+    /// Primary default perch next to/on the `(B) Bông` top-left logo badge (always available).
+    #[default]
+    TopLeftBadge,
+    /// Floating Playbar rim (strictly excluded while Queue Sheet is open or intersecting).
+    Playbar,
+    /// Top bar Search pill edge.
+    SearchBar,
+    /// Vibe tab Bento Player card rim.
+    VibePlayerCard,
+}
+
+/// Shell-reported anchor rectangles and exclusion metadata for context-aware perching.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MascotAnchors {
+    pub top_left_badge: Option<Rect>,
+    pub above_playbar: Option<Rect>,
+    pub search_bar: Option<Rect>,
+    pub vibe_player_card: Option<Rect>,
+    pub queue_sheet_exclusion: Option<Rect>,
+    pub queue_open: bool,
+}
+
+impl From<crate::ui::state::MascotSlots> for MascotAnchors {
+    fn from(slots: crate::ui::state::MascotSlots) -> Self {
+        Self {
+            top_left_badge: slots.top_left_rect,
+            above_playbar: slots.above_player_rect,
+            ..Self::default()
+        }
+    }
+}
+
+impl MascotAnchors {
+    #[inline]
+    fn valid_rect(r: Option<Rect>, min_w: f32, min_h: f32) -> Option<Rect> {
+        r.filter(|rect| rect.width() >= min_w && rect.height() >= min_h)
+    }
+
+    #[inline]
+    pub fn top_left_available(&self) -> bool {
+        Self::valid_rect(self.top_left_badge, 12.0, 12.0).is_some()
+    }
+
+    #[inline]
+    pub fn playbar_intersects_queue(&self) -> bool {
+        match (
+            Self::valid_rect(self.above_playbar, 24.0, 12.0),
+            self.queue_sheet_exclusion,
+        ) {
+            (Some(bar), Some(q)) if q.is_positive() => bar.intersects(q),
+            _ => false,
+        }
+    }
+
+    /// Playbar is strictly unavailable whenever `queue_open` or the Playbar slot intersects Queue Sheet.
+    #[inline]
+    pub fn playbar_available(&self) -> bool {
+        !self.queue_open
+            && Self::valid_rect(self.above_playbar, 24.0, 12.0).is_some()
+            && !self.playbar_intersects_queue()
+    }
+
+    #[inline]
+    pub fn search_available(&self) -> bool {
+        Self::valid_rect(self.search_bar, 40.0, 20.0).is_some()
+    }
+
+    #[inline]
+    pub fn vibe_card_available(&self) -> bool {
+        Self::valid_rect(self.vibe_player_card, 80.0, 60.0).is_some()
+    }
+
+    pub fn is_available(&self, anchor: MascotAnchorKind) -> bool {
+        match anchor {
+            MascotAnchorKind::TopLeftBadge => self.top_left_available(),
+            MascotAnchorKind::Playbar => self.playbar_available(),
+            MascotAnchorKind::SearchBar => self.search_available(),
+            MascotAnchorKind::VibePlayerCard => self.vibe_card_available(),
+        }
+    }
+
+    /// Lists all currently valid perch anchors in priority order (`TopLeftBadge` first).
+    pub fn available_list(&self) -> ([MascotAnchorKind; 4], usize) {
+        let mut list = [MascotAnchorKind::TopLeftBadge; 4];
+        let mut len = 0usize;
+        for kind in [
+            MascotAnchorKind::TopLeftBadge,
+            MascotAnchorKind::Playbar,
+            MascotAnchorKind::SearchBar,
+            MascotAnchorKind::VibePlayerCard,
+        ] {
+            if self.is_available(kind) {
+                list[len] = kind;
+                len += 1;
+            }
+        }
+        (list, len)
+    }
+
+    /// Resolves the target anchor given `slot` preference and `current` anchor.
+    /// Defaults to `TopLeftBadge` whenever `above_playbar` is `None` (e.g. Vibe tab Intro)
+    /// or when Queue Sheet is open.
+    pub fn select_anchor(
+        &self,
+        slot: MascotSlot,
+        current: MascotAnchorKind,
+    ) -> MascotAnchorKind {
+        match slot {
+            MascotSlot::TopLeft => MascotAnchorKind::TopLeftBadge,
+            MascotSlot::Playbar => {
+                if self.playbar_available() {
+                    MascotAnchorKind::Playbar
+                } else {
+                    MascotAnchorKind::TopLeftBadge
+                }
+            }
+            MascotSlot::Auto => {
+                if self.is_available(current) {
+                    current
+                } else {
+                    MascotAnchorKind::TopLeftBadge
+                }
+            }
+        }
+    }
+}
+
+/// Dock perch mode configured by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MascotSlot {
-    TopLeft,
+    /// Context-aware perch: defaults to `(B) Bông` badge and hops across valid anchors.
     #[default]
-    AbovePlaybar,
-    Both,
+    Auto,
+    /// Pinned to the `(B) Bông` top-left logo badge.
+    TopLeft,
+    /// Prefers Playbar when available (automatically hops to `(B) Bông` when Queue opens or on Vibe).
+    Playbar,
 }
 
 impl MascotSlot {
-    pub const ALL: [Self; 3] = [Self::TopLeft, Self::AbovePlaybar, Self::Both];
-
-    #[inline]
-    pub const fn includes_top_left(self) -> bool {
-        matches!(self, Self::TopLeft | Self::Both)
-    }
-
-    #[inline]
-    pub const fn includes_above_playbar(self) -> bool {
-        matches!(self, Self::AbovePlaybar | Self::Both)
-    }
+    pub const ALL: [Self; 3] = [Self::Auto, Self::TopLeft, Self::Playbar];
 
     #[inline]
     pub const fn to_u8(self) -> u8 {
         match self {
-            Self::TopLeft => 0,
-            Self::AbovePlaybar => 1,
-            Self::Both => 2,
+            Self::Auto => 0,
+            Self::TopLeft => 1,
+            Self::Playbar => 2,
         }
     }
 
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            0 => Self::TopLeft,
-            2 => Self::Both,
-            _ => Self::AbovePlaybar,
+            1 => Self::TopLeft,
+            2 => Self::Playbar,
+            _ => Self::Auto,
         }
     }
 
     pub fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::TopLeft => tr(lang, "Góc trên trái", "Top left"),
-            Self::AbovePlaybar => tr(lang, "Trên thanh phát", "Above playbar"),
-            Self::Both => tr(lang, "Cả hai vị trí", "Both slots"),
+            Self::Auto => tr(lang, "Tự do (Nhảy neo)", "Context Roam"),
+            Self::TopLeft => tr(lang, "Logo (B) Bông", "(B) Bông Badge"),
+            Self::Playbar => tr(lang, "Thanh phát nhạc", "Playbar"),
         }
     }
 }
@@ -166,7 +458,7 @@ impl MascotFormMode {
     pub fn label(self, lang: AppLanguage) -> &'static str {
         match self {
             Self::Fixed => tr(lang, "Cố định", "Fixed"),
-            Self::PoolRandom => tr(lang, "Ngẫu nhiên từ nhóm", "Pool random"),
+            Self::PoolRandom => tr(lang, "Ngẫu nhiên từ nhóm", "Pool Random"),
         }
     }
 }
@@ -227,11 +519,14 @@ pub struct MascotSettings {
     pub dock_slot: MascotSlot,
     pub form_mode: MascotFormMode,
     pub fixed_form: MascotForm,
-    pub pool_mask: u8,
+    pub pool_mask: u16,
     pub swap_interval: SwapInterval,
     pub decay_override: f32,
     pub dock_scale: f32,
     pub motion_speed: f32,
+    pub partial_decay_active: bool,
+    pub full_matrix_active: bool,
+    pub melt_active: bool,
 }
 
 impl Default for MascotSettings {
@@ -254,6 +549,9 @@ impl From<MascotDbSettings> for MascotSettings {
             decay_override: db.decay_override,
             dock_scale: db.dock_scale,
             motion_speed: db.motion_speed,
+            partial_decay_active: db.partial_decay_active,
+            full_matrix_active: db.full_matrix_active,
+            melt_active: db.melt_active,
         }
     }
 }
@@ -271,6 +569,9 @@ impl From<MascotSettings> for MascotDbSettings {
             decay_override: s.decay_override,
             dock_scale: s.dock_scale,
             motion_speed: s.motion_speed,
+            partial_decay_active: s.partial_decay_active,
+            full_matrix_active: s.full_matrix_active,
+            melt_active: s.melt_active,
         }
         .sanitize()
     }
@@ -278,18 +579,18 @@ impl From<MascotSettings> for MascotDbSettings {
 
 impl MascotSettings {
     #[inline]
-    pub const fn effective_pool_mask(self) -> u8 {
+    pub const fn effective_pool_mask(self) -> u16 {
         let masked = self.pool_mask & FULL_POOL_MASK;
         if masked == 0 { FULL_POOL_MASK } else { masked }
     }
 
     #[inline]
-    pub const fn pool_contains(self, form: MascotForm) -> bool {
+    pub const fn pool_contains(self, form: MascotBaseForm) -> bool {
         (self.effective_pool_mask() & form.bit()) != 0
     }
 
     /// Toggles `form` inside the random pool while keeping at least one form enabled.
-    pub fn toggle_pool_form(&mut self, form: MascotForm) -> bool {
+    pub fn toggle_pool_form(&mut self, form: MascotBaseForm) -> bool {
         let mask = self.effective_pool_mask();
         let bit = form.bit();
         if (mask & bit) != 0 {
@@ -308,21 +609,27 @@ impl MascotSettings {
 /// Active lifecycle animation phase of the mascot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MascotLifecycle {
-    IntroHop {
+    /// Startup hop from center-screen (`~88px`) to the `(B) Bông` badge perch (`~54px`).
+    IntroHop { progress: f32 },
+    /// Static 0 Hz perch (only wakes during transient bounces, celestial glides, or melt transitions).
+    Perched,
+    /// Parabolic hop arc between two shell anchors (with optional Ekko afterimage dash).
+    AnchorHop {
         progress: f32,
+        from: Pos2,
+        to_anchor: MascotAnchorKind,
+        ekko_dash: bool,
     },
-    PlayingBob,
-    IdleResting,
-    ProgressiveDecay,
+    /// Directional UV-shard transition between two base cloud forms.
     ShatterSwap {
         progress: f32,
-        outgoing: MascotForm,
-        incoming: MascotForm,
+        outgoing: MascotBaseForm,
+        incoming: MascotBaseForm,
         dir: f32,
     },
 }
 
-/// Current eye expression rendered on the mascot face.
+/// Current eye expression rendered directly onto Layer 2 (zero dark visor box).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EyeExpression {
     Normal,
@@ -332,32 +639,48 @@ pub enum EyeExpression {
     Sleepy,
 }
 
-/// Per-frame external context supplied to `MascotEngine::step`.
-#[derive(Debug, Clone, Copy, Default)]
+/// Per-frame external context supplied to [`MascotEngine::step`].
+#[derive(Debug, Clone, Copy)]
 pub struct MascotFrameContext {
     pub is_playing: bool,
     pub window_hidden: bool,
-    pub track_progress: f32,
     pub pointer_offset: Option<egui::Vec2>,
+    pub hour: u8,
     pub dt: f32,
+}
+
+impl Default for MascotFrameContext {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            window_hidden: false,
+            pointer_offset: None,
+            hour: 12,
+            dt: 0.0,
+        }
+    }
 }
 
 /// Stateful mascot simulation engine with strict 0 Hz idle settle behavior.
 #[derive(Debug, Clone)]
 pub struct MascotEngine {
     pub settings: MascotSettings,
-    pub active_form: MascotForm,
+    pub active_base_form: MascotBaseForm,
+    pub active_anchor: MascotAnchorKind,
+    pub last_perch_pos: Option<Pos2>,
+    pub last_anchors: MascotAnchors,
     pub lifecycle: MascotLifecycle,
     pub eye_expression: EyeExpression,
     pub decay_progress: f32,
-    pub decay_manual_override: bool,
+    pub melt_t: f32,
+    melt_recovering: bool,
     pub motion: MascotMotion,
     pub settings_dirty: bool,
     tracks_since_swap: u32,
+    tracks_since_hop: u32,
+    pending_context_hop: bool,
     recent_clicks: Vec<f64>,
     prng_state: u64,
-    blink_timer: f32,
-    blink_phase: f32,
     swap_dir_sign: f32,
     last_needs_repaint: bool,
 }
@@ -366,18 +689,22 @@ impl Default for MascotEngine {
     fn default() -> Self {
         Self {
             settings: MascotSettings::default(),
-            active_form: MascotForm::Basic,
-            lifecycle: MascotLifecycle::IdleResting,
+            active_base_form: MascotBaseForm::BasicNoon,
+            active_anchor: MascotAnchorKind::TopLeftBadge,
+            last_perch_pos: None,
+            last_anchors: MascotAnchors::default(),
+            lifecycle: MascotLifecycle::Perched,
             eye_expression: EyeExpression::Sleepy,
             decay_progress: 0.35,
-            decay_manual_override: false,
+            melt_t: 0.0,
+            melt_recovering: false,
             motion: MascotMotion::new_settled(),
             settings_dirty: false,
             tracks_since_swap: 0,
+            tracks_since_hop: 0,
+            pending_context_hop: false,
             recent_clicks: Vec::new(),
             prng_state: DEFAULT_PRNG_SEED,
-            blink_timer: 4.2,
-            blink_phase: 0.0,
             swap_dir_sign: 1.0,
             last_needs_repaint: false,
         }
@@ -388,31 +715,37 @@ impl MascotEngine {
     /// Applies database settings and optionally kicks off the startup intro hop.
     pub fn apply_db_settings(&mut self, db: MascotDbSettings, trigger_startup_intro: bool) {
         self.settings = MascotSettings::from(db);
+        let hour = bong::db::local_now().hour;
         match self.settings.form_mode {
             MascotFormMode::Fixed => {
-                self.active_form = self.settings.fixed_form;
+                self.active_base_form = self.settings.fixed_form.resolve(hour);
             }
             MascotFormMode::PoolRandom => {
-                if !self.settings.pool_contains(self.active_form) {
+                if !self.settings.pool_contains(self.active_base_form) {
                     let mask = self.settings.effective_pool_mask();
-                    if let Some(first) = MascotForm::ALL.into_iter().find(|f| (mask & f.bit()) != 0)
+                    if let Some(first) = MascotBaseForm::ALL
+                        .into_iter()
+                        .find(|f| (mask & f.bit()) != 0)
                     {
-                        self.active_form = first;
+                        self.active_base_form = first;
                     }
                 }
             }
         }
+        self.active_anchor = MascotAnchorKind::TopLeftBadge;
         self.decay_progress = self.settings.decay_override.clamp(0.0, 1.0);
-        self.decay_manual_override = false;
+        self.melt_t = if self.settings.melt_active { 1.0 } else { 0.0 };
+        self.melt_recovering = false;
+        self.motion.melt_spring.snap(self.melt_t);
         self.settings_dirty = false;
 
         if trigger_startup_intro && self.settings.enabled && self.settings.intro_enabled {
             self.trigger_intro();
         } else {
-            self.lifecycle = MascotLifecycle::IdleResting;
+            self.lifecycle = MascotLifecycle::Perched;
             self.eye_expression = EyeExpression::Sleepy;
             self.motion = MascotMotion::new_settled();
-            self.blink_phase = 0.0;
+            self.motion.melt_spring.snap(self.melt_t);
             self.last_needs_repaint = false;
         }
     }
@@ -424,37 +757,16 @@ impl MascotEngine {
         dirty
     }
 
-    /// Reports whether the previous `step` call requires another animation frame.
+    /// Reports whether the previous `step` call requires another animation frame (`false` = 0 Hz idle).
     #[inline]
     pub const fn needs_repaint(&self) -> bool {
         self.last_needs_repaint
     }
 
-    /// Returns `true` only for discrete transitions (`IntroHop`, `ShatterSwap`) or unsettled
-    /// resting reactions, keeping steady playback bob/patrol out of `has_active_animation()`.
+    /// Returns `true` only when a transient animation or unsettled spring is active.
     #[inline]
     pub const fn is_transitioning(&self) -> bool {
-        if !self.settings.enabled {
-            return false;
-        }
-        matches!(
-            self.lifecycle,
-            MascotLifecycle::IntroHop { .. } | MascotLifecycle::ShatterSwap { .. }
-        ) || (matches!(self.lifecycle, MascotLifecycle::IdleResting) && self.last_needs_repaint)
-    }
-
-    /// Eye openness scalar in `[0.0, 1.0]` (`1.0` open, `0.0` closed at blink midpoint).
-    #[inline]
-    pub const fn blink_openness(&self) -> f32 {
-        if self.blink_phase <= 0.0 || self.blink_phase >= 1.0 {
-            return 1.0;
-        }
-        let tri = if self.blink_phase < 0.5 {
-            1.0 - 2.0 * self.blink_phase
-        } else {
-            2.0 * self.blink_phase - 1.0
-        };
-        tri * tri
+        self.settings.enabled && self.last_needs_repaint
     }
 
     /// Enables or disables the mascot, settling immediately at 0 Hz when turned off.
@@ -462,10 +774,10 @@ impl MascotEngine {
         self.settings.enabled = enabled;
         self.settings_dirty = true;
         if !enabled {
-            self.lifecycle = MascotLifecycle::IdleResting;
+            self.lifecycle = MascotLifecycle::Perched;
             self.eye_expression = EyeExpression::Sleepy;
             self.motion = MascotMotion::new_settled();
-            self.blink_phase = 0.0;
+            self.melt_recovering = false;
             self.recent_clicks.clear();
             self.last_needs_repaint = false;
         } else {
@@ -473,56 +785,58 @@ impl MascotEngine {
         }
     }
 
-    /// Starts the center-screen intro hop into the active dock slot.
+    /// Starts the center-screen (`~88px`) intro hop up to the `(B) Bông` badge (`~54px`).
     pub fn trigger_intro(&mut self) {
         if !self.settings.enabled {
             return;
         }
+        self.active_anchor = MascotAnchorKind::TopLeftBadge;
         self.lifecycle = MascotLifecycle::IntroHop { progress: 0.0 };
         self.eye_expression = EyeExpression::Normal;
-        self.blink_phase = 0.0;
         self.motion.impulse_hop(0.8);
         self.last_needs_repaint = true;
     }
 
-    /// Swaps into the `PartialDecay` form with a shatter transition.
+    /// Previews a `ShatterSwap` transition (toggling `PartialDecay` if needed).
     pub fn trigger_decay_swap(&mut self) {
         if !self.settings.enabled {
             return;
         }
-        self.start_swap(MascotForm::PartialDecay);
+        let incoming = self.pick_next_pool_form(true);
+        self.start_swap(incoming);
     }
 
-    /// Swaps to a random distinct form from the enabled pool.
+    /// Swaps to a random distinct base form from the enabled pool.
     pub fn trigger_random_form(&mut self) {
         if !self.settings.enabled {
             return;
         }
         let incoming = self.pick_next_pool_form(false);
-        if incoming != self.active_form {
+        if incoming != self.active_base_form {
             self.start_swap(incoming);
         }
     }
 
-    /// Switches settings to `Fixed` mode on `form` and transitions to it immediately.
-    pub fn set_fixed_form(&mut self, form: MascotForm) {
+    /// Switches settings to `Fixed` mode on `choice` and transitions to its resolved base form.
+    pub fn set_fixed_form(&mut self, choice: MascotForm, hour: u8) {
         self.settings.form_mode = MascotFormMode::Fixed;
-        self.settings.fixed_form = form;
+        self.settings.fixed_form = choice;
         self.settings_dirty = true;
+        let resolved = choice.resolve(hour);
         if !self.settings.enabled {
-            self.active_form = form;
-            if form == MascotForm::PartialDecay {
-                self.decay_progress = self.settings.decay_override.clamp(0.0, 1.0);
-            }
+            self.active_base_form = resolved;
             self.last_needs_repaint = false;
             return;
         }
-        if self.active_form != form {
-            self.start_swap(form);
+        if self.active_base_form != resolved {
+            self.start_swap(resolved);
+        } else {
+            self.motion.impulse_bounce(0.75);
+            self.last_needs_repaint = true;
         }
     }
 
-    /// Sets manual decay override for previewing or pinning `PartialDecay` progress.
+    /// Sets manual `PartialDecay` glitch intensity (`0.0..=1.0`).
     pub fn set_decay_override(&mut self, val: f32) {
         let clamped = if val.is_finite() {
             val.clamp(0.0, 1.0)
@@ -531,27 +845,161 @@ impl MascotEngine {
         };
         self.settings.decay_override = clamped;
         self.decay_progress = clamped;
-        self.decay_manual_override = true;
         self.settings_dirty = true;
         self.last_needs_repaint = self.settings.enabled;
     }
 
-    /// Handles track transitions for automatic `PoolRandom` swapping.
-    pub fn on_track_changed(&mut self) {
-        if !self.settings.enabled || self.settings.form_mode != MascotFormMode::PoolRandom {
-            return;
+    /// Toggles `PartialDecay` effect on top of any of the 9 base forms.
+    pub fn set_partial_decay_active(&mut self, active: bool) {
+        self.settings.partial_decay_active = active;
+        if active {
+            self.settings.full_matrix_active = false;
+            if self.settings.melt_active || self.melt_t > 0.001 {
+                self.settings.melt_active = false;
+                self.melt_recovering = true;
+                self.motion.start_melt_recovery(self.melt_t);
+            }
+            self.decay_progress = self.settings.decay_override.clamp(0.0, 1.0);
         }
-        let Some(threshold) = self.settings.swap_interval.tracks_threshold() else {
-            return;
-        };
-        self.tracks_since_swap = self.tracks_since_swap.saturating_add(1);
-        if self.tracks_since_swap >= threshold {
-            self.tracks_since_swap = 0;
-            self.trigger_random_form();
+        self.settings_dirty = true;
+        self.motion.impulse_bounce(0.6);
+        self.last_needs_repaint = self.settings.enabled;
+    }
+
+    /// Toggles `FullMatrix` luminance-grid effect on top of any of the 9 base forms.
+    pub fn set_full_matrix_active(&mut self, active: bool) {
+        self.settings.full_matrix_active = active;
+        if active {
+            self.settings.partial_decay_active = false;
+            if self.settings.melt_active || self.melt_t > 0.001 {
+                self.settings.melt_active = false;
+                self.melt_recovering = true;
+                self.motion.start_melt_recovery(self.melt_t);
+            }
+        }
+        self.settings_dirty = true;
+        self.motion.impulse_bounce(0.6);
+        self.last_needs_repaint = self.settings.enabled;
+    }
+
+    /// Toggles the 3-Zone Controlled Melt effect (`0.0 -> 1.0` over `~0.8s`, settling to `0Hz`).
+    pub fn set_melt_active(&mut self, active: bool) {
+        self.settings.melt_active = active;
+        self.settings_dirty = true;
+        if active {
+            self.settings.full_matrix_active = false;
+            self.settings.partial_decay_active = false;
+            self.melt_recovering = false;
+            self.motion.melt_spring.snap(self.melt_t);
+            self.last_needs_repaint = self.settings.enabled;
+        } else if self.melt_t > 0.001 {
+            self.melt_recovering = true;
+            self.motion.start_melt_recovery(self.melt_t);
+            self.last_needs_repaint = self.settings.enabled;
         }
     }
 
-    /// Plays a brief wink and joyful hop when the user likes a track.
+    /// Triggers a context-aware hop to another currently available anchor.
+    pub fn trigger_hop_next_anchor(&mut self, anchors: &MascotAnchors, ekko_dash: bool) {
+        if !self.settings.enabled {
+            return;
+        }
+        let (list, len) = anchors.available_list();
+        if len <= 1 {
+            self.motion.impulse_hop(0.85);
+            self.last_needs_repaint = true;
+            return;
+        }
+        let cur_idx = list[..len]
+            .iter()
+            .position(|&a| a == self.active_anchor)
+            .unwrap_or(0);
+        let next_anchor = list[(cur_idx + 1) % len];
+        self.start_anchor_hop(next_anchor, ekko_dash);
+    }
+
+    /// Synchronizes active perch anchor with live shell anchors and Queue Sheet exclusion.
+    ///
+    /// If Queue Sheet opens while perched on Playbar, smoothly hops back to `(B) Bông` badge.
+    pub fn sync_anchors(&mut self, anchors: &MascotAnchors) {
+        if !self.settings.enabled {
+            return;
+        }
+        if matches!(self.lifecycle, MascotLifecycle::IntroHop { .. }) {
+            return;
+        }
+
+        if self.pending_context_hop && self.settings.dock_slot == MascotSlot::Auto {
+            self.pending_context_hop = false;
+            self.trigger_hop_next_anchor(anchors, true);
+            return;
+        }
+
+        let desired = anchors.select_anchor(self.settings.dock_slot, self.active_anchor);
+        if desired != self.active_anchor {
+            // Avoid interrupting an active hop already heading to `desired`.
+            let already_heading = matches!(
+                self.lifecycle,
+                MascotLifecycle::AnchorHop { to_anchor, .. } if to_anchor == desired
+            );
+            if !already_heading {
+                self.start_anchor_hop(desired, false);
+            }
+        }
+    }
+
+    /// Launches a smooth parabolic hop (or crisp Ekko dash) toward `target`.
+    pub fn start_anchor_hop(&mut self, target: MascotAnchorKind, ekko_dash: bool) {
+        if let Some(from) = self.last_perch_pos {
+            let target_hint = match target {
+                MascotAnchorKind::TopLeftBadge => self.last_anchors.top_left_badge,
+                MascotAnchorKind::Playbar => self.last_anchors.above_playbar,
+                MascotAnchorKind::SearchBar => self.last_anchors.search_bar,
+                MascotAnchorKind::VibePlayerCard => self.last_anchors.vibe_player_card,
+            };
+            if let Some(rect) = target_hint {
+                let dx = rect.center().x - from.x;
+                if dx.abs() > 8.0 {
+                    self.motion.impulse_lateral_lag(dx.signum());
+                }
+            }
+            self.lifecycle = MascotLifecycle::AnchorHop {
+                progress: 0.0,
+                from,
+                to_anchor: target,
+                ekko_dash,
+            };
+            self.motion.impulse_hop(if ekko_dash { 0.95 } else { 0.75 });
+            self.last_needs_repaint = true;
+        } else {
+            self.active_anchor = target;
+        }
+    }
+
+    /// Handles track transitions for `PoolRandom` swapping and occasional context-aware hops.
+    pub fn on_track_changed(&mut self) {
+        if !self.settings.enabled {
+            return;
+        }
+        if self.settings.form_mode == MascotFormMode::PoolRandom {
+            if let Some(threshold) = self.settings.swap_interval.tracks_threshold() {
+                self.tracks_since_swap = self.tracks_since_swap.saturating_add(1);
+                if self.tracks_since_swap >= threshold {
+                    self.tracks_since_swap = 0;
+                    self.trigger_random_form();
+                }
+            }
+        }
+        if self.settings.dock_slot == MascotSlot::Auto {
+            self.tracks_since_hop = self.tracks_since_hop.saturating_add(1);
+            if self.tracks_since_hop >= 2 {
+                self.tracks_since_hop = 0;
+                self.pending_context_hop = true;
+            }
+        }
+    }
+
+    /// Plays a brief wink (`| <`) and joyful hop when the user likes a track.
     pub fn on_track_liked(&mut self) {
         if !self.settings.enabled {
             return;
@@ -561,7 +1009,11 @@ impl MascotEngine {
         self.last_needs_repaint = true;
     }
 
-    /// Handles a mascot click: tracks rapid-click dizzy reaction and triggers a form swap.
+    /// Handles a mascot click/poke:
+    /// - If melted (`melt_t > 0.05` or `melt_active`), snaps `melt_t` back `1.0 -> 0.0`
+    ///   with a snappy spring overshoot bounce!
+    /// - Otherwise tracks rapid clicks (`>= 4` in `1.5s` -> `Dizzy`) and triggers a `ShatterSwap`
+    ///   or joyful bounce.
     pub fn on_clicked(&mut self, now_secs: f64) {
         if !self.settings.enabled {
             return;
@@ -574,6 +1026,17 @@ impl MascotEngine {
             self.recent_clicks.clear();
         }
 
+        // Clicking a melted mascot snaps it back with a snappy spring overshoot bounce.
+        if self.settings.melt_active || self.melt_t > 0.05 {
+            self.settings.melt_active = false;
+            self.settings_dirty = true;
+            self.melt_recovering = true;
+            self.motion.start_melt_recovery(self.melt_t.max(0.15));
+            self.eye_expression = EyeExpression::Happy { remaining: 0.95 };
+            self.last_needs_repaint = true;
+            return;
+        }
+
         if self.recent_clicks.len() >= 4 {
             self.eye_expression = EyeExpression::Dizzy { remaining: 2.2 };
             self.motion.impulse_bounce(1.65);
@@ -582,30 +1045,42 @@ impl MascotEngine {
             self.motion.impulse_bounce(1.0);
         }
 
-        // Commit the visually dominant incoming form before reacting to mid-swap clicks.
         if let MascotLifecycle::ShatterSwap {
             progress, incoming, ..
         } = self.lifecycle
         {
             if progress >= 0.34 {
-                self.active_form = incoming;
+                self.active_base_form = incoming;
             }
         }
 
-        let incoming = if self.active_form == MascotForm::PartialDecay {
-            MascotForm::FullMatrix
+        let incoming = self.pick_next_pool_form(true);
+        if incoming != self.active_base_form {
+            self.start_swap(incoming);
         } else {
-            self.pick_next_pool_form(true)
-        };
-        self.start_swap(incoming);
+            self.last_needs_repaint = true;
+        }
     }
 
-    /// Advances mascot lifecycle, springs, blink, and expression timers.
-    /// Returns `true` when another frame repaint is required, `false` at 0 Hz idle.
+    /// Advances transient animations, melt lifecycle, and springs.
+    ///
+    /// Returns `true` ONLY while a short transient animation or spring is active;
+    /// returns `false` when perched and settled (**0 Hz idle GPU**).
     pub fn step(&mut self, ctx: MascotFrameContext) -> bool {
         if !self.settings.enabled || ctx.window_hidden {
             self.last_needs_repaint = false;
             return false;
+        }
+
+        // Keep `BasicAuto` synchronized with local time of day when in Fixed mode.
+        if self.settings.form_mode == MascotFormMode::Fixed
+            && self.settings.fixed_form == MascotForm::BasicAuto
+            && !matches!(self.lifecycle, MascotLifecycle::ShatterSwap { .. })
+        {
+            let target_basic = MascotBaseForm::resolve_basic_for_hour(ctx.hour);
+            if self.active_base_form != target_basic {
+                self.active_base_form = target_basic;
+            }
         }
 
         let dt = if ctx.dt.is_finite() {
@@ -619,24 +1094,52 @@ impl MascotEngine {
             1.0
         };
 
-        let expr_active = self.step_expression(dt);
-        let needs_repaint;
+        let expr_active = self.step_expression(dt, ctx.is_playing);
+        let melt_active_anim = self.step_melt(dt, speed);
+        let dizzy_active = matches!(self.eye_expression, EyeExpression::Dizzy { .. });
+        let springs_active =
+            self.motion
+                .step_springs(dt, speed, ctx.pointer_offset, dizzy_active);
 
-        match self.lifecycle {
+        let lifecycle_active = match self.lifecycle {
             MascotLifecycle::IntroHop { progress } => {
                 let next = (progress + dt * speed / INTRO_DURATION_SECS).clamp(0.0, 1.0);
-                if ctx.is_playing {
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                } else {
-                    let _ = self.motion.step_resting(dt);
-                }
                 if next >= 1.0 {
-                    self.lifecycle = Self::steady_lifecycle(ctx.is_playing, self.active_form);
+                    self.lifecycle = MascotLifecycle::Perched;
                     self.motion.impulse_bounce(0.65);
+                    if !ctx.is_playing && !expr_active {
+                        self.eye_expression = EyeExpression::Sleepy;
+                    }
                 } else {
                     self.lifecycle = MascotLifecycle::IntroHop { progress: next };
                 }
-                needs_repaint = true;
+                true
+            }
+            MascotLifecycle::AnchorHop {
+                progress,
+                from,
+                to_anchor,
+                ekko_dash,
+            } => {
+                let dur = if ekko_dash {
+                    EKKO_DASH_DURATION_SECS
+                } else {
+                    HOP_DURATION_SECS
+                };
+                let next = (progress + dt * speed / dur).clamp(0.0, 1.0);
+                if next >= 1.0 {
+                    self.active_anchor = to_anchor;
+                    self.lifecycle = MascotLifecycle::Perched;
+                    self.motion.impulse_bounce(0.75);
+                } else {
+                    self.lifecycle = MascotLifecycle::AnchorHop {
+                        progress: next,
+                        from,
+                        to_anchor,
+                        ekko_dash,
+                    };
+                }
+                true
             }
             MascotLifecycle::ShatterSwap {
                 progress,
@@ -645,18 +1148,10 @@ impl MascotEngine {
                 dir,
             } => {
                 let next = (progress + dt * speed / SWAP_DURATION_SECS).clamp(0.0, 1.0);
-                if ctx.is_playing {
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                } else {
-                    let _ = self.motion.step_resting(dt);
-                }
+                self.motion.glitch_phase += dt * speed * 8.0;
                 if next >= 1.0 {
-                    self.active_form = incoming;
-                    if incoming == MascotForm::PartialDecay {
-                        self.decay_progress = self.settings.decay_override.clamp(0.0, 1.0);
-                    }
-                    self.decay_manual_override = false;
-                    self.lifecycle = Self::steady_lifecycle(ctx.is_playing, self.active_form);
+                    self.active_base_form = incoming;
+                    self.lifecycle = MascotLifecycle::Perched;
                     self.motion.impulse_bounce(0.5);
                 } else {
                     self.lifecycle = MascotLifecycle::ShatterSwap {
@@ -666,100 +1161,61 @@ impl MascotEngine {
                         dir,
                     };
                 }
-                needs_repaint = true;
+                true
             }
-            MascotLifecycle::PlayingBob => {
-                if !ctx.is_playing {
-                    self.lifecycle = MascotLifecycle::IdleResting;
-                    let motion_active = self.motion.step_resting(dt);
-                    if !expr_active {
-                        self.eye_expression = EyeExpression::Sleepy;
-                    }
-                    needs_repaint = motion_active || expr_active;
-                } else if self.active_form == MascotForm::PartialDecay {
-                    self.lifecycle = MascotLifecycle::ProgressiveDecay;
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                    needs_repaint = true;
-                } else {
-                    if matches!(self.eye_expression, EyeExpression::Sleepy) {
-                        self.eye_expression = EyeExpression::Normal;
-                    }
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                    needs_repaint = true;
+            MascotLifecycle::Perched => {
+                if !expr_active {
+                    self.eye_expression = if ctx.is_playing && self.melt_t < 0.35 {
+                        EyeExpression::Normal
+                    } else {
+                        EyeExpression::Sleepy
+                    };
                 }
+                false
             }
-            MascotLifecycle::ProgressiveDecay => {
-                if !ctx.is_playing {
-                    self.lifecycle = MascotLifecycle::IdleResting;
-                    let motion_active = self.motion.step_resting(dt);
-                    if !expr_active {
-                        self.eye_expression = EyeExpression::Sleepy;
-                    }
-                    needs_repaint = motion_active || expr_active;
-                } else if self.active_form != MascotForm::PartialDecay {
-                    self.lifecycle = MascotLifecycle::PlayingBob;
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                    needs_repaint = true;
-                } else {
-                    if matches!(self.eye_expression, EyeExpression::Sleepy) {
-                        self.eye_expression = EyeExpression::Normal;
-                    }
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                    if !self.decay_manual_override {
-                        let target = if ctx.track_progress.is_finite() {
-                            ctx.track_progress.clamp(0.0, 1.0)
-                        } else {
-                            self.decay_progress
-                        };
-                        let progressed = self.decay_progress.max(target) + dt * speed * DECAY_AUTO_RATE_PER_SEC;
-                        self.decay_progress = progressed.clamp(0.0, 1.0);
-                        if self.decay_progress >= 1.0 {
-                            self.start_swap(MascotForm::FullMatrix);
-                        }
-                    }
-                    needs_repaint = true;
-                }
-            }
-            MascotLifecycle::IdleResting => {
-                if ctx.is_playing {
-                    self.lifecycle = Self::steady_lifecycle(true, self.active_form);
-                    if matches!(self.eye_expression, EyeExpression::Sleepy) {
-                        self.eye_expression = EyeExpression::Normal;
-                    }
-                    self.motion.step_playing(dt, speed, ctx.pointer_offset);
-                    needs_repaint = true;
-                } else {
-                    let motion_active = self.motion.step_resting(dt);
-                    if !expr_active {
-                        self.eye_expression = EyeExpression::Sleepy;
-                    }
-                    needs_repaint = motion_active || expr_active;
-                }
-            }
-        }
+        };
 
-        if needs_repaint {
-            self.step_blink(dt);
-        } else {
-            self.blink_phase = 0.0;
-        }
-
+        let needs_repaint = lifecycle_active || melt_active_anim || springs_active || expr_active;
         self.last_needs_repaint = needs_repaint;
         needs_repaint
     }
 
-    #[inline]
-    fn steady_lifecycle(is_playing: bool, form: MascotForm) -> MascotLifecycle {
-        if !is_playing {
-            MascotLifecycle::IdleResting
-        } else if form == MascotForm::PartialDecay {
-            MascotLifecycle::ProgressiveDecay
-        } else {
-            MascotLifecycle::PlayingBob
+    fn step_melt(&mut self, dt: f32, speed: f32) -> bool {
+        if self.settings.melt_active {
+            self.melt_recovering = false;
+            if self.melt_t < 1.0 {
+                self.melt_t = (self.melt_t + dt * speed / MELT_ANIM_DURATION_SECS).clamp(0.0, 1.0);
+                self.motion.melt_spring.snap(self.melt_t);
+                return self.melt_t < 1.0;
+            }
+            // Settled at static 1.0 pose -> 0 Hz idle!
+            self.melt_t = 1.0;
+            return false;
         }
+
+        if self.melt_recovering {
+            let moving = self
+                .motion
+                .melt_spring
+                .step_waking(dt * speed, 1.0 / 60.0);
+            self.melt_t = self.motion.melt_spring.value.clamp(0.0, 1.0);
+            if !moving {
+                self.melt_recovering = false;
+                self.melt_t = 0.0;
+                self.motion.melt_spring.snap(0.0);
+            }
+            return moving;
+        }
+
+        if self.melt_t > 0.0 {
+            self.melt_t = (self.melt_t - dt * speed / 0.35).clamp(0.0, 1.0);
+            self.motion.melt_spring.snap(self.melt_t);
+            return self.melt_t > 0.0;
+        }
+        false
     }
 
-    fn start_swap(&mut self, incoming: MascotForm) {
+    fn start_swap(&mut self, incoming: MascotBaseForm) {
         if let MascotLifecycle::ShatterSwap {
             progress,
             incoming: prev_in,
@@ -767,26 +1223,26 @@ impl MascotEngine {
         } = self.lifecycle
         {
             if progress >= 0.34 {
-                self.active_form = prev_in;
+                self.active_base_form = prev_in;
             }
         }
         let dir = self.swap_dir_sign;
         self.swap_dir_sign = -self.swap_dir_sign;
         self.lifecycle = MascotLifecycle::ShatterSwap {
             progress: 0.0,
-            outgoing: self.active_form,
+            outgoing: self.active_base_form,
             incoming,
             dir,
         };
         self.last_needs_repaint = true;
     }
 
-    fn pick_next_pool_form(&mut self, allow_all_fallback: bool) -> MascotForm {
+    fn pick_next_pool_form(&mut self, allow_all_fallback: bool) -> MascotBaseForm {
         let mask = self.settings.effective_pool_mask();
-        let mut candidates = [MascotForm::Basic; 5];
+        let mut candidates = [MascotBaseForm::BasicNoon; 9];
         let mut count = 0usize;
-        for form in MascotForm::ALL {
-            if (mask & form.bit()) != 0 && form != self.active_form {
+        for form in MascotBaseForm::ALL {
+            if (mask & form.bit()) != 0 && form != self.active_base_form {
                 candidates[count] = form;
                 count += 1;
             }
@@ -796,19 +1252,24 @@ impl MascotEngine {
             return candidates[idx];
         }
         if allow_all_fallback {
-            let next_idx = ((self.active_form.to_u8() as usize) + 1) % MascotForm::ALL.len();
-            MascotForm::ALL[next_idx]
+            let next_idx = (self.active_base_form.index() + 1) % MascotBaseForm::ALL.len();
+            MascotBaseForm::ALL[next_idx]
         } else {
-            self.active_form
+            self.active_base_form
         }
     }
 
-    fn step_expression(&mut self, dt: f32) -> bool {
+    fn step_expression(&mut self, dt: f32, is_playing: bool) -> bool {
+        let rest_eye = if is_playing && self.melt_t < 0.35 {
+            EyeExpression::Normal
+        } else {
+            EyeExpression::Sleepy
+        };
         match self.eye_expression {
             EyeExpression::Wink { remaining } => {
                 let next = remaining - dt;
                 if next <= 0.0 {
-                    self.eye_expression = EyeExpression::Normal;
+                    self.eye_expression = rest_eye;
                     false
                 } else {
                     self.eye_expression = EyeExpression::Wink { remaining: next };
@@ -818,7 +1279,7 @@ impl MascotEngine {
             EyeExpression::Happy { remaining } => {
                 let next = remaining - dt;
                 if next <= 0.0 {
-                    self.eye_expression = EyeExpression::Normal;
+                    self.eye_expression = rest_eye;
                     false
                 } else {
                     self.eye_expression = EyeExpression::Happy { remaining: next };
@@ -828,7 +1289,7 @@ impl MascotEngine {
             EyeExpression::Dizzy { remaining } => {
                 let next = remaining - dt;
                 if next <= 0.0 {
-                    self.eye_expression = EyeExpression::Normal;
+                    self.eye_expression = rest_eye;
                     false
                 } else {
                     self.eye_expression = EyeExpression::Dizzy { remaining: next };
@@ -836,31 +1297,6 @@ impl MascotEngine {
                 }
             }
             EyeExpression::Normal | EyeExpression::Sleepy => false,
-        }
-    }
-
-    fn step_blink(&mut self, dt: f32) {
-        if matches!(
-            self.eye_expression,
-            EyeExpression::Sleepy | EyeExpression::Dizzy { .. } | EyeExpression::Wink { .. }
-        ) {
-            self.blink_phase = 0.0;
-            return;
-        }
-        if self.blink_phase > 0.0 {
-            let next = self.blink_phase + dt / BLINK_DURATION_SECS;
-            if next >= 1.0 {
-                self.blink_phase = 0.0;
-                let frac = (next_random_u64(&mut self.prng_state) % 10_000) as f32 / 10_000.0;
-                self.blink_timer = BLINK_MIN_SECS + frac * (BLINK_MAX_SECS - BLINK_MIN_SECS);
-            } else {
-                self.blink_phase = next;
-            }
-        } else {
-            self.blink_timer -= dt;
-            if self.blink_timer <= 0.0 {
-                self.blink_phase = 0.001;
-            }
         }
     }
 }

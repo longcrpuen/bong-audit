@@ -1455,6 +1455,7 @@ impl M3eShellState {
         let mut bento_needs_repaint = false;
         let mut bento_playing_motion = false;
         let mut bento_hero_disc_visible = false;
+        let mut bento_player_card_rect: Option<Rect> = None;
         let mut page_hover_repaint = false;
         let mut coarse_clock_repaint: Option<std::time::Duration> = None;
         let mut full_settings_out: Option<M3eSettingsOutput> = None;
@@ -1496,6 +1497,7 @@ impl M3eShellState {
                     bento_needs_repaint = bento_out.needs_repaint;
                     bento_playing_motion = bento_out.playing_motion_active;
                     bento_hero_disc_visible = bento_out.hero_disc_visible;
+                    bento_player_card_rect = bento_out.player_card_rect;
                     coarse_clock_repaint = bento_out.coarse_repaint_after;
                     config_changed |= bento_out.config_changed;
                     let prev_player = std::mem::take(&mut out.player_actions);
@@ -1830,36 +1832,42 @@ impl M3eShellState {
         }
 
         // 8) Mascot Overlay + Centralized Z-Order Stack + Edge Resize Hit Targets + <=60 Hz Paced Repaints.
-        let m3e_mascot_slots = crate::ui::state::MascotSlots {
-            top_left_rect: if !focus_opaque {
+        let m3e_mascot_anchors = crate::ui::mascot::MascotAnchors {
+            top_left_badge: if !focus_opaque {
                 self.last_top_left_mascot_rect
             } else {
                 None
             },
-            above_player_rect: self.last_mini_dock_rect.map(|bar_rect| {
+            above_playbar: self.last_mini_dock_rect.map(|bar_rect| {
                 let pad = if bar_rect.width() > 40.0 { 20.0 } else { 0.0 };
                 Rect::from_min_max(
-                    pos2(bar_rect.left() + pad, bar_rect.top() - 42.0),
+                    pos2(bar_rect.left() + pad, bar_rect.top() - 48.0),
                     pos2(
                         (bar_rect.right() - pad).max(bar_rect.left() + pad),
                         bar_rect.top(),
                     ),
                 )
             }),
-        };
-        let track_progress = if input.state.duration_ms > 0 {
-            (input.state.position_ms as f32 / input.state.duration_ms as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
+            search_bar: if !focus_opaque && self.last_search_pill_rect.is_positive() {
+                Some(self.last_search_pill_rect)
+            } else {
+                None
+            },
+            vibe_player_card: if !focus_opaque && show_bento_now {
+                bento_player_card_rect
+            } else {
+                None
+            },
+            queue_sheet_exclusion: self.last_queue_drawer_rect,
+            queue_open: self.queue_drawer_open,
         };
         let mascot_repaint = crate::ui::mascot::render_mascot_overlay(
             ctx,
             &mut classic.mascot,
-            m3e_mascot_slots,
+            m3e_mascot_anchors,
             crate::ui::mascot::MascotRenderTheme::from_m3e(&palette, is_dark),
             input.state.is_playing,
             !input.window_visible || input.window_minimized,
-            track_progress,
         );
         layers::enforce_m3e_layer_stack(ctx);
         self.sync_arrive_transition(ctx, detail_open);
@@ -2826,16 +2834,20 @@ impl M3eShellState {
             pos2(bar_rect.left() + side_pad, island_top),
             vec2(brand_w, ISLAND_H),
         );
+        let mascot_slot_w = 50.0_f32;
         let mascot_top_left = if classic.mascot.settings.enabled
-            && classic.mascot.settings.dock_slot.includes_top_left()
-            && brand_rect.right() + 6.0 + 36.0 + gap < right_rect.left() - gap
+            && brand_rect.right() + 6.0 + mascot_slot_w + nav_w + gap * 2.0 + ISLAND_H
+                < right_rect.left()
         {
             let slot_rect = Rect::from_min_size(
-                pos2(brand_rect.right() + 6.0, bar_rect.center().y - 18.0),
-                vec2(36.0, 36.0),
+                pos2(brand_rect.right() + 6.0, bar_rect.center().y - 22.0),
+                vec2(mascot_slot_w, 44.0),
             );
             self.last_top_left_mascot_rect = Some(slot_rect);
             Some(slot_rect)
+        } else if classic.mascot.settings.enabled {
+            self.last_top_left_mascot_rect = Some(brand_rect);
+            None
         } else {
             self.last_top_left_mascot_rect = None;
             None

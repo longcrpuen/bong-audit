@@ -1,8 +1,8 @@
-//! Operate-mode `Bông Pet` Settings panel.
+//! Operate-mode `Bông Pet` Settings panel (shared by M3E `M3eSettingsTab::BongPet` & Classic Settings).
 //!
 //! Borderless tonal cards (Rule D), zero blur, zero drop shadows, zero emojis,
 //! full Dark & Light Mode contrast (>= 4.5:1), bilingual VI/EN, and strict 0 Hz
-//! idle behavior (never forces continuous repaints when paused and settled).
+//! idle behavior (never forces continuous repaints when perched and settled).
 
 use egui::{Align, CornerRadius, Layout, RichText, Sense, Stroke, Ui, pos2, vec2};
 
@@ -10,9 +10,10 @@ use crate::ui::color::mix_rgb;
 use crate::ui::fonts;
 use crate::ui::i18n::{AppLanguage, tr};
 
-use super::forms::{MascotPaintParams, paint_mascot_form, paint_shatter_swap};
+use super::forms::{MascotPaintParams, paint_mascot_3layer, paint_shatter_swap_3layer};
 use super::state::{
-    MascotEngine, MascotForm, MascotFormMode, MascotLifecycle, MascotSlot, SwapInterval,
+    MascotAnchorKind, MascotBaseForm, MascotEngine, MascotForm, MascotFormMode, MascotLifecycle,
+    MascotSlot, SwapInterval,
 };
 
 /// Theme palette passed into [`render_bong_pet_settings`].
@@ -76,10 +77,11 @@ pub fn render_bong_pet_settings(
     theme: &MascotPanelTheme,
 ) -> bool {
     let lang = theme.lang;
+    let hour = bong::db::local_now().hour;
     let mut needs_repaint = mascot.needs_repaint();
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 12.0;
+        ui.spacing_mut().item_spacing.y = 14.0;
 
         // Header
         ui.vertical(|ui| {
@@ -92,8 +94,8 @@ pub fn render_bong_pet_settings(
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "Đám mây sống động phản hồi theo nhạc và thao tác của bạn.",
-                    "Living cloud companion that reacts to playback and interaction.",
+                    "Đám mây 3 lớp đậu êm 0% GPU và phản hồi theo thao tác của bạn.",
+                    "3-layer living cloud companion with 0% idle GPU perching and live effects.",
                 ))
                 .font(fonts::regular(12.5))
                 .color(theme.on_surface_variant),
@@ -109,8 +111,8 @@ pub fn render_bong_pet_settings(
                 tr(lang, "Bật Bông Pet", "Enable Bông Pet"),
                 tr(
                     lang,
-                    "Hiển thị đám mây ở vị trí đã chọn trong ứng dụng.",
-                    "Show the mascot in the selected dock slot.",
+                    "Hiển thị đám mây trên thanh trên cùng hoặc các neo phù hợp.",
+                    "Show the living cloud perched on the top badge or contextual anchors.",
                 ),
                 &mut enabled,
             ) {
@@ -118,16 +120,16 @@ pub fn render_bong_pet_settings(
                 needs_repaint = enabled;
             }
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let mut intro_on = mascot.settings.intro_enabled;
             if switch_row(
                 ui,
                 theme,
-                tr(lang, "Hiệu ứng Intro khi mở app", "Intro animation on startup"),
+                tr(lang, "Hiệu ứng Intro khi mở app", "Intro hop on startup"),
                 tr(
                     lang,
-                    "Đám mây xuất hiện giữa màn hình rồi nhảy vào vị trí.",
-                    "Cloud hops from the center of the window into its dock slot.",
+                    "Đám mây nhảy từ giữa màn hình lên góc logo (B) Bông.",
+                    "Cloud hops from window center up to the (B) Bông badge on launch.",
                 ),
                 &mut intro_on,
             ) {
@@ -136,70 +138,93 @@ pub fn render_bong_pet_settings(
             }
         });
 
-        // 2. Interactive Live Preview card (160px well, ~136px cloud)
+        // 2. Interactive Live Preview card (168px well, ~122px 3-layer sprite)
         tonal_card(ui, theme, |ui| {
             let width = ui.available_width().max(220.0);
             let (stage_rect, stage_resp) =
-                ui.allocate_exact_size(vec2(width, 160.0), Sense::click());
+                ui.allocate_exact_size(vec2(width, 168.0), Sense::click());
             let painter = ui.painter_at(stage_rect);
 
             let stage_bg = if theme.is_light {
-                mix_rgb(theme.surface, theme.container_high, 0.55)
+                mix_rgb(theme.surface, theme.container_high, 0.52)
             } else {
-                mix_rgb(theme.surface, theme.container_low, 0.45)
+                mix_rgb(theme.surface, theme.container_low, 0.48)
             };
             painter.rect_filled(stage_rect, CornerRadius::same(14), stage_bg);
 
-            // Top corner badges
-            let form_label = mascot.active_form.label(lang);
+            // Top-left active form badge & top-right anchor + state status
+            let form_label = mascot.active_base_form.label(lang);
             painter.text(
-                pos2(stage_rect.left() + 14.0, stage_rect.top() + 14.0),
+                pos2(stage_rect.left() + 14.0, stage_rect.top() + 12.0),
                 egui::Align2::LEFT_TOP,
                 form_label,
-                fonts::semibold(12.0),
+                fonts::semibold(12.5),
                 theme.on_surface,
             );
+
+            let anchor_tag = match mascot.active_anchor {
+                MascotAnchorKind::TopLeftBadge => "(B) Bông",
+                MascotAnchorKind::Playbar => "Playbar",
+                MascotAnchorKind::SearchBar => tr(lang, "Tìm kiếm", "Search"),
+                MascotAnchorKind::VibePlayerCard => "Vibe",
+            };
             let state_label = match mascot.lifecycle {
                 MascotLifecycle::IntroHop { .. } => tr(lang, "Intro", "Intro"),
-                MascotLifecycle::PlayingBob => tr(lang, "Đang nhún", "Bobbing"),
-                MascotLifecycle::IdleResting => tr(lang, "Đang nghỉ", "Idle"),
-                MascotLifecycle::ProgressiveDecay => tr(lang, "Phân rã", "Decaying"),
+                MascotLifecycle::AnchorHop { .. } => tr(lang, "Đang nhảy", "Hopping"),
                 MascotLifecycle::ShatterSwap { .. } => tr(lang, "Chuyển dạng", "Swapping"),
+                MascotLifecycle::Perched => {
+                    if mascot.melt_t >= 0.99 {
+                        tr(lang, "Tan chảy · 0 Hz", "Melted · 0 Hz")
+                    } else if mascot.needs_repaint() {
+                        tr(lang, "Đang nhún", "Active")
+                    } else {
+                        tr(lang, "Đậu tĩnh · 0 Hz", "Perched · 0 Hz")
+                    }
+                }
             };
             painter.text(
-                pos2(stage_rect.right() - 14.0, stage_rect.top() + 14.0),
+                pos2(stage_rect.right() - 14.0, stage_rect.top() + 12.0),
                 egui::Align2::RIGHT_TOP,
-                state_label,
+                format!("{anchor_tag} · {state_label}"),
                 fonts::medium(11.5),
                 theme.on_surface_variant,
             );
 
-            // Compute pointer gaze directly from hover position (0 Hz when mouse is still).
-            let center = stage_rect.center() + vec2(0.0, 6.0);
+            let center = stage_rect.center() + vec2(0.0, 4.0);
             let preview_gaze = stage_resp
                 .hover_pos()
                 .map(|p| {
                     let d = p - center;
-                    vec2((d.x / 110.0).clamp(-1.0, 1.0), (d.y / 80.0).clamp(-1.0, 1.0))
+                    let g = vec2((d.x / 110.0).clamp(-1.0, 1.0), (d.y / 80.0).clamp(-1.0, 1.0));
+                    mascot.motion.set_facing_x(g.x);
+                    if !mascot.motion.celestial_x.is_settled() {
+                        needs_repaint = true;
+                    }
+                    g
                 })
                 .unwrap_or(mascot.motion.gaze);
 
             let preview_params = MascotPaintParams {
                 squash_x: mascot.motion.squash_x.value,
                 squash_y: mascot.motion.squash_y.value,
-                phase: mascot.motion.bob_phase,
+                celestial_offset: vec2(
+                    mascot.motion.celestial_x.value,
+                    mascot.motion.celestial_y.value,
+                ),
                 eye_expression: mascot.eye_expression,
-                blink_openness: mascot.blink_openness(),
                 gaze: preview_gaze,
                 dizzy_angle: mascot.motion.dizzy_angle,
+                partial_decay_active: mascot.settings.partial_decay_active,
                 decay_progress: mascot.decay_progress,
-                hour: bong::db::local_now().hour,
+                full_matrix_active: mascot.settings.full_matrix_active,
+                melt_t: mascot.melt_t,
+                glitch_phase: mascot.motion.glitch_phase,
                 accent: theme.primary,
                 is_light: theme.is_light,
                 ppp: ui.ctx().pixels_per_point().max(1.0),
             };
 
-            let preview_radius = 68.0; // ~136px cloud diameter
+            let preview_size = 122.0;
             match mascot.lifecycle {
                 MascotLifecycle::ShatterSwap {
                     progress,
@@ -207,10 +232,11 @@ pub fn render_bong_pet_settings(
                     incoming,
                     dir,
                 } => {
-                    paint_shatter_swap(
+                    paint_shatter_swap_3layer(
+                        ui.ctx(),
                         &painter,
                         center,
-                        preview_radius,
+                        preview_size,
                         outgoing,
                         incoming,
                         progress,
@@ -219,12 +245,14 @@ pub fn render_bong_pet_settings(
                     );
                 }
                 _ => {
-                    paint_mascot_form(
+                    paint_mascot_3layer(
+                        ui.ctx(),
                         &painter,
                         center,
-                        preview_radius,
-                        mascot.active_form,
+                        preview_size,
+                        mascot.active_base_form,
                         &preview_params,
+                        1.0,
                     );
                 }
             }
@@ -239,14 +267,24 @@ pub fn render_bong_pet_settings(
             }
 
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if tonal_button(ui, theme, tr(lang, "Thử Intro", "Test Intro"), false) {
                     mascot.trigger_intro();
                     needs_repaint = mascot.settings.enabled;
                 }
-                if tonal_button(ui, theme, tr(lang, "Thử tan rã", "Test Decay Swap"), false) {
+                if tonal_button(
+                    ui,
+                    theme,
+                    tr(lang, "Thử ShatterSwap", "Shatter Preview"),
+                    false,
+                ) {
                     mascot.trigger_decay_swap();
+                    needs_repaint = mascot.settings.enabled;
+                }
+                if tonal_button(ui, theme, tr(lang, "Nhảy sang neo khác", "Hop Anchor"), false) {
+                    let anchors = mascot.last_anchors;
+                    mascot.trigger_hop_next_anchor(&anchors, true);
                     needs_repaint = mascot.settings.enabled;
                 }
                 if tonal_button(ui, theme, tr(lang, "Đổi ngẫu nhiên", "Random Form"), false) {
@@ -256,15 +294,226 @@ pub fn render_bong_pet_settings(
             });
         });
 
-        // 3. Live Tuning Sliders card
+        // 3. Cloud Forms (2 Groups: Basic + Material)
         tonal_card(ui, theme, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "Hình dạng đám mây", "Cloud forms"))
+                        .font(fonts::semibold(14.0))
+                        .color(theme.on_surface),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (mode, label) in [
+                        (MascotFormMode::PoolRandom, tr(lang, "Xoay vòng", "Pool Random")),
+                        (MascotFormMode::Fixed, tr(lang, "Cố định", "Fixed")),
+                    ] {
+                        let selected = mascot.settings.form_mode == mode;
+                        if tonal_button(ui, theme, label, selected) && !selected {
+                            mascot.settings.form_mode = mode;
+                            if mode == MascotFormMode::Fixed {
+                                mascot.settings.fixed_form =
+                                    mascot.active_base_form.to_form_choice();
+                            }
+                            mascot.settings_dirty = true;
+                            needs_repaint = true;
+                        }
+                    }
+                });
+            });
+
+            if mascot.settings.form_mode == MascotFormMode::Fixed {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Nhóm 1 · Cơ bản (Bầu trời & Mặt trời / Mặt trăng)",
+                        "Basic (Auto time-of-day or manual sky)",
+                    ))
+                    .font(fonts::medium(12.5))
+                    .color(theme.on_surface_variant),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for choice in MascotForm::BASIC_CHOICES {
+                        let selected = mascot.settings.fixed_form == choice;
+                        let preview_form = choice.resolve(hour);
+                        if form_sprite_chip(
+                            ui,
+                            theme,
+                            preview_form,
+                            choice.label(lang),
+                            selected,
+                        ) {
+                            mascot.set_fixed_form(choice, hour);
+                            needs_repaint = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(lang, "Nhóm 2 · Chất liệu (5 mẫu)", "Material (5 forms)"))
+                        .font(fonts::medium(12.5))
+                        .color(theme.on_surface_variant),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for choice in MascotForm::MATERIAL_CHOICES {
+                        let selected = mascot.settings.fixed_form == choice;
+                        let preview_form = choice.resolve(hour);
+                        if form_sprite_chip(
+                            ui,
+                            theme,
+                            preview_form,
+                            choice.label(lang),
+                            selected,
+                        ) {
+                            mascot.set_fixed_form(choice, hour);
+                            needs_repaint = true;
+                        }
+                    }
+                });
+            } else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "Chọn các mẫu cho phép xuất hiện trong nhóm xoay vòng (ít nhất 1).",
+                        "Select base forms included in the random pool (at least 1).",
+                    ))
+                    .font(fonts::regular(12.0))
+                    .color(theme.on_surface_variant),
+                );
+
+                ui.label(
+                    RichText::new(tr(lang, "Nhóm 1 · Cơ bản", "Basic"))
+                        .font(fonts::medium(12.0))
+                        .color(theme.on_surface_variant),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for form in MascotBaseForm::BASIC_ALL {
+                        let active = mascot.settings.pool_contains(form);
+                        if form_sprite_chip(ui, theme, form, form.label(lang), active)
+                            && mascot.settings.toggle_pool_form(form)
+                        {
+                            if !mascot.settings.pool_contains(mascot.active_base_form) {
+                                mascot.trigger_random_form();
+                            }
+                            mascot.settings_dirty = true;
+                            needs_repaint = true;
+                        }
+                    }
+                });
+
+                ui.label(
+                    RichText::new(tr(lang, "Nhóm 2 · Chất liệu", "Material"))
+                        .font(fonts::medium(12.0))
+                        .color(theme.on_surface_variant),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for form in MascotBaseForm::MATERIAL_ALL {
+                        let active = mascot.settings.pool_contains(form);
+                        if form_sprite_chip(ui, theme, form, form.label(lang), active)
+                            && mascot.settings.toggle_pool_form(form)
+                        {
+                            if !mascot.settings.pool_contains(mascot.active_base_form) {
+                                mascot.trigger_random_form();
+                            }
+                            mascot.settings_dirty = true;
+                            needs_repaint = true;
+                        }
+                    }
+                });
+
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(tr(lang, "Chu kỳ đổi hình", "Swap interval"))
+                        .font(fonts::medium(12.5))
+                        .color(theme.on_surface),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for interval in SwapInterval::ALL {
+                        let selected = mascot.settings.swap_interval == interval;
+                        if tonal_button(ui, theme, interval.label(lang), selected) && !selected {
+                            mascot.settings.swap_interval = interval;
+                            mascot.settings_dirty = true;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 4. Real Code Effects card (applicable to ALL 9 base forms)
+        tonal_card(ui, theme, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "Hiệu ứng thời gian thực (Áp dụng cho cả 9 mẫu)",
+                    "Code effects (Applies to all 9 forms)",
+                ))
+                .font(fonts::semibold(14.0))
+                .color(theme.on_surface),
+            );
+
+            let mut melt_on = mascot.settings.melt_active;
+            if switch_row(
+                ui,
+                theme,
+                tr(lang, "Tan chảy 3 vùng (Melt)", "3-Zone Melt"),
+                tr(
+                    lang,
+                    "Chảy mềm trong 0.8s rồi đứng yên 0% GPU. Bấm vào mây để nảy lại.",
+                    "Melts smoothly over 0.8s then rests at 0 Hz. Click the cloud to bounce back.",
+                ),
+                &mut melt_on,
+            ) {
+                mascot.set_melt_active(melt_on);
+                needs_repaint = mascot.settings.enabled;
+            }
+
+            let mut matrix_on = mascot.settings.full_matrix_active;
+            if switch_row(
+                ui,
+                theme,
+                tr(lang, "Ma trận độ sáng (Full Matrix)", "Full Matrix"),
+                tr(
+                    lang,
+                    "Lưới độ sáng 14x10 khi đậu và 20x15 khi phóng to, không cấp phát mỗi khung.",
+                    "Luminance-sampled 14x10 perched / 20x15 hero grid from cached sprite data.",
+                ),
+                &mut matrix_on,
+            ) {
+                mascot.set_full_matrix_active(matrix_on);
+                needs_repaint = mascot.settings.enabled;
+            }
+
+            let mut decay_on = mascot.settings.partial_decay_active;
+            if switch_row(
+                ui,
+                theme,
+                tr(lang, "Phân rã mảnh UV (Partial Decay)", "Partial Decay"),
+                tr(
+                    lang,
+                    "Cắt lát glitch ngang kèm mảnh vỡ UV tách khỏi thân mây.",
+                    "Horizontal UV glitch slices with detached textured shard fragments.",
+                ),
+                &mut decay_on,
+            ) {
+                mascot.set_partial_decay_active(decay_on);
+                needs_repaint = mascot.settings.enabled;
+            }
+
             let mut decay = mascot.decay_progress;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr(lang, "Độ tan rã Glitch", "Glitch decay"))
-                        .font(fonts::medium(13.0))
-                        .color(theme.on_surface),
+                    RichText::new(tr(lang, "Cường độ phân rã", "Decay intensity"))
+                        .font(fonts::medium(12.5))
+                        .color(theme.on_surface_variant),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -279,20 +528,39 @@ pub fn render_bong_pet_settings(
                 .changed()
             {
                 mascot.set_decay_override(decay);
-                if mascot.active_form != MascotForm::PartialDecay {
-                    mascot.active_form = MascotForm::PartialDecay;
-                }
-                if mascot.settings.form_mode == MascotFormMode::Fixed {
-                    mascot.settings.fixed_form = MascotForm::PartialDecay;
+                if !mascot.settings.partial_decay_active {
+                    mascot.set_partial_decay_active(true);
                 }
                 needs_repaint = mascot.settings.enabled;
             }
+        });
+
+        // 5. Perch & Motion card
+        tonal_card(ui, theme, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            ui.label(
+                RichText::new(tr(lang, "Neo đậu & chuyển động", "Perch anchor & motion"))
+                    .font(fonts::semibold(14.0))
+                    .color(theme.on_surface),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for slot in MascotSlot::ALL {
+                    let selected = mascot.settings.dock_slot == slot;
+                    if tonal_button(ui, theme, slot.label(lang), selected) && !selected {
+                        mascot.settings.dock_slot = slot;
+                        mascot.settings_dirty = true;
+                        needs_repaint = true;
+                    }
+                }
+            });
 
             let mut scale = mascot.settings.dock_scale;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr(lang, "Kích thước Dock", "Dock scale"))
-                        .font(fonts::medium(13.0))
+                    RichText::new(tr(lang, "Kích thước mây", "Perch scale"))
+                        .font(fonts::medium(12.5))
                         .color(theme.on_surface),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -315,8 +583,8 @@ pub fn render_bong_pet_settings(
             let mut speed = mascot.settings.motion_speed;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr(lang, "Tốc độ nhún/lướt", "Motion speed"))
-                        .font(fonts::medium(13.0))
+                    RichText::new(tr(lang, "Tốc độ chuyển động", "Motion speed"))
+                        .font(fonts::medium(12.5))
                         .color(theme.on_surface),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -334,103 +602,6 @@ pub fn render_bong_pet_settings(
                 mascot.settings.motion_speed = speed;
                 mascot.settings_dirty = true;
                 needs_repaint = true;
-            }
-        });
-
-        // 4. Dock Slot & Form Mode card
-        tonal_card(ui, theme, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.0;
-
-            ui.label(
-                RichText::new(tr(lang, "Vị trí hiển thị", "Dock slot"))
-                    .font(fonts::medium(13.0))
-                    .color(theme.on_surface),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for slot in MascotSlot::ALL {
-                    let selected = mascot.settings.dock_slot == slot;
-                    if tonal_button(ui, theme, slot.label(lang), selected) && !selected {
-                        mascot.settings.dock_slot = slot;
-                        mascot.settings_dirty = true;
-                        needs_repaint = true;
-                    }
-                }
-            });
-
-            ui.label(
-                RichText::new(tr(lang, "Chế độ hình dạng", "Form mode"))
-                    .font(fonts::medium(13.0))
-                    .color(theme.on_surface),
-            );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                for (mode, label) in [
-                    (MascotFormMode::Fixed, tr(lang, "Cố định 1 con", "Fixed")),
-                    (MascotFormMode::PoolRandom, tr(lang, "Xoay vòng ngẫu nhiên", "Pool Random")),
-                ] {
-                    let selected = mascot.settings.form_mode == mode;
-                    if tonal_button(ui, theme, label, selected) && !selected {
-                        mascot.settings.form_mode = mode;
-                        if mode == MascotFormMode::Fixed {
-                            mascot.settings.fixed_form = mascot.active_form;
-                        }
-                        mascot.settings_dirty = true;
-                        needs_repaint = true;
-                    }
-                }
-            });
-
-            if mascot.settings.form_mode == MascotFormMode::Fixed {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for form in MascotForm::ALL {
-                        let selected = mascot.settings.fixed_form == form;
-                        if form_preview_chip(ui, theme, form, selected, lang) {
-                            mascot.set_fixed_form(form);
-                            mascot.motion.impulse_bounce(0.9);
-                            needs_repaint = true;
-                        }
-                    }
-                });
-            } else {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "Chọn các hình dạng được phép xuất hiện (ít nhất 1).",
-                        "Select forms allowed in the random pool (at least 1).",
-                    ))
-                    .font(fonts::regular(12.0))
-                    .color(theme.on_surface_variant),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for form in MascotForm::ALL {
-                        let active = mascot.settings.pool_contains(form);
-                        if form_preview_chip(ui, theme, form, active, lang)
-                            && mascot.settings.toggle_pool_form(form)
-                        {
-                            mascot.settings_dirty = true;
-                            needs_repaint = true;
-                        }
-                    }
-                });
-
-                ui.label(
-                    RichText::new(tr(lang, "Chu kỳ đổi hình", "Swap interval"))
-                        .font(fonts::medium(13.0))
-                        .color(theme.on_surface),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for interval in SwapInterval::ALL {
-                        let selected = mascot.settings.swap_interval == interval;
-                        if tonal_button(ui, theme, interval.label(lang), selected) && !selected {
-                            mascot.settings.swap_interval = interval;
-                            mascot.settings_dirty = true;
-                        }
-                    }
-                });
             }
         });
     });
@@ -460,7 +631,11 @@ fn switch_row(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).font(fonts::medium(13.5)).color(theme.on_surface));
+            ui.label(
+                RichText::new(title)
+                    .font(fonts::medium(13.5))
+                    .color(theme.on_surface),
+            );
             ui.label(
                 RichText::new(desc)
                     .font(fonts::regular(11.5))
@@ -498,7 +673,8 @@ fn switch_row(
                 theme.on_surface_variant
             };
             ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
-            ui.painter().circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_col);
+            ui.painter()
+                .circle_filled(pos2(knob_x, rect.center().y), 8.5, knob_col);
         });
     });
     changed
@@ -537,18 +713,17 @@ fn tonal_button(ui: &mut Ui, theme: &MascotPanelTheme, label: &str, selected: bo
     resp.clicked()
 }
 
-fn form_preview_chip(
+fn form_sprite_chip(
     ui: &mut Ui,
     theme: &MascotPanelTheme,
-    form: MascotForm,
+    form: MascotBaseForm,
+    label: &str,
     selected: bool,
-    lang: AppLanguage,
 ) -> bool {
-    let label = form.label(lang);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), fonts::medium(12.0), theme.on_surface);
-    let size = vec2((galley.size().x + 22.0).max(86.0), 58.0);
+        .layout_no_wrap(label.to_owned(), fonts::medium(11.5), theme.on_surface);
+    let size = vec2((galley.size().x + 22.0).max(88.0), 64.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -581,15 +756,13 @@ fn form_preview_chip(
     }
 
     let mini_params = MascotPaintParams {
-        hour: bong::db::local_now().hour,
         accent: theme.primary,
         is_light: theme.is_light,
         ppp: ui.ctx().pixels_per_point().max(1.0),
-        decay_progress: 0.42,
         ..MascotPaintParams::default()
     };
-    let cloud_center = pos2(rect.center().x, rect.top() + 22.0);
-    paint_mascot_form(p, cloud_center, 14.0, form, &mini_params);
+    let cloud_center = pos2(rect.center().x, rect.top() + 24.0);
+    paint_mascot_3layer(ui.ctx(), p, cloud_center, 36.0, form, &mini_params, 1.0);
 
     let text_pos = pos2(
         rect.center().x - galley.size().x * 0.5,

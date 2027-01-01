@@ -1009,19 +1009,15 @@ impl ClassicShell {
             &mut out.view_actions,
         );
         icons::render_unlike_hold_hint(ctx, &self.theme);
-        let track_progress = if input.state.duration_ms > 0 {
-            (input.state.position_ms as f32 / input.state.duration_ms as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let mut classic_anchors = crate::ui::mascot::MascotAnchors::from(self.mascot_slots);
+        classic_anchors.queue_open = side_queue_open;
         let _ = crate::ui::mascot::render_mascot_overlay(
             ctx,
             &mut self.mascot,
-            self.mascot_slots,
+            classic_anchors,
             crate::ui::mascot::MascotRenderTheme::from_classic(&self.theme),
             input.state.is_playing,
             !input.window_visible || input.window_minimized,
-            track_progress,
         );
         if self.mascot.settings.enabled && input.window_visible && !input.window_minimized {
             crate::ui::m3e::layers::raise_mascot_layer_for_classic(ctx);
